@@ -30,7 +30,7 @@ var echoGetters = map[string]map[string]int{
 	"ccip_ramp_registry.wasm":               {},
 	"router.wasm":                           {},
 	"token_admin_registry.wasm":             {},
-	"bnm_token.wasm":                        {"admin": 0, "name": 1, "symbol": 2, "decimals": 3},
+	"bnm_token.wasm":                        {"name": 1, "symbol": 2, "decimals": 3},
 	"link_token.wasm":                       {"admin": 0, "name": 1, "symbol": 2, "decimals": 3},
 	"pools_burn_mint_pool.wasm":             poolEchoGetters,
 	"pools_siloed_lock_release_pool.wasm":   poolEchoGetters,
