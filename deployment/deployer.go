@@ -346,6 +346,16 @@ func (d *Deployer) uploadWASM(ctx context.Context, wasmBytes []byte) (xdr.Hash, 
 		return xdr.Hash{}, fmt.Errorf("failed to extract WASM hash: %w", err)
 	}
 
+	// An honest upload returns sha256(wasmBytes) (beaa0b24); a mismatch means
+	// the RPC response is untrustworthy — abort before the hash is signed
+	// into a create or upgrade.
+	local := xdr.Hash(sha256.Sum256(wasmBytes))
+	if wasmHash != local {
+		return xdr.Hash{}, fmt.Errorf(
+			"rpc-reported wasm hash %x does not match local sha256 %x: rpc response cannot be trusted",
+			wasmHash, local)
+	}
+
 	return wasmHash, nil
 }
 
@@ -421,6 +431,18 @@ func (d *Deployer) createContractInstance(ctx context.Context, wasmHash xdr.Hash
 	contractID, err := extractContractID(resultMeta)
 	if err != nil {
 		return "", fmt.Errorf("failed to extract contract ID: %w", err)
+	}
+
+	// The ID is deterministic from the preimage signed above (beaa0b24); a
+	// mismatch means the RPC response is untrustworthy.
+	predicted, err := ComputeContractID(d.networkPassphrase, d.signer.Address(), salt)
+	if err != nil {
+		return "", fmt.Errorf("failed to predict contract ID: %w", err)
+	}
+	if contractID != predicted {
+		return "", fmt.Errorf(
+			"rpc-reported contract ID %s does not match the locally predicted %s: rpc response cannot be trusted",
+			contractID, predicted)
 	}
 
 	return contractID, nil
@@ -1375,6 +1397,9 @@ func extractWASMHash(meta *xdr.TransactionMeta) (xdr.Hash, error) {
 	}
 
 	var hash xdr.Hash
+	if len(bytes) != len(hash) {
+		return xdr.Hash{}, fmt.Errorf("wasm hash must be %d bytes, got %d", len(hash), len(bytes))
+	}
 	copy(hash[:], bytes)
 	return hash, nil
 }
