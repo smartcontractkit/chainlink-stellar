@@ -542,7 +542,7 @@ func fundEphemeralSenderFromFeeIssuer(t *testing.T, ctx context.Context, cfg *st
 	t.Helper()
 
 	_, sender := newStellarClients(t, cfg.StellarRPCURL, cfg.NetworkPassphrase, cfg.Sender)
-	_, issuerDeployer := newStellarClients(t, cfg.StellarRPCURL, cfg.NetworkPassphrase, issuer)
+	issuerRPC, issuerDeployer := newStellarClients(t, cfg.StellarRPCURL, cfg.NetworkPassphrase, issuer)
 	asset := txnbuild.CreditAsset{Code: devenvFeeAssetCode, Issuer: issuer.Address()}
 
 	// 1. Trustline: the ephemeral account must trust the FEE asset first
@@ -555,11 +555,13 @@ func fundEphemeralSenderFromFeeIssuer(t *testing.T, ctx context.Context, cfg *st
 		t.Fatalf("ephemeral sender ChangeTrust(%s): %v", devenvFeeAssetCode, err)
 	}
 
-	// 2. Keep the deterministic issuer alive: best-effort Friendbot top-up (a
-	// no-op error on an existing funded account), and let the Payment below
-	// fail loudly if the issuer truly lacks XLM.
-	if err := helpers.FundViaFriendbot(cfg.FriendbotURL, issuer.Address()); err != nil {
-		l.Debug().Err(err).Str("issuer", issuer.Address()).Msg("Friendbot top-up of the FEE issuer (non-fatal if already funded)")
+	// 2. Ensure the deterministic issuer account exists. Friendbot only
+	// creates accounts — on the normally-already-funded issuer every non-200
+	// burns the retry helper's nine 20s waits, so call it only when missing.
+	if _, err := issuerRPC.LoadAccount(ctx, issuer.Address()); err != nil {
+		if fundErr := helpers.FundViaFriendbot(cfg.FriendbotURL, issuer.Address()); fundErr != nil {
+			l.Debug().Err(fundErr).Str("issuer", issuer.Address()).Msg("Friendbot funding of the FEE issuer")
+		}
 	}
 
 	// 3. Issuer Payment — fresh FEE units straight to the ephemeral sender.

@@ -511,10 +511,13 @@ func newEVMToStellarEnv(t *testing.T, ctx context.Context) *evmToStellarEnv {
 		}
 	}
 	if cfg.EVMephemeral {
-		fundEphemeralEVMSender(t, ctx, cfg, client, chainID)
 		// Return the sender's leftover ETH to the treasury after the test —
 		// Sepolia ETH is scarce, so ephemeral keys must not abandon it.
-		t.Cleanup(func() { sweepEphemeralETH(t, cfg) })
+		// Registered BEFORE funding: a post-broadcast abort (balance RPC
+		// failure, 2m timeout) must still sweep a transfer that mines later.
+		funding := &evmFundingState{}
+		t.Cleanup(func() { sweepEphemeralETH(t, cfg, funding) })
+		fundEphemeralEVMSender(t, ctx, cfg, client, chainID, funding)
 	}
 
 	router, err := evmrouter.NewRouter(cfg.EVMRouter, client)
@@ -644,11 +647,18 @@ func promptTransferTxData(t *testing.T, ctx context.Context, client *ethclient.C
 	}
 }
 
+// evmFundingState carries the funding transfer out of fundEphemeralEVMSender
+// so the sweep can recover funds from a transfer that is still in flight
+// when funding aborts after broadcasting.
+type evmFundingState struct {
+	txHash common.Hash
+}
+
 // fundEphemeralEVMSender sends cfg.EVMFundETH wei from the low-privilege
 // Sepolia treasury (a plain holder of testnet ETH — Sepolia has no
 // CI-friendly faucet) to the config-generated EVM sender, then waits for the
 // funds to appear so the sender's first ccipSend cannot race the transfer.
-func fundEphemeralEVMSender(t *testing.T, ctx context.Context, cfg *evmToStellarConfig, client *ethclient.Client, chainID *big.Int) {
+func fundEphemeralEVMSender(t *testing.T, ctx context.Context, cfg *evmToStellarConfig, client *ethclient.Client, chainID *big.Int, funding *evmFundingState) {
 	t.Helper()
 	from := crypto.PubkeyToAddress(cfg.EVMTreasury.PublicKey)
 	to := crypto.PubkeyToAddress(cfg.EVMSender.PublicKey)
@@ -667,12 +677,17 @@ func fundEphemeralEVMSender(t *testing.T, ctx context.Context, cfg *evmToStellar
 	require.NoError(t, err, "sign treasury ETH transfer")
 	err = client.SendTransaction(ctx, signed)
 	require.NoError(t, err, "send treasury ETH transfer")
+	funding.txHash = signed.Hash()
 
+	// A failed balance read must not abort the test here — the sweep is
+	// already registered and recovers the broadcast transfer either way.
 	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		got, err := client.BalanceAt(ctx, to, nil)
-		require.NoError(t, err, "ephemeral sender ETH balance")
-		if got.Cmp(cfg.EVMFundETH) >= 0 {
+		switch {
+		case err != nil:
+			t.Logf("ephemeral sender ETH balance read: %v (retrying)", err)
+		case got.Cmp(cfg.EVMFundETH) >= 0:
 			return
 		}
 		if time.Now().After(deadline) {
@@ -686,13 +701,18 @@ func fundEphemeralEVMSender(t *testing.T, ctx context.Context, cfg *evmToStellar
 	}
 }
 
+// sweepDustWei is the 0.001 ETH below which sweeping costs more gas than it
+// returns.
+const sweepDustWei int64 = 1_000_000_000_000_000
+
 // sweepEphemeralETH returns the ephemeral EVM sender's leftover ETH to the
-// treasury once its test finishes (registered via t.Cleanup). Best-effort by
-// design: it runs on a fresh context (the test's own ctx is cancelled by the
-// time cleanups run) and only logs on failure — it must never flip a finished
+// treasury once its test finishes (registered via t.Cleanup BEFORE funding,
+// so a post-broadcast funding abort still sweeps). Best-effort by design: it
+// runs on a fresh context (the test's own ctx is cancelled by the time
+// cleanups run) and only logs on failure — it must never flip a finished
 // green test red. Skips when the net amount is dust (< 0.001 ETH), where the
 // sweep's own gas would eat most of it.
-func sweepEphemeralETH(t *testing.T, cfg *evmToStellarConfig) {
+func sweepEphemeralETH(t *testing.T, cfg *evmToStellarConfig, funding *evmFundingState) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -707,6 +727,24 @@ func sweepEphemeralETH(t *testing.T, cfg *evmToStellarConfig) {
 
 	from := crypto.PubkeyToAddress(cfg.EVMSender.PublicKey)
 	to := crypto.PubkeyToAddress(cfg.EVMTreasury.PublicKey)
+
+	// A funding transfer still in flight when the test aborted may mine only
+	// now — wait for it to appear before the dust check abandons the key.
+	if funding != nil && funding.txHash != (common.Hash{}) {
+		for {
+			got, err := client.BalanceAt(ctx, from, nil)
+			if err == nil && got.Cmp(big.NewInt(sweepDustWei)) >= 0 {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Logf("sweep: funding tx %s not landed within the sweep budget — the funded %s wei may remain on the ephemeral sender",
+					funding.txHash.Hex(), cfg.EVMFundETH.String())
+				return
+			case <-time.After(5 * time.Second):
+			}
+		}
+	}
 
 	balance, err := client.BalanceAt(ctx, from, nil)
 	if err != nil {
@@ -731,7 +769,7 @@ func sweepEphemeralETH(t *testing.T, cfg *evmToStellarConfig) {
 	fee := new(big.Int).Add(pricing.feeCap, pricing.tip)
 	fee.Mul(fee, new(big.Int).SetUint64(gas))
 	net := new(big.Int).Sub(balance, fee)
-	if net.Sign() <= 0 || net.Cmp(big.NewInt(1_000_000_000_000_000)) < 0 { // < 0.001 ETH
+	if net.Sign() <= 0 || net.Cmp(big.NewInt(sweepDustWei)) < 0 { // < 0.001 ETH
 		t.Logf("sweep: ephemeral sender holds %s wei, below the 0.001 ETH threshold — skipping sweep", balance.String())
 		return
 	}
