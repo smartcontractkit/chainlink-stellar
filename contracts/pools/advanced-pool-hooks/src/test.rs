@@ -20,10 +20,18 @@ fn setup() -> (Env, AdvancedPoolHooksContractClient<'static>, Address) {
     env.mock_all_auths_allowing_non_root_auth();
 
     let owner = Address::generate(&env);
-    let id = env.register(AdvancedPoolHooksContract, ());
-    let client = AdvancedPoolHooksContractClient::new(&env, &id);
     // No allowlist, no threshold, no authorized callers by default.
-    client.initialize(&owner, &Vec::new(&env), &0i128, &Vec::new(&env), &None);
+    let id = env.register(
+        AdvancedPoolHooksContract,
+        (
+            &owner,
+            &Vec::<Address>::new(&env),
+            &0i128,
+            &Vec::<Address>::new(&env),
+            &None::<Address>,
+        ),
+    );
+    let client = AdvancedPoolHooksContractClient::new(&env, &id);
 
     (env, client, owner)
 }
@@ -47,9 +55,17 @@ fn setup_with_allowlist(
     for _ in 0..n {
         allowlist.push_back(Address::generate(&env));
     }
-    let id = env.register(AdvancedPoolHooksContract, ());
+    let id = env.register(
+        AdvancedPoolHooksContract,
+        (
+            &owner,
+            &allowlist,
+            &0i128,
+            &Vec::<Address>::new(&env),
+            &None::<Address>,
+        ),
+    );
     let client = AdvancedPoolHooksContractClient::new(&env, &id);
-    client.initialize(&owner, &allowlist, &0i128, &Vec::new(&env), &None);
 
     (env, client, owner, allowlist)
 }
@@ -589,7 +605,7 @@ fn test_apply_authorized_callers_updates_adds_and_removes() {
 }
 
 #[test]
-fn test_initialize_seeds_authorized_callers_with_dedup() {
+fn test_constructor_seeds_authorized_callers_with_dedup() {
     let env = Env::default();
     env.mock_all_auths_allowing_non_root_auth();
 
@@ -598,9 +614,17 @@ fn test_initialize_seeds_authorized_callers_with_dedup() {
     let pool = Address::generate(&env);
     // [real, real, pool] -> stored = [real, pool] (dup collapsed; no zero entry).
     let authorized = vec![&env, real.clone(), real.clone(), pool.clone()];
-    let id = env.register(AdvancedPoolHooksContract, ());
+    let id = env.register(
+        AdvancedPoolHooksContract,
+        (
+            &owner,
+            &Vec::<Address>::new(&env),
+            &0i128,
+            &authorized,
+            &None::<Address>,
+        ),
+    );
     let client = AdvancedPoolHooksContractClient::new(&env, &id);
-    client.initialize(&owner, &Vec::new(&env), &0i128, &authorized, &None);
 
     let stored = client.get_all_authorized_callers();
     assert_eq!(stored.len(), 2);
@@ -610,7 +634,7 @@ fn test_initialize_seeds_authorized_callers_with_dedup() {
 
 #[test]
 #[should_panic(expected = "Error(Contract, #808)")] // ZeroAddressNotAllowed
-fn test_initialize_rejects_zero_authorized_caller() {
+fn test_constructor_rejects_zero_authorized_caller() {
     // EVM constructor → `_applyAuthorizedCallerUpdates` reverts
     // `ZeroAddressNotAllowed` on a zero add; Stellar matches (unlike the
     // allowlist seeding, which skips zeros per `_applyAllowListUpdates`).
@@ -620,9 +644,16 @@ fn test_initialize_rejects_zero_authorized_caller() {
     let owner = Address::generate(&env);
     let real = Address::generate(&env);
     let authorized = vec![&env, zero_addr(&env), real.clone()];
-    let id = env.register(AdvancedPoolHooksContract, ());
-    let client = AdvancedPoolHooksContractClient::new(&env, &id);
-    client.initialize(&owner, &Vec::new(&env), &0i128, &authorized, &None);
+    env.register(
+        AdvancedPoolHooksContract,
+        (
+            &owner,
+            &Vec::<Address>::new(&env),
+            &0i128,
+            &authorized,
+            &None::<Address>,
+        ),
+    );
 }
 
 #[test]
@@ -637,7 +668,7 @@ fn test_apply_authorized_callers_updates_rejects_zero_add() {
 
 #[test]
 #[should_panic(expected = "Error(Contract, #808)")] // ZeroAddressNotAllowed
-fn test_initialize_rejects_zero_contract_authorized_caller() {
+fn test_constructor_rejects_zero_contract_authorized_caller() {
     // EVM `address(0)` is type-agnostic — a zero is a zero whether the slot
     // expects an EOA or a contract. The shared `is_zero_address` helper checks
     // both strkey kinds, so a zero *contract* hash is rejected just like a zero
@@ -648,18 +679,79 @@ fn test_initialize_rejects_zero_contract_authorized_caller() {
     let owner = Address::generate(&env);
     let real = Address::generate(&env);
     let authorized = vec![&env, zero_contract_addr(&env), real.clone()];
-    let id = env.register(AdvancedPoolHooksContract, ());
-    let client = AdvancedPoolHooksContractClient::new(&env, &id);
-    client.initialize(&owner, &Vec::new(&env), &0i128, &authorized, &None);
+    env.register(
+        AdvancedPoolHooksContract,
+        (
+            &owner,
+            &Vec::<Address>::new(&env),
+            &0i128,
+            &authorized,
+            &None::<Address>,
+        ),
+    );
 }
 
 #[test]
 #[should_panic(expected = "Error(Contract, #808)")] // ZeroAddressNotAllowed
 fn test_apply_authorized_callers_updates_rejects_zero_contract_add() {
-    // Same type-agnostic parity as the initialize variant, via the update path.
+    // Same type-agnostic parity as the constructor variant, via the update path.
     let (_env, client, _owner) = setup();
     let zero = zero_contract_addr(&client.env);
     client.apply_authorized_callers_updates(&Vec::new(&client.env), &vec![&client.env, zero]);
+}
+
+#[test]
+fn test_constructor_sets_every_field() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let owner = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let pool = Address::generate(&env);
+    let (engine, _engine_client) = register_mock_engine(&env);
+    let id = env.register(
+        AdvancedPoolHooksContract,
+        (
+            &owner,
+            &vec![&env, sender.clone()],
+            &777i128,
+            &vec![&env, pool.clone()],
+            &Some(engine.clone()),
+        ),
+    );
+    let client = AdvancedPoolHooksContractClient::new(&env, &id);
+
+    assert_eq!(client.owner(), Some(owner));
+    assert!(client.get_allowlist_enabled());
+    assert_eq!(client.get_allowlist(), vec![&env, sender]);
+    assert_eq!(client.get_threshold_amount(), 777);
+    assert_eq!(client.get_all_authorized_callers(), vec![&env, pool]);
+    assert_eq!(client.get_policy_engine(), Some(engine));
+}
+
+#[test]
+fn test_initialize_is_not_exported() {
+    let (env, client, owner) = setup();
+
+    let args = vec![
+        &env,
+        owner.to_val(),
+        Vec::<Address>::new(&env).to_val(),
+        0i128.try_into_val(&env).unwrap(),
+        Vec::<Address>::new(&env).to_val(),
+        None::<Address>.try_into_val(&env).unwrap(),
+    ];
+    let res = env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &client.address,
+        &Symbol::new(&env, "initialize"),
+        args.clone(),
+    );
+    let missing = env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &client.address,
+        &Symbol::new(&env, "no_such_function"),
+        args,
+    );
+    assert_eq!(res, missing, "initialize must fail as a missing function");
 }
 
 #[test]
@@ -885,7 +977,7 @@ fn test_apply_ccv_config_updates_rejects_inbound_threshold_without_base() {
 // ============================================================
 
 #[test]
-fn test_initialize_skips_zero_and_dedups_allowlist() {
+fn test_constructor_skips_zero_and_dedups_allowlist() {
     let env = Env::default();
     env.mock_all_auths_allowing_non_root_auth();
 
@@ -893,9 +985,17 @@ fn test_initialize_skips_zero_and_dedups_allowlist() {
     let real = Address::generate(&env);
     // [zero, real, real] -> enabled (non-empty), stored = [real] only.
     let allowlist = vec![&env, zero_addr(&env), real.clone(), real.clone()];
-    let id = env.register(AdvancedPoolHooksContract, ());
+    let id = env.register(
+        AdvancedPoolHooksContract,
+        (
+            &owner,
+            &allowlist,
+            &0i128,
+            &Vec::<Address>::new(&env),
+            &None::<Address>,
+        ),
+    );
     let client = AdvancedPoolHooksContractClient::new(&env, &id);
-    client.initialize(&owner, &allowlist, &0i128, &Vec::new(&env), &None);
 
     assert!(client.get_allowlist_enabled());
     let stored = client.get_allowlist();
@@ -996,13 +1096,20 @@ fn test_upgrade_by_owner_swaps_executable_and_emits_event() {
 fn test_upgrade_by_non_owner_rejected() {
     let env = Env::default();
     // No `mock_all_auths`: nobody is authorized, so `require_owner` ->
-    // `owner.require_auth()` fails. `initialize` needs no auth (it only guards
-    // against double-init), so the contract is set up with the owner stored.
-    let contract_id = env.register(AdvancedPoolHooksContract, ());
-    let client = AdvancedPoolHooksContractClient::new(&env, &contract_id);
-
+    // `owner.require_auth()` fails. The constructor needs no auth, so the
+    // contract is still created with the owner stored.
     let owner = Address::generate(&env);
-    client.initialize(&owner, &Vec::new(&env), &0i128, &Vec::new(&env), &None);
+    let contract_id = env.register(
+        AdvancedPoolHooksContract,
+        (
+            &owner,
+            &Vec::<Address>::new(&env),
+            &0i128,
+            &Vec::<Address>::new(&env),
+            &None::<Address>,
+        ),
+    );
+    let client = AdvancedPoolHooksContractClient::new(&env, &contract_id);
 
     let hash = env.deployer().upload_contract_wasm(UPGRADE_TARGET_WASM);
     // Caller is not the owner and the owner does not authorize -> reject before
@@ -1403,9 +1510,17 @@ fn test_set_policy_engine_reverts_when_old_engine_has_no_detach() {
     env.mock_all_auths_allowing_non_root_auth();
 
     let owner = Address::generate(&env);
-    let id = env.register(AdvancedPoolHooksContract, ());
+    let id = env.register(
+        AdvancedPoolHooksContract,
+        (
+            &owner,
+            &Vec::<Address>::new(&env),
+            &0i128,
+            &Vec::<Address>::new(&env),
+            &None::<Address>,
+        ),
+    );
     let client = AdvancedPoolHooksContractClient::new(&env, &id);
-    client.initialize(&owner, &Vec::new(&env), &0i128, &Vec::new(&env), &None);
 
     let no_detach_addr = env.register(NoDetachEngineContract, ());
     let (real_addr, real_client) = register_mock_engine(&env);

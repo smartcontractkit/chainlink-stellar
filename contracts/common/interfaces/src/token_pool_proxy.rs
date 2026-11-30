@@ -30,7 +30,7 @@ pub trait TokenPoolProxyInterface {
         new_admin: soroban_sdk::Address,
         operator: soroban_sdk::Address,
     );
-    fn initialize(
+    fn __constructor(
         env: soroban_sdk::Env,
         owner: soroban_sdk::Address,
         asset: soroban_sdk::Address,

@@ -23,12 +23,12 @@ use events::{LockedEvent, ReleasedEvent};
 const INITIALIZED: Symbol = symbol_short!("INIT");
 const OWNER: Symbol = symbol_short!("OWNER");
 const PENDING_OWNER: Symbol = symbol_short!("PNDGOWNR");
-/// Instance: `LOCKBOX → Address` of the pool's lockbox. Set once at
-/// `initialize` and immutable thereafter — mirrors EVM
+/// Instance: `LOCKBOX → Address` of the pool's lockbox. Set once in
+/// the constructor and immutable thereafter, mirroring EVM
 /// `LockReleaseTokenPool`'s `immutable i_lockBox` constructor arg (a single
 /// lockbox shared by all remote chains; per-chain mapping is the siloed
 /// sibling's design). Soroban has no `immutable` keyword, so immutability is
-/// enforced by `initialize` being one-shot and there being no
+/// enforced by setting it only in the constructor and there being no
 /// `configure_lock_boxes` entrypoint.
 const LOCKBOX: Symbol = symbol_short!("LOCKBOX");
 /// `approve` expiry ledger for pool→lockbox allowance: `ledger.sequence() + this`.
@@ -78,7 +78,7 @@ impl LockReleaseTokenPoolContract {
     // Initialization
     // ------------------------------------------------------------------
 
-    pub fn initialize(
+    pub fn __constructor(
         env: Env,
         owner: Address,
         token: Address,
@@ -88,7 +88,6 @@ impl LockReleaseTokenPoolContract {
         rmn_proxy: Address,
         lock_box: Address,
     ) -> Result<(), CCIPError> {
-        <Self as Initializable>::require_not_initialized(&env)?;
         <Self as Initializable>::init(&env)?;
         <Self as Ownable>::init_owner(&env, &owner)?;
         <Self as BaseTokenPool>::init_pool(&env, &token, token_decimals)?;
@@ -99,9 +98,8 @@ impl LockReleaseTokenPoolContract {
         // setter). The pool consults it directly for curse checks in
         // `lock_or_burn` / `release_or_mint` (NOT via `Router.get_config()`, which
         // would re-enter the Router during `ccip_send`). Soroban has no
-        // `immutable` keyword, so immutability is enforced by `initialize` being
-        // one-shot (`require_not_initialized`) and there being no `set_rmn_proxy`
-        // entrypoint.
+        // `immutable` keyword, so immutability is enforced by setting it only in
+        // the constructor and there being no `set_rmn_proxy` entrypoint.
         <Self as BaseTokenPool>::set_rmn_proxy(&env, &rmn_proxy);
         // The lockbox is validated and stored LAST — EVM constructor ordering: the
         // base `TokenPool` constructor runs first (owner, token, router, RMN
@@ -123,10 +121,10 @@ impl LockReleaseTokenPoolContract {
     }
 
     // ------------------------------------------------------------------
-    // Lock box (immutable — set and validated once at initialize)
+    // Lock box (immutable: set and validated once in the constructor)
     // ------------------------------------------------------------------
 
-    /// Returns the pool's lockbox, fixed at `initialize` (EVM
+    /// Returns the pool's lockbox, fixed at construction (EVM
     /// `LockReleaseTokenPool.getLockBox()`). All remote chains share it;
     /// the per-chain lockbox mapping is the siloed sibling's design (EVM
     /// `SiloedLockReleaseTokenPool.configureLockBoxes`).
@@ -142,7 +140,7 @@ impl LockReleaseTokenPoolContract {
     /// Locks tokens by transferring the source-side fee to the pool and depositing
     /// the post-fee `dest_token_amount` into the pool's lockbox (EVM
     /// `LockReleaseTokenPool._lockOrBurn` → `i_lockBox.deposit` parity — the
-    /// lockbox is fixed at `initialize`). Called by the OnRamp during a
+    /// lockbox is fixed at construction). Called by the OnRamp during a
     /// cross-chain send.
     ///
     /// The caller (OnRamp/Router) must have arranged for the tokens to be
@@ -624,7 +622,7 @@ impl LockReleaseTokenPoolContract {
     }
 
     /// Get the RMN proxy address the pool consults for curse checks (EVM
-    /// `TokenPool.getRmnProxy`). Set once at `initialize` and immutable thereafter
+    /// `TokenPool.getRmnProxy`). Set once in the constructor and immutable thereafter
     /// (mirrors EVM `immutable i_rmnProxy`).
     pub fn get_rmn_proxy(env: Env) -> Option<Address> {
         <Self as BaseTokenPool>::get_rmn_proxy(&env)

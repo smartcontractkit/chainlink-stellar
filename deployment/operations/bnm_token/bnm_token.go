@@ -1,10 +1,13 @@
 package bnm_token
 
 import (
+	"context"
 	"fmt"
 	"math/big"
 
 	cldfops "github.com/smartcontractkit/chainlink-deployments-framework/operations"
+	"github.com/smartcontractkit/chainlink-stellar/bindings"
+	bnmbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/bnm_token"
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
 	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/operations/stellardeps"
@@ -19,43 +22,60 @@ const ContractType = "BnmToken"
 // `BurnMintTokenPool` can mint/burn it with no pool-side changes.
 var Deploy = stellarops.NewDeployOperation("bnm-token:deploy", "Deploys the BnM Soroban token contract from WASM")
 
-// InitializeInput matches BnM `initialize(admin, name, symbol, decimals)`.
-type InitializeInput struct {
-	ContractID string `json:"contract_id"`
-	Admin      string `json:"admin"`
-	Name       string `json:"name"`
-	Symbol     string `json:"symbol"`
-	Decimals   uint32 `json:"decimals"`
+// ConstructorInput holds the BnM token __constructor arguments. Admin becomes
+// owner and first minter.
+type ConstructorInput struct {
+	Admin    string `json:"admin"`
+	Name     string `json:"name"`
+	Symbol   string `json:"symbol"`
+	Decimals uint32 `json:"decimals"`
 }
 
-// Initialize calls BnM `initialize`. The deployer is set as the initial admin
-// and later hands mint authority to the burn-mint pool via `set_admin` (see the
-// `sac_token.SetAdmin` op). No initial supply is minted — BnM is remotely
-// issued; supply tracks bridge flow (mint on inbound, burn on outbound).
-//
-// Uses inline `xdr.ScVal` args (no generated binding client) so the op compiles
-// without the `stellar` CLI binding-generation step; BnM is registered in the
-// binding-gen manifests so macOS can emit a Go binding for future use.
-var Initialize = cldfops.NewOperation(
-	"bnm-token:initialize",
-	stellarops.ContractDeploymentVersion,
-	"Initializes the BnM token with admin, name, symbol, and decimals",
-	func(b cldfops.Bundle, d stellardeps.StellarDeps, in InitializeInput) (stellarops.Void, error) {
-		if in.Admin == "" {
-			return stellarops.Void{}, fmt.Errorf("bnm-token initialize: admin is required")
-		}
-		args := []xdr.ScVal{
-			scval.AddressToScVal(in.Admin),
-			scval.StringToScVal(in.Name),
-			scval.StringToScVal(in.Symbol),
-			scval.Uint32ToScVal(in.Decimals),
-		}
-		if _, err := d.Invoker.InvokeContract(b.GetContext(), in.ContractID, "initialize", args); err != nil {
-			return stellarops.Void{}, err
-		}
-		return stellarops.Void{}, nil
-	},
-)
+// ConstructorArgs encodes the BnM token __constructor arguments.
+func ConstructorArgs(in ConstructorInput) ([]xdr.ScVal, error) {
+	if in.Admin == "" {
+		return nil, fmt.Errorf("bnm-token constructor: admin is required")
+	}
+	return bnmbindings.ConstructorArgs(in.Admin, in.Name, in.Symbol, in.Decimals)
+}
+
+// VerifyConstructed reads back every BnM token constructor field of contractID.
+func VerifyConstructed(ctx context.Context, inv bindings.Invoker, contractID string, want ConstructorInput) error {
+	c := bnmbindings.NewBnmTokenClient(inv, contractID)
+	owner, err := c.Owner(ctx)
+	if err != nil {
+		return err
+	}
+	if err := stellarops.RequireOwner(owner, want.Admin); err != nil {
+		return err
+	}
+	admin, err := c.Admin(ctx)
+	if err != nil {
+		return err
+	}
+	if err := stellarops.RequireField("admin", admin, want.Admin); err != nil {
+		return err
+	}
+	name, err := c.Name(ctx)
+	if err != nil {
+		return err
+	}
+	if err := stellarops.RequireField("name", name, want.Name); err != nil {
+		return err
+	}
+	symbol, err := c.Symbol(ctx)
+	if err != nil {
+		return err
+	}
+	if err := stellarops.RequireField("symbol", symbol, want.Symbol); err != nil {
+		return err
+	}
+	decimals, err := c.Decimals(ctx)
+	if err != nil {
+		return err
+	}
+	return stellarops.RequireField("decimals", decimals, want.Decimals)
+}
 
 // DripInput matches BnM `drip(to)`.
 type DripInput struct {

@@ -12,6 +12,7 @@ import (
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
 	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/ccip/stellarutil"
+	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	cvops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/committee_verifier"
 )
 
@@ -71,7 +72,7 @@ var DeployCommitteeVerifier = cldf_ops.NewSequence(
 			return ComponentDeployOutput{}, fmt.Errorf("encode CommitteeVerifier constructor args: %w", err)
 		}
 		ctx := b.GetContext()
-		return deployConstructedComponent(ctx, b, deps, cvops.Deploy,
+		return DeployConstructedContract(ctx, b, deps, cvops.Deploy,
 			stellarccip.CommitteeVerifierDatastoreRefWithQualifier(in.Qualifier), in.ChainSelector, componentSaltLabel("committee-verifier", in.Qualifier), in.WasmPath, ctorArgs, in.ExistingAddresses,
 			func(contractID string) error {
 				c := cvbindings.NewCommitteeVerifierClient(deps.Invoker, contractID)
@@ -79,17 +80,17 @@ var DeployCommitteeVerifier = cldf_ops.NewSequence(
 				if err != nil {
 					return err
 				}
-				if err := requireOwner(gotOwner, owner); err != nil {
+				if err := stellarops.RequireOwner(gotOwner, owner); err != nil {
 					return err
 				}
 				dynamic, err := c.GetDynamicConfig(ctx)
 				if err != nil {
 					return err
 				}
-				if err := requireField("allowlist admin", ptrString(dynamic.AllowlistAdmin), allowlistAdmin); err != nil {
+				if err := stellarops.RequireField("allowlist admin", ptrString(dynamic.AllowlistAdmin), allowlistAdmin); err != nil {
 					return err
 				}
-				if err := requireField("fee aggregator", ptrString(dynamic.FeeAggregator), feeAggregator); err != nil {
+				if err := stellarops.RequireField("fee aggregator", ptrString(dynamic.FeeAggregator), feeAggregator); err != nil {
 					return err
 				}
 				locations, err := c.GetStorageLocations(ctx)
@@ -103,7 +104,7 @@ var DeployCommitteeVerifier = cldf_ops.NewSequence(
 				if err != nil {
 					return err
 				}
-				if err := requireField("rmn proxy", ptrString(gotRmnProxy), in.RmnProxy); err != nil {
+				if err := stellarops.RequireField("rmn proxy", ptrString(gotRmnProxy), in.RmnProxy); err != nil {
 					return err
 				}
 				// The generated VersionTag submits a transaction; readback only simulates.
@@ -118,7 +119,7 @@ var DeployCommitteeVerifier = cldf_ops.NewSequence(
 				if err != nil {
 					return err
 				}
-				return requireField("version tag", gotTag, versionTag)
+				return stellarops.RequireField("version tag", gotTag, versionTag)
 			})
 	},
 )

@@ -2,7 +2,7 @@
 
 use soroban_sdk::{
     symbol_short, testutils::Address as _, testutils::Events as _, testutils::Ledger, token, vec,
-    Address, Bytes, BytesN, Env, Map, Symbol, TryFromVal, TryIntoVal, Val, Vec,
+    Address, Bytes, BytesN, Env, IntoVal, Map, Symbol, TryFromVal, TryIntoVal, Val, Vec,
 };
 
 use crate::{LockReleaseTokenPoolContract, LockReleaseTokenPoolContractClient};
@@ -266,11 +266,11 @@ mod inbound_release_stub {
 const DEFAULT_REMOTE_CHAIN: u64 = 5009297550715157269;
 
 /// Register real Router + RMN proxy + RMN remote contracts and wire them, returning
-/// the Router address (to pass to the pool's `initialize`). Mirrors the onramp test
+/// the Router address (to pass to the pool constructor). Mirrors the onramp test
 /// wiring; the RMN starts uncursed so happy-path pool operations are unaffected.
 /// (M-6: the pool resolves the RMN via `Router.get_config()` at lock_or_burn /
 /// release_or_mint time, so tests must stand up a real Router + RMN behind the
-/// address passed to `initialize`.)
+/// address passed to the constructor.)
 fn setup_router_with_rmn(env: &Env, owner: &Address) -> (Address, Address) {
     let rmn_remote_id = env.register(RmnRemoteContract, (owner, &Vec::<Address>::new(env)));
 
@@ -305,9 +305,6 @@ fn setup_env() -> (
     let stub_id = env.register(inbound_release_stub::PoolInboundReleaseStub, ());
     let stub_client = inbound_release_stub::PoolInboundReleaseStubClient::new(&env, &stub_id);
 
-    let pool_id = env.register(LockReleaseTokenPoolContract, ());
-    let pool_client = LockReleaseTokenPoolContractClient::new(&env, &pool_id);
-
     let token_admin = Address::generate(&env);
     let token_contract = env.register_stellar_asset_contract_v2(token_admin.clone());
     let token_address = token_contract.address();
@@ -315,22 +312,25 @@ fn setup_env() -> (
     let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
 
     let (router, rmn_proxy) = setup_router_with_rmn(&env, &owner);
-    // The lockbox is fixed at pool `initialize` (EVM `LockReleaseTokenPool`
-    // constructor `i_lockBox`): register + initialize it for the token first,
-    // pass its address into the pool's `initialize`, then authorize the pool
-    // as its sole caller.
-    let lockbox_id = env.register(TokenLockBox, ());
+    // The lockbox is fixed at pool construction (EVM `LockReleaseTokenPool`
+    // constructor `i_lockBox`): create it for the token first, pass its
+    // address to the pool constructor, then authorize the pool as its sole
+    // caller.
+    let lockbox_id = env.register(TokenLockBox, (&owner, &token_address));
     let lockbox_client = TokenLockBoxClient::new(&env, &lockbox_id);
-    lockbox_client.initialize(&owner, &token_address);
-    pool_client.initialize(
-        &owner,
-        &token_address,
-        &7u32,
-        &router,
-        &registry_client.address,
-        &rmn_proxy,
-        &lockbox_id,
+    let pool_id = env.register(
+        LockReleaseTokenPoolContract,
+        (
+            &owner,
+            &token_address,
+            &7u32,
+            &router,
+            &registry_client.address,
+            &rmn_proxy,
+            &lockbox_id,
+        ),
     );
+    let pool_client = LockReleaseTokenPoolContractClient::new(&env, &pool_id);
     lockbox_client.add_allowed_callers(&Vec::from_array(&env, [pool_client.address.clone()]));
 
     (
@@ -347,10 +347,10 @@ fn setup_env() -> (
 }
 
 /// Returns a client over the pool's lockbox — the one fixed at the pool's
-/// `initialize` (EVM `LockReleaseTokenPool.i_lockBox`). The test setups
-/// (`setup_env` and the standalone release-path setup) register + initialize
-/// the lockbox for the pool token, authorize the pool as its sole caller, and
-/// pass its address into the pool's `initialize`; this helper just re-derives
+/// constructor (EVM `LockReleaseTokenPool.i_lockBox`). The test setups
+/// (`setup_env` and the standalone release-path setup) create the lockbox for
+/// the pool token, pass its address to the pool constructor, and authorize the
+/// pool as its sole caller; this helper just re-derives
 /// the client so tests can fund the lockbox (release path) or assert its
 /// balance.
 fn wire_lockbox<'a>(
@@ -393,22 +393,38 @@ fn register_offramp_for_chain(
 }
 
 #[test]
-fn test_initialize() {
-    let (
-        env,
-        pool_client,
-        _owner,
-        token_address,
-        _token_client,
-        _token_admin_client,
-        _registry_client,
-        _stub_client,
-        _auth_onramp,
-    ) = setup_env();
+fn test_constructor_sets_every_field() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
 
-    let pool_token = pool_client.get_token();
-    assert_eq!(pool_token, token_address);
+    let owner = Address::generate(&env);
+    let token_address = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    let registry_id = env.register(RampRegistryContract, (&owner,));
+    let (router, rmn_proxy) = setup_router_with_rmn(&env, &owner);
+    let lockbox_id = env.register(TokenLockBox, (&owner, &token_address));
+    let pool_id = env.register(
+        LockReleaseTokenPoolContract,
+        (
+            &owner,
+            &token_address,
+            &7u32,
+            &router,
+            &registry_id,
+            &rmn_proxy,
+            &lockbox_id,
+        ),
+    );
+    let pool_client = LockReleaseTokenPoolContractClient::new(&env, &pool_id);
+
+    assert_eq!(pool_client.owner(), Some(owner));
+    assert_eq!(pool_client.get_token(), token_address);
     assert_eq!(pool_client.get_token_decimals(), 7);
+    assert_eq!(pool_client.get_router(), Some(router));
+    assert_eq!(pool_client.get_ramp_registry(), Some(registry_id));
+    assert_eq!(pool_client.get_rmn_proxy(), Some(rmn_proxy));
+    assert_eq!(pool_client.get_lock_box(), lockbox_id);
 
     assert!(pool_client.is_supported_token(&token_address));
     let other_token = Address::generate(&env);
@@ -572,10 +588,9 @@ fn chain_update_with_limits(
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")] // AlreadyInitialized
-fn test_initialize_twice_rejected() {
+fn test_initialize_is_not_exported() {
     let (
-        _env,
+        env,
         pool_client,
         owner,
         token_address,
@@ -585,20 +600,27 @@ fn test_initialize_twice_rejected() {
         _stub_client,
         _auth_onramp,
     ) = setup_env();
-    let router = Address::generate(&_env);
-    let rmn_proxy = Address::generate(&_env);
-    // The 8th arg is never reached — `require_not_initialized` reverts with
-    // AlreadyInitialized (#2) before the lockbox is touched.
-    let lock_box = Address::generate(&_env);
-    pool_client.initialize(
-        &owner,
-        &token_address,
-        &7u32,
-        &router,
-        &registry_client.address,
-        &rmn_proxy,
-        &lock_box,
+    let args = vec![
+        &env,
+        owner.to_val(),
+        token_address.to_val(),
+        7u32.into_val(&env),
+        Address::generate(&env).to_val(),
+        registry_client.address.to_val(),
+        Address::generate(&env).to_val(),
+        Address::generate(&env).to_val(),
+    ];
+    let res = env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &pool_client.address,
+        &Symbol::new(&env, "initialize"),
+        args.clone(),
     );
+    let missing = env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &pool_client.address,
+        &Symbol::new(&env, "no_such_function"),
+        args,
+    );
+    assert_eq!(res, missing, "initialize must fail as a missing function");
 }
 
 #[test]
@@ -1131,8 +1153,6 @@ fn test_release_or_mint_scales_down_remote_more_decimals() {
     let env = Env::default();
     env.mock_all_auths_allowing_non_root_auth();
 
-    let pool_id = env.register(LockReleaseTokenPoolContract, ());
-    let pool_client = LockReleaseTokenPoolContractClient::new(&env, &pool_id);
     let owner = Address::generate(&env);
     let token_admin = Address::generate(&env);
     let token_contract = env.register_stellar_asset_contract_v2(token_admin.clone());
@@ -1150,20 +1170,23 @@ fn test_release_or_mint_scales_down_remote_more_decimals() {
 
     let local_decimals: u32 = 6;
     let (router, rmn_proxy) = setup_router_with_rmn(&env, &owner);
-    // The lockbox is fixed at pool `initialize` (EVM `i_lockBox`): stand it up
+    // The lockbox is fixed at pool construction (EVM `i_lockBox`): stand it up
     // first, then authorize the pool as its sole caller.
-    let lockbox_id = env.register(TokenLockBox, ());
+    let lockbox_id = env.register(TokenLockBox, (&owner, &token_address));
     let lockbox_client = TokenLockBoxClient::new(&env, &lockbox_id);
-    lockbox_client.initialize(&owner, &token_address);
-    pool_client.initialize(
-        &owner,
-        &token_address,
-        &local_decimals,
-        &router,
-        &registry_client.address,
-        &rmn_proxy,
-        &lockbox_id,
+    let pool_id = env.register(
+        LockReleaseTokenPoolContract,
+        (
+            &owner,
+            &token_address,
+            &local_decimals,
+            &router,
+            &registry_client.address,
+            &rmn_proxy,
+            &lockbox_id,
+        ),
     );
+    let pool_client = LockReleaseTokenPoolContractClient::new(&env, &pool_id);
     lockbox_client.add_allowed_callers(&Vec::from_array(&env, [pool_client.address.clone()]));
 
     let remote_chain: u64 = DEFAULT_REMOTE_CHAIN;
@@ -1198,12 +1221,11 @@ fn test_release_or_mint_scales_down_remote_more_decimals() {
 }
 
 #[test]
-fn test_initialize_rejects_decimals_above_uint8() {
+#[should_panic(expected = "Error(Contract, #309)")] // InvalidPoolTokenDecimals
+fn test_constructor_rejects_decimals_above_uint8() {
     let env = Env::default();
     env.mock_all_auths_allowing_non_root_auth();
 
-    let pool_id = env.register(LockReleaseTokenPoolContract, ());
-    let pool_client = LockReleaseTokenPoolContractClient::new(&env, &pool_id);
     let owner = Address::generate(&env);
     let token_admin = Address::generate(&env);
     let token_contract = env.register_stellar_asset_contract_v2(token_admin);
@@ -1212,20 +1234,51 @@ fn test_initialize_rejects_decimals_above_uint8() {
     let ramp_registry = Address::generate(&env);
     let rmn_proxy = Address::generate(&env);
 
-    // The 8th arg is never reached — `init_pool` rejects the decimals (#309)
-    // before the lockbox is validated (EVM constructor ordering: base pool
-    // constructor first, lockbox validation in the derived body).
+    // `init_pool` rejects the decimals before the lockbox is validated (EVM
+    // constructor ordering: base pool constructor first, lockbox check after),
+    // so the lockbox arg is never reached.
     let lock_box = Address::generate(&env);
-    let r = pool_client.try_initialize(
-        &owner,
-        &token_address,
-        &256u32,
-        &router,
-        &ramp_registry,
-        &rmn_proxy,
-        &lock_box,
+    env.register(
+        LockReleaseTokenPoolContract,
+        (
+            &owner,
+            &token_address,
+            &256u32,
+            &router,
+            &ramp_registry,
+            &rmn_proxy,
+            &lock_box,
+        ),
     );
-    assert_eq!(r, Err(Ok(CCIPError::InvalidPoolTokenDecimals)));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #52)")] // InvalidConfig
+fn test_constructor_rejects_lockbox_for_another_token() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let owner = Address::generate(&env);
+    let token_address = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    let other_token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    let lockbox_id = env.register(TokenLockBox, (&owner, &other_token));
+
+    env.register(
+        LockReleaseTokenPoolContract,
+        (
+            &owner,
+            &token_address,
+            &7u32,
+            &Address::generate(&env),
+            &Address::generate(&env),
+            &Address::generate(&env),
+            &lockbox_id,
+        ),
+    );
 }
 
 // ================================================================
@@ -2858,33 +2911,32 @@ fn upgraded_event_hash(env: &Env, contract: &Address) -> BytesN<32> {
     panic!("expected Upgraded event with new_wasm_hash from contract");
 }
 
-/// Minimal initialized pool: `initialize` only stores its address args — the
+/// Minimal constructed pool: the constructor only stores its address args, with
 /// one exception is the lockbox, which it cross-calls (`is_token_supported`;
 /// EVM `i_lockBox` constructor validation). The lockbox itself never calls the
 /// token (it just compares its stored token), so a real `TokenLockBox`
 /// registered for a dummy token satisfies the check while every other arg
 /// stays a dummy `Address::generate`.
 fn setup_pool_for_upgrade(env: &Env) -> LockReleaseTokenPoolContractClient<'static> {
-    let contract_id = env.register(LockReleaseTokenPoolContract, ());
-    let client = LockReleaseTokenPoolContractClient::new(env, &contract_id);
     let owner = Address::generate(env);
     // The lockbox must hold the SAME token the pool registers — each
     // `Address::generate` call yields a fresh address, so generating it once
     // and sharing it is what makes `is_token_supported(token)` true.
     let token = Address::generate(env);
-    let lockbox_id = env.register(TokenLockBox, ());
-    let lockbox = TokenLockBoxClient::new(env, &lockbox_id);
-    lockbox.initialize(&owner, &token);
-    client.initialize(
-        &owner,
-        &token,
-        &18,
-        &Address::generate(env),
-        &Address::generate(env),
-        &Address::generate(env),
-        &lockbox_id,
+    let lockbox_id = env.register(TokenLockBox, (&owner, &token));
+    let contract_id = env.register(
+        LockReleaseTokenPoolContract,
+        (
+            &owner,
+            &token,
+            &18u32,
+            &Address::generate(env),
+            &Address::generate(env),
+            &Address::generate(env),
+            &lockbox_id,
+        ),
     );
-    client
+    LockReleaseTokenPoolContractClient::new(env, &contract_id)
 }
 
 #[test]
@@ -2921,9 +2973,8 @@ fn test_upgrade_by_owner_swaps_executable_and_emits_event() {
 fn test_upgrade_by_non_owner_rejected() {
     let env = Env::default();
     // No `mock_all_auths`: nobody is authorized, so `require_owner` ->
-    // `owner.require_auth()` fails. `initialize` needs no auth (it only stores
-    // its args + guards against double-init), so the contract is set up with
-    // the owner stored.
+    // `owner.require_auth()` fails. The constructor needs no auth, so the
+    // contract is still created with the owner stored.
     let client = setup_pool_for_upgrade(&env);
 
     let hash = env.deployer().upload_contract_wasm(UPGRADE_TARGET_WASM);

@@ -32,6 +32,20 @@ func (c *LinkTokenClient) ContractID() string {
 	return c.contractID
 }
 
+// ConstructorArgs encodes the LinkToken __constructor arguments in spec order.
+func ConstructorArgs(admin string, name string, symbol string, decimals uint32) ([]xdr.ScVal, error) {
+	adminVal, err := scval.CheckedAddressToScVal(admin)
+	if err != nil {
+		return nil, fmt.Errorf("encode constructor arg admin: %w", err)
+	}
+	return []xdr.ScVal{
+		adminVal,
+		scval.StringToScVal(name),
+		scval.StringToScVal(symbol),
+		scval.Uint32ToScVal(decimals),
+	}, nil
+}
+
 // Burn calls the burn function on the contract.
 func (c *LinkTokenClient) Burn(ctx context.Context, from string, amount *big.Int) error {
 	args := []xdr.ScVal{
@@ -351,24 +365,6 @@ func (c *LinkTokenClient) Authorized(ctx context.Context, id string) (bool, erro
 		return false, fmt.Errorf("expected bool return type")
 	}
 	return v, nil
-}
-
-// Initialize calls the initialize function on the contract.
-func (c *LinkTokenClient) Initialize(ctx context.Context, admin string, name string, symbol string, decimals uint32) error {
-	args := []xdr.ScVal{
-		scval.AddressToScVal(admin),
-		scval.StringToScVal(name),
-		scval.StringToScVal(symbol),
-		scval.Uint32ToScVal(decimals),
-	}
-
-	result, err := c.invoker.InvokeContract(ctx, c.contractID, "initialize", args)
-	if err != nil {
-		return fmt.Errorf("failed to call initialize: %w", err)
-	}
-
-	_ = result // void return
-	return nil
 }
 
 // GetMinters calls the get_minters function on the contract.

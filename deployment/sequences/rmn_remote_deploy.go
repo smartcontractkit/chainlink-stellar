@@ -11,8 +11,8 @@ import (
 	rmnremotebindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/rmn_remote"
 	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/mcmsutil"
+	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	rmnremoteops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/rmn_remote"
-	"github.com/smartcontractkit/chainlink-stellar/deployment/operations/stellardeps"
 )
 
 // DeployRMNRemoteInput creates the RMN Remote contract.
@@ -57,7 +57,7 @@ var DeployRMNRemote = cldf_ops.NewSequence(
 			return ComponentDeployOutput{}, fmt.Errorf("encode RMN Remote constructor args: %w", err)
 		}
 		ctx := b.GetContext()
-		return deployConstructedComponent(ctx, b, deps, rmnremoteops.Deploy,
+		return DeployConstructedContract(ctx, b, deps, rmnremoteops.Deploy,
 			stellarccip.RMNRemoteDatastoreRef(), in.ChainSelector, "rmn-remote", in.WasmPath, ctorArgs, in.ExistingAddresses,
 			func(contractID string) error {
 				c := rmnremotebindings.NewRmnRemoteClient(deps.Invoker, contractID)
@@ -65,7 +65,7 @@ var DeployRMNRemote = cldf_ops.NewSequence(
 				if err != nil {
 					return err
 				}
-				if err := requireOwner(gotOwner, owner); err != nil {
+				if err := stellarops.RequireOwner(gotOwner, owner); err != nil {
 					return err
 				}
 				admins, err := c.GetCurseAdmins(ctx)
@@ -86,18 +86,4 @@ func defaultOwner(owner, deployerAddress string) string {
 		return deployerAddress
 	}
 	return owner
-}
-
-// withComponentIdempotencyKey scopes a singleton component op's reports to the
-// chain. Multi-instance components (per-token pools, per-token hooks) must use
-// withComponentInstanceIdempotencyKey instead.
-func withComponentIdempotencyKey[IN any](chainSelector uint64) cldf_ops.ExecuteOption[IN, stellardeps.StellarDeps] {
-	return cldf_ops.WithIdempotencyKey[IN, stellardeps.StellarDeps](componentIdempotencyKey(chainSelector, ""))
-}
-
-// withComponentInstanceIdempotencyKey scopes a multi-instance component op's
-// reports to the chain and the instance (its qualifier), so deploying a second
-// pool or hooks contract never reuses the first instance's cached op report.
-func withComponentInstanceIdempotencyKey[IN any](chainSelector uint64, qualifier string) cldf_ops.ExecuteOption[IN, stellardeps.StellarDeps] {
-	return cldf_ops.WithIdempotencyKey[IN, stellardeps.StellarDeps](componentIdempotencyKey(chainSelector, qualifier))
 }

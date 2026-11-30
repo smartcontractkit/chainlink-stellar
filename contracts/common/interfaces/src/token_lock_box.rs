@@ -18,7 +18,7 @@ pub trait TokenLockBoxInterface {
         recipient: soroban_sdk::Address,
     ) -> Result<(), CCIPError>;
     fn get_token(env: soroban_sdk::Env) -> Result<soroban_sdk::Address, CCIPError>;
-    fn initialize(
+    fn __constructor(
         env: soroban_sdk::Env,
         owner: soroban_sdk::Address,
         token: soroban_sdk::Address,

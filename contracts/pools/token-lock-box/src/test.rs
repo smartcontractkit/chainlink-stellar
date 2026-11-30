@@ -18,18 +18,37 @@ fn setup() -> (Env, Address, Address, Address, TokenLockBoxClient<'static>) {
     let token_contract = env.register_stellar_asset_contract_v2(token_admin.clone());
     let token_addr = token_contract.address();
 
-    let lockbox_id = env.register(TokenLockBox, ());
+    let lockbox_id = env.register(TokenLockBox, (&owner, &token_addr));
     let client = TokenLockBoxClient::new(&env, &lockbox_id);
-    client.initialize(&owner, &token_addr);
 
     (env, owner, token_addr, token_admin, client)
 }
 
 #[test]
-fn initialize_and_get_token() {
-    let (_env, _owner, token_addr, _admin, client) = setup();
+fn test_constructor_sets_owner_token_and_empty_callers() {
+    let (_env, owner, token_addr, _admin, client) = setup();
+    assert_eq!(client.owner(), Some(owner));
     assert_eq!(client.get_token(), token_addr);
     assert!(client.is_token_supported(&token_addr));
+    assert_eq!(client.get_allowed_callers().len(), 0);
+}
+
+#[test]
+fn test_initialize_is_not_exported() {
+    let (env, owner, token_addr, _admin, client) = setup();
+
+    let args = vec![&env, owner.to_val(), token_addr.to_val()];
+    let res = env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &client.address,
+        &Symbol::new(&env, "initialize"),
+        args.clone(),
+    );
+    let missing = env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &client.address,
+        &Symbol::new(&env, "no_such_function"),
+        args,
+    );
+    assert_eq!(res, missing, "initialize must fail as a missing function");
 }
 
 #[test]
@@ -178,17 +197,15 @@ fn test_upgrade_by_owner_swaps_executable_and_emits_event() {
 fn test_upgrade_by_non_owner_rejected() {
     let env = Env::default();
     // No `mock_all_auths`: nobody is authorized, so `require_owner` ->
-    // `owner.require_auth()` fails. `initialize` needs no auth (it only stores
-    // its args + guards against double-init), so the contract is set up with
-    // the owner stored.
+    // `owner.require_auth()` fails. The constructor needs no auth, so the
+    // contract is still created with the owner stored.
     let owner = Address::generate(&env);
     let token_admin = Address::generate(&env);
     let token_contract = env.register_stellar_asset_contract_v2(token_admin.clone());
     let token_addr = token_contract.address();
 
-    let contract_id = env.register(TokenLockBox, ());
+    let contract_id = env.register(TokenLockBox, (&owner, &token_addr));
     let client = TokenLockBoxClient::new(&env, &contract_id);
-    client.initialize(&owner, &token_addr);
 
     let hash = env.deployer().upload_contract_wasm(UPGRADE_TARGET_WASM);
     // Caller is not the owner and the owner does not authorize -> reject before

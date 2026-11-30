@@ -1948,23 +1948,23 @@ fn setup_token_transfer_lane_with_pool(mock_pool: Option<Address>) -> TokenTrans
     let pool_id = if let Some(mp) = mock_pool.clone() {
         mp
     } else {
-        let pool_id = env.register(LockReleaseTokenPoolContract, ());
-        let pool_client = LockReleaseTokenPoolContractClient::new(&env, &pool_id);
-        // The lockbox is fixed at pool `initialize` (EVM
-        // `LockReleaseTokenPool.i_lockBox` constructor arg): stand it up first
-        // and pass its address into the pool's `initialize`.
-        let lockbox_id = env.register(TokenLockBox, ());
+        // The lockbox is fixed at pool construction (EVM `i_lockBox` constructor arg):
+        // stand it up first and pass its address to the pool constructor.
+        let lockbox_id = env.register(TokenLockBox, (&owner, &transfer_token));
         let lockbox_client = TokenLockBoxClient::new(&env, &lockbox_id);
-        lockbox_client.initialize(&owner, &transfer_token);
-        pool_client.initialize(
-            &owner,
-            &transfer_token,
-            &7u32,
-            &router_id,
-            &ramp_registry_client.address,
-            &rmn_proxy_id,
-            &lockbox_id,
+        let pool_id = env.register(
+            LockReleaseTokenPoolContract,
+            (
+                &owner,
+                &transfer_token,
+                &7u32,
+                &router_id,
+                &ramp_registry_client.address,
+                &rmn_proxy_id,
+                &lockbox_id,
+            ),
         );
+        let pool_client = LockReleaseTokenPoolContractClient::new(&env, &pool_id);
         lockbox_client.add_allowed_callers(&vec![&env, pool_client.address.clone()]);
 
         let remote_pool = Bytes::from_slice(&env, &[0x11u8; 20]);
@@ -2949,25 +2949,26 @@ fn test_ccip_send_emits_token_pool_receipt_before_executor_and_network_fee() {
     let ramp_registry_id = env.register(RampRegistryContract, (&owner,));
     let ramp_registry_client = RampRegistryContractClient::new(&env, &ramp_registry_id);
 
-    let pool_id = env.register(LockReleaseTokenPoolContract, ());
-    let pool_client = LockReleaseTokenPoolContractClient::new(&env, &pool_id);
-    // The lockbox is fixed at pool `initialize` (EVM `i_lockBox` constructor arg):
-    // stand it up first and pass its address into the pool's `initialize`.
-    let lockbox_id = env.register(TokenLockBox, ());
+    // The lockbox is fixed at pool construction (EVM `i_lockBox` constructor arg):
+    // stand it up first and pass its address to the pool constructor.
+    let lockbox_id = env.register(TokenLockBox, (&owner, &transfer_token));
     let lockbox_client = TokenLockBoxClient::new(&env, &lockbox_id);
-    lockbox_client.initialize(&owner, &transfer_token);
-    pool_client.initialize(
-        &owner,
-        &transfer_token,
-        &7u32,
-        &router_id,
-        &ramp_registry_client.address,
-        &rmn_proxy_id,
-        &lockbox_id,
+    let pool_id = env.register(
+        LockReleaseTokenPoolContract,
+        (
+            &owner,
+            &transfer_token,
+            &7u32,
+            &router_id,
+            &ramp_registry_client.address,
+            &rmn_proxy_id,
+            &lockbox_id,
+        ),
     );
+    let pool_client = LockReleaseTokenPoolContractClient::new(&env, &pool_id);
     lockbox_client.add_allowed_callers(&vec![&env, pool_client.address.clone()]);
     // M-6: the pool's `lock_or_burn` curse check reads the RMN proxy from pool
-    // storage (set at `initialize`, mirroring EVM's immutable constructor arg), not
+    // storage (set in the constructor, mirroring EVM's immutable constructor arg), not
     // via `Router.get_config()` (which would re-enter the Router mid-`ccip_send`).
     // `rmn_proxy_id` is the same RMN proxy the Router was initialized with above.
 
@@ -3302,23 +3303,23 @@ where
     let ramp_registry_id = env.register(RampRegistryContract, (&owner,));
     let ramp_registry_client = RampRegistryContractClient::new(&env, &ramp_registry_id);
 
-    let pool_id = env.register(LockReleaseTokenPoolContract, ());
-    let pool_client = LockReleaseTokenPoolContractClient::new(&env, &pool_id);
-    // The lockbox is fixed at pool `initialize` (EVM `i_lockBox` constructor
-    // arg): stand it up first and pass its address into the pool's
-    // `initialize`.
-    let lockbox_id = env.register(TokenLockBox, ());
+    // The lockbox is fixed at pool construction (EVM `i_lockBox` constructor arg):
+    // stand it up first and pass its address to the pool constructor.
+    let lockbox_id = env.register(TokenLockBox, (&owner, &transfer_token));
     let lockbox_client = TokenLockBoxClient::new(&env, &lockbox_id);
-    lockbox_client.initialize(&owner, &transfer_token);
-    pool_client.initialize(
-        &owner,
-        &transfer_token,
-        &7u32,
-        &router_id,
-        &ramp_registry_client.address,
-        &rmn_proxy_id,
-        &lockbox_id,
+    let pool_id = env.register(
+        LockReleaseTokenPoolContract,
+        (
+            &owner,
+            &transfer_token,
+            &7u32,
+            &router_id,
+            &ramp_registry_client.address,
+            &rmn_proxy_id,
+            &lockbox_id,
+        ),
     );
+    let pool_client = LockReleaseTokenPoolContractClient::new(&env, &pool_id);
     lockbox_client.add_allowed_callers(&vec![&env, pool_client.address.clone()]);
 
     let remote_pool = Bytes::from_slice(&env, &[0x11u8; 20]);
@@ -3587,20 +3588,22 @@ fn test_token_issuer_uses_own_ccv_for_token_pool_via_advanced_hooks() {
     let env = &lane.env;
     let evm = lane.evm_chain_selector;
 
-    // The issuer == the pool owner (the principal that initialized the pool).
+    // The issuer == the pool owner (the principal that created the pool).
     // They deploy + own an AdvancedPoolHooks contract.
-    let hooks_id = env.register(AdvancedPoolHooksContract, ());
-    let hooks_client = AdvancedPoolHooksContractClient::new(env, &hooks_id);
     // Authorize the issuer's token pool as a hook caller so its
     // `preflight_check(caller=pool)` call passes the EVM `_validateCaller`
     // analogue (only authorized pools may invoke the hooks).
-    hooks_client.initialize(
-        &lane.owner,
-        &Vec::new(env),
-        &0i128,
-        &vec![env, lane.pool_id.clone()],
-        &None,
+    let hooks_id = env.register(
+        AdvancedPoolHooksContract,
+        (
+            &lane.owner,
+            &Vec::<Address>::new(env),
+            &0i128,
+            &vec![env, lane.pool_id.clone()],
+            &None::<Address>,
+        ),
     );
+    let hooks_client = AdvancedPoolHooksContractClient::new(env, &hooks_id);
 
     // Wire the issuer-owned hooks to their token pool (pool-owner-gated; auth is
     // mocked and the issuer IS the pool owner).
@@ -3754,15 +3757,17 @@ fn test_special_ccv_augments_defaults_and_coexists_with_default_only_token() {
     ]);
 
     // --- Token S: wire AdvancedPoolHooks on lane.pool_id in AUGMENT mode ---
-    let hooks_id = env.register(AdvancedPoolHooksContract, ());
-    let hooks_client = AdvancedPoolHooksContractClient::new(env, &hooks_id);
-    hooks_client.initialize(
-        &lane.owner,
-        &Vec::new(env),
-        &0i128,
-        &vec![env, lane.pool_id.clone()],
-        &None,
+    let hooks_id = env.register(
+        AdvancedPoolHooksContract,
+        (
+            &lane.owner,
+            &Vec::<Address>::new(env),
+            &0i128,
+            &vec![env, lane.pool_id.clone()],
+            &None::<Address>,
+        ),
     );
+    let hooks_client = AdvancedPoolHooksContractClient::new(env, &hooks_id);
     let pool_client = LockReleaseTokenPoolContractClient::new(env, &lane.pool_id);
     pool_client.set_advanced_pool_hooks(&hooks_id);
 
@@ -3807,23 +3812,23 @@ fn test_special_ccv_augments_defaults_and_coexists_with_default_only_token() {
     let second_rmn_proxy_id = env.register(RmnProxyContract, (&lane.owner, &second_rmn_remote_id));
     let second_rmn_proxy_client = RmnProxyContractClient::new(env, &second_rmn_proxy_id);
 
-    let second_pool_id = env.register(LockReleaseTokenPoolContract, ());
-    let second_pool_client = LockReleaseTokenPoolContractClient::new(env, &second_pool_id);
-    // The lockbox is fixed at pool `initialize` (EVM `i_lockBox` constructor
-    // arg): stand it up first and pass its address into the pool's
-    // `initialize`.
-    let second_lockbox_id = env.register(TokenLockBox, ());
+    // The lockbox is fixed at pool construction (EVM `i_lockBox` constructor arg):
+    // stand it up first and pass its address to the pool constructor.
+    let second_lockbox_id = env.register(TokenLockBox, (&lane.owner, &second_token));
     let second_lockbox_client = TokenLockBoxClient::new(env, &second_lockbox_id);
-    second_lockbox_client.initialize(&lane.owner, &second_token);
-    second_pool_client.initialize(
-        &lane.owner,
-        &second_token,
-        &7u32,
-        &lane.router_client.address.clone(),
-        &second_ramp_registry_client.address,
-        &second_rmn_proxy_id,
-        &second_lockbox_id,
+    let second_pool_id = env.register(
+        LockReleaseTokenPoolContract,
+        (
+            &lane.owner,
+            &second_token,
+            &7u32,
+            &lane.router_client.address.clone(),
+            &second_ramp_registry_client.address,
+            &second_rmn_proxy_id,
+            &second_lockbox_id,
+        ),
     );
+    let second_pool_client = LockReleaseTokenPoolContractClient::new(env, &second_pool_id);
     second_lockbox_client.add_allowed_callers(&vec![env, second_pool_client.address.clone()]);
     second_pool_client.apply_chain_updates(
         &vec![

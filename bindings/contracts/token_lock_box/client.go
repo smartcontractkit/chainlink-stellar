@@ -32,6 +32,22 @@ func (c *TokenLockBoxClient) ContractID() string {
 	return c.contractID
 }
 
+// ConstructorArgs encodes the TokenLockBox __constructor arguments in spec order.
+func ConstructorArgs(owner string, token string) ([]xdr.ScVal, error) {
+	ownerVal, err := scval.CheckedAddressToScVal(owner)
+	if err != nil {
+		return nil, fmt.Errorf("encode constructor arg owner: %w", err)
+	}
+	tokenVal, err := scval.CheckedAddressToScVal(token)
+	if err != nil {
+		return nil, fmt.Errorf("encode constructor arg token: %w", err)
+	}
+	return []xdr.ScVal{
+		ownerVal,
+		tokenVal,
+	}, nil
+}
+
 // Owner calls the owner function on the contract.
 func (c *TokenLockBoxClient) Owner(ctx context.Context) (*string, error) {
 	args := []xdr.ScVal{}
@@ -118,22 +134,6 @@ func (c *TokenLockBoxClient) GetToken(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return v, nil
-}
-
-// Initialize calls the initialize function on the contract.
-func (c *TokenLockBoxClient) Initialize(ctx context.Context, owner string, token string) error {
-	args := []xdr.ScVal{
-		scval.AddressToScVal(owner),
-		scval.AddressToScVal(token),
-	}
-
-	result, err := c.invoker.InvokeContract(ctx, c.contractID, "initialize", args)
-	if err != nil {
-		return fmt.Errorf("failed to call initialize: %w", err)
-	}
-
-	_ = result // void return
-	return nil
 }
 
 // AcceptOwnership calls the accept_ownership function on the contract.

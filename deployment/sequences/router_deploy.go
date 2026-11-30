@@ -8,6 +8,7 @@ import (
 
 	routerbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/router"
 	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
+	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	routerops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/router"
 )
 
@@ -38,7 +39,7 @@ var DeployRouter = cldf_ops.NewSequence(
 			return ComponentDeployOutput{}, fmt.Errorf("encode Router constructor args: %w", err)
 		}
 		ctx := b.GetContext()
-		return deployConstructedComponent(ctx, b, deps, routerops.Deploy,
+		return DeployConstructedContract(ctx, b, deps, routerops.Deploy,
 			stellarccip.RouterDatastoreRef(), in.ChainSelector, "router", in.WasmPath, ctorArgs, in.ExistingAddresses,
 			func(contractID string) error {
 				c := routerbindings.NewRouterClient(deps.Invoker, contractID)
@@ -46,14 +47,14 @@ var DeployRouter = cldf_ops.NewSequence(
 				if err != nil {
 					return err
 				}
-				if err := requireOwner(gotOwner, owner); err != nil {
+				if err := stellarops.RequireOwner(gotOwner, owner); err != nil {
 					return err
 				}
 				config, err := c.GetConfig(ctx)
 				if err != nil {
 					return err
 				}
-				return requireField("rmn proxy", config.RmnProxy, in.RmnProxy)
+				return stellarops.RequireField("rmn proxy", config.RmnProxy, in.RmnProxy)
 			})
 	},
 )

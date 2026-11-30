@@ -133,13 +133,12 @@ impl TokenPoolProxy {
         <Self as Ownable>::accept_ownership(&env)
     }
 
-    /// One-time setup. `owner` governs the allowlist and SAC admin functions;
+    /// Constructor. `owner` governs the allowlist and SAC admin functions;
     /// `asset` is the SAC this proxy administers.
     ///
     /// Does not require the proxy to already be the SAC admin: the issuer runs
     /// `sac.set_admin(proxy)` after deployment, and mints fail until it does.
-    pub fn initialize(env: Env, owner: Address, asset: Address) -> Result<(), CCIPError> {
-        <Self as Initializable>::require_not_initialized(&env)?;
+    pub fn __constructor(env: Env, owner: Address, asset: Address) -> Result<(), CCIPError> {
         <Self as Initializable>::init(&env)?;
         <Self as Ownable>::init_owner(&env, &owner)?;
         env.storage().instance().set(&ASSET, &asset);
@@ -391,7 +390,7 @@ fn write_caller(env: &Env, caller: &Address, config: &CallerConfig) {
 }
 
 /// Address of the administered SAC. Only called after `require_initialized`,
-/// which guarantees `initialize` stored it.
+/// which guarantees the constructor stored it.
 fn read_asset(env: &Env) -> Address {
     env.storage()
         .instance()

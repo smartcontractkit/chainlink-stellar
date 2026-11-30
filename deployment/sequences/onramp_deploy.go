@@ -8,6 +8,7 @@ import (
 
 	onrampbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/onramp"
 	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
+	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	onrampops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/onramp"
 )
 
@@ -76,7 +77,7 @@ var DeployOnRamp = cldf_ops.NewSequence(
 			return ComponentDeployOutput{}, fmt.Errorf("encode OnRamp constructor args: %w", err)
 		}
 		ctx := b.GetContext()
-		return deployConstructedComponent(ctx, b, deps, onrampops.Deploy,
+		return DeployConstructedContract(ctx, b, deps, onrampops.Deploy,
 			stellarccip.OnRampDatastoreRef(), in.ChainSelector, "onramp", in.WasmPath, ctorArgs, in.ExistingAddresses,
 			func(contractID string) error {
 				c := onrampbindings.NewOnRampClient(deps.Invoker, contractID)
@@ -84,21 +85,21 @@ var DeployOnRamp = cldf_ops.NewSequence(
 				if err != nil {
 					return err
 				}
-				if err := requireOwner(gotOwner, owner); err != nil {
+				if err := stellarops.RequireOwner(gotOwner, owner); err != nil {
 					return err
 				}
 				static, err := c.GetStaticConfig(ctx)
 				if err != nil {
 					return err
 				}
-				if err := requireField("static config", *static, staticConfig); err != nil {
+				if err := stellarops.RequireField("static config", *static, staticConfig); err != nil {
 					return err
 				}
 				dynamic, err := c.GetDynamicConfig(ctx)
 				if err != nil {
 					return err
 				}
-				return requireField("dynamic config", *dynamic, dynamicConfig)
+				return stellarops.RequireField("dynamic config", *dynamic, dynamicConfig)
 			})
 	},
 )

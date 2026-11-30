@@ -90,56 +90,50 @@ func deployLegacyLockReleasePool(ctx context.Context, opBundle cldfops.Bundle, h
 	// needed — a test exercising the legacy pool only has to `apply_chain_updates`
 	// for its remote chains.
 	lockBoxSalt := stellardeployment.GenerateDeterministicSalt(deployerAddr, "legacy-token-lock-box")
-	lockBoxRep, err := cldfops.ExecuteOperation(opBundle, tlbops.Deploy, deps, stellarops.DeployInput{WasmPath: lockBoxWasm, Salt: lockBoxSalt})
+	lockBoxID, err := deployLockBox(ctx, opBundle, deps, lockBoxWasm, lockBoxSalt, tlbops.ConstructorInput{Owner: deployerAddr, Token: tokenContractID})
 	if err != nil {
-		return fmt.Errorf("deploy legacy pool token lock box: %w", err)
-	}
-	lockBoxID := lockBoxRep.Output.ContractID
-	if _, err := cldfops.ExecuteOperation(opBundle, tlbops.Initialize, deps, tlbops.InitializeInput{
-		ContractID: lockBoxID,
-		Owner:      deployerAddr,
-		Token:      tokenContractID,
-	}); err != nil {
-		return fmt.Errorf("initialize legacy pool token lock box: %w", err)
+		return fmt.Errorf("legacy pool: %w", err)
 	}
 	host.Logger().Info().Str("contractID", lockBoxID).Msg("Legacy pool token lock box deployed")
 
-	poolSalt := stellardeployment.GenerateDeterministicSalt(deployerAddr, "lock-release-pool")
-	poolRep, err := cldfops.ExecuteOperation(opBundle, poolops.Deploy, deps, stellarops.DeployInput{WasmPath: poolWasmPath, Salt: poolSalt})
-	if err != nil {
-		return fmt.Errorf("failed to deploy legacy LockRelease pool: %w", err)
-	}
-	poolContractID := poolRep.Output.ContractID
-	host.SetLegacyLockReleasePool(poolContractID)
-	host.Logger().Info().Str("contractID", poolContractID).Msg("Legacy LockRelease pool deployed")
-
 	routerContractID := host.RouterContractID()
 	if routerContractID == "" {
-		return fmt.Errorf("router contract ID is empty; token pool initialize requires router (deploy core CCIP first)")
+		return fmt.Errorf("router contract ID is empty; token pool constructor requires router (deploy core CCIP first)")
 	}
 	rampRegistryContractID := host.RampRegistryContractID()
 	if rampRegistryContractID == "" {
-		return fmt.Errorf("ramp registry contract ID is empty; token pool initialize requires ramp registry (deploy core CCIP first)")
+		return fmt.Errorf("ramp registry contract ID is empty; token pool constructor requires ramp registry (deploy core CCIP first)")
 	}
 	rmnProxyContractID := host.RmnProxyContractID()
 	if rmnProxyContractID == "" {
 		return fmt.Errorf("rmn proxy contract ID is empty; token pool curse checks require it (deploy core CCIP first)")
 	}
-	// The canonical pool's initialize takes the lockbox (EVM `i_lockBox`
-	// constructor parity), so the generic token-pool initialize op does not fit —
-	// use the lock-release-pool op.
-	if _, err := cldfops.ExecuteOperation(opBundle, lrpops.Initialize, deps, lrpops.InitializeInput{
-		ContractID:    poolContractID,
-		Owner:         deployerAddr,
-		Token:         tokenContractID,
-		TokenDecimals: testTokenPoolDecimals,
-		Router:        routerContractID,
-		RampRegistry:  rampRegistryContractID,
-		RmnProxy:      rmnProxyContractID,
-		LockBox:       lockBoxID,
-	}); err != nil {
-		return fmt.Errorf("failed to initialize legacy pool with token: %w", err)
+	want := lrpops.ConstructorInput{
+		ConstructorInput: poolops.ConstructorInput{
+			Owner:         deployerAddr,
+			Token:         tokenContractID,
+			TokenDecimals: testTokenPoolDecimals,
+			Router:        routerContractID,
+			RampRegistry:  rampRegistryContractID,
+			RmnProxy:      rmnProxyContractID,
+		},
+		LockBox: lockBoxID,
 	}
+	ctorArgs, err := lrpops.ConstructorArgs(want)
+	if err != nil {
+		return fmt.Errorf("encode legacy LockRelease pool constructor args: %w", err)
+	}
+	poolSalt := stellardeployment.GenerateDeterministicSalt(deployerAddr, "lock-release-pool")
+	poolRep, err := cldfops.ExecuteOperation(opBundle, poolops.Deploy, deps, stellarops.DeployInput{WasmPath: poolWasmPath, Salt: poolSalt, ConstructorArgs: ctorArgs})
+	if err != nil {
+		return fmt.Errorf("failed to deploy legacy LockRelease pool: %w", err)
+	}
+	poolContractID := poolRep.Output.ContractID
+	if err := lrpops.VerifyConstructed(ctx, deps.Invoker, poolContractID, want); err != nil {
+		return fmt.Errorf("legacy LockRelease pool %s constructor state: %w", poolContractID, err)
+	}
+	host.SetLegacyLockReleasePool(poolContractID)
+	host.Logger().Info().Str("contractID", poolContractID).Msg("Legacy LockRelease pool deployed")
 
 	if _, err := cldfops.ExecuteOperation(opBundle, tlbops.AddAllowedCallers, deps, tlbops.AddAllowedCallersInput{
 		ContractID: lockBoxID,
@@ -203,44 +197,37 @@ func deploySiloedLockReleaseTestTokenPool(
 	deps := stellardeps.FromDeployer(host.Deployer())
 
 	lockBoxSalt := stellardeployment.GenerateDeterministicSalt(deployerAddr, "token-lock-box")
-	lockBoxRep, err := cldfops.ExecuteOperation(opBundle, tlbops.Deploy, deps, stellarops.DeployInput{WasmPath: lockBoxWasm, Salt: lockBoxSalt})
+	lockBoxID, err := deployLockBox(ctx, opBundle, deps, lockBoxWasm, lockBoxSalt, tlbops.ConstructorInput{Owner: deployerAddr, Token: tokenContractID})
 	if err != nil {
-		return fmt.Errorf("deploy token lock box: %w", err)
-	}
-	lockBoxID := lockBoxRep.Output.ContractID
-	if _, err := cldfops.ExecuteOperation(opBundle, tlbops.Initialize, deps, tlbops.InitializeInput{
-		ContractID: lockBoxID,
-		Owner:      deployerAddr,
-		Token:      tokenContractID,
-	}); err != nil {
-		return fmt.Errorf("initialize token lock box: %w", err)
+		return err
 	}
 	host.SetTokenLockBox(lockBoxID)
 	host.Logger().Info().Str("contractID", lockBoxID).Msg("Token lock box deployed")
 
-	siloedSalt := stellardeployment.GenerateDeterministicSalt(deployerAddr, "siloed-lock-release-pool")
-	siloedRep, err := cldfops.ExecuteOperation(opBundle, slrpops.Deploy, deps, stellarops.DeployInput{WasmPath: siloedWasm, Salt: siloedSalt})
-	if err != nil {
-		return fmt.Errorf("deploy siloed lock-release pool: %w", err)
-	}
-	siloedPoolID := siloedRep.Output.ContractID
-
-	routerContractID := host.RouterContractID()
-	rampRegistryContractID := host.RampRegistryContractID()
 	rmnProxyContractID := host.RmnProxyContractID()
 	if rmnProxyContractID == "" {
 		return fmt.Errorf("rmn proxy contract ID is empty; token pool curse checks require it (deploy core CCIP first)")
 	}
-	if _, err := cldfops.ExecuteOperation(opBundle, slrpops.Initialize, deps, slrpops.InitializeInput{
-		ContractID:    siloedPoolID,
+	want := poolops.ConstructorInput{
 		Owner:         deployerAddr,
 		Token:         tokenContractID,
 		TokenDecimals: testTokenPoolDecimals,
-		Router:        routerContractID,
-		RampRegistry:  rampRegistryContractID,
+		Router:        host.RouterContractID(),
+		RampRegistry:  host.RampRegistryContractID(),
 		RmnProxy:      rmnProxyContractID,
-	}); err != nil {
-		return fmt.Errorf("initialize siloed pool: %w", err)
+	}
+	ctorArgs, err := slrpops.ConstructorArgs(want)
+	if err != nil {
+		return fmt.Errorf("encode siloed lock-release pool constructor args: %w", err)
+	}
+	siloedSalt := stellardeployment.GenerateDeterministicSalt(deployerAddr, "siloed-lock-release-pool")
+	siloedRep, err := cldfops.ExecuteOperation(opBundle, slrpops.Deploy, deps, stellarops.DeployInput{WasmPath: siloedWasm, Salt: siloedSalt, ConstructorArgs: ctorArgs})
+	if err != nil {
+		return fmt.Errorf("deploy siloed lock-release pool: %w", err)
+	}
+	siloedPoolID := siloedRep.Output.ContractID
+	if err := poolops.VerifyConstructed(ctx, deps.Invoker, siloedPoolID, want); err != nil {
+		return fmt.Errorf("siloed lock-release pool %s constructor state: %w", siloedPoolID, err)
 	}
 
 	if _, err := cldfops.ExecuteOperation(opBundle, tlbops.AddAllowedCallers, deps, tlbops.AddAllowedCallersInput{
@@ -309,4 +296,22 @@ func deploySiloedLockReleaseTestTokenPool(
 		Str("pool", siloedPoolID).
 		Msg("Siloed token pool registered in TokenAdminRegistry")
 	return nil
+}
+
+// deployLockBox creates a token lock box through its constructor and reads
+// back its owner and token.
+func deployLockBox(ctx context.Context, opBundle cldfops.Bundle, deps stellardeps.StellarDeps, wasmPath string, salt [32]byte, want tlbops.ConstructorInput) (string, error) {
+	ctorArgs, err := tlbops.ConstructorArgs(want)
+	if err != nil {
+		return "", fmt.Errorf("encode token lock box constructor args: %w", err)
+	}
+	rep, err := cldfops.ExecuteOperation(opBundle, tlbops.Deploy, deps, stellarops.DeployInput{WasmPath: wasmPath, Salt: salt, ConstructorArgs: ctorArgs})
+	if err != nil {
+		return "", fmt.Errorf("deploy token lock box: %w", err)
+	}
+	id := rep.Output.ContractID
+	if err := tlbops.VerifyConstructed(ctx, deps.Invoker, id, want); err != nil {
+		return "", fmt.Errorf("token lock box %s constructor state: %w", id, err)
+	}
+	return id, nil
 }

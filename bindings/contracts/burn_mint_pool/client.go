@@ -32,6 +32,38 @@ func (c *BurnMintPoolClient) ContractID() string {
 	return c.contractID
 }
 
+// ConstructorArgs encodes the BurnMintPool __constructor arguments in spec order.
+func ConstructorArgs(owner string, token string, tokenDecimals uint32, router string, rampRegistry string, rmnProxy string) ([]xdr.ScVal, error) {
+	ownerVal, err := scval.CheckedAddressToScVal(owner)
+	if err != nil {
+		return nil, fmt.Errorf("encode constructor arg owner: %w", err)
+	}
+	tokenVal, err := scval.CheckedAddressToScVal(token)
+	if err != nil {
+		return nil, fmt.Errorf("encode constructor arg token: %w", err)
+	}
+	routerVal, err := scval.CheckedAddressToScVal(router)
+	if err != nil {
+		return nil, fmt.Errorf("encode constructor arg router: %w", err)
+	}
+	rampRegistryVal, err := scval.CheckedAddressToScVal(rampRegistry)
+	if err != nil {
+		return nil, fmt.Errorf("encode constructor arg ramp_registry: %w", err)
+	}
+	rmnProxyVal, err := scval.CheckedAddressToScVal(rmnProxy)
+	if err != nil {
+		return nil, fmt.Errorf("encode constructor arg rmn_proxy: %w", err)
+	}
+	return []xdr.ScVal{
+		ownerVal,
+		tokenVal,
+		scval.Uint32ToScVal(tokenDecimals),
+		routerVal,
+		rampRegistryVal,
+		rmnProxyVal,
+	}, nil
+}
+
 // Owner calls the owner function on the contract.
 func (c *BurnMintPoolClient) Owner(ctx context.Context) (*string, error) {
 	args := []xdr.ScVal{}
@@ -126,26 +158,6 @@ func (c *BurnMintPoolClient) GetRouter(ctx context.Context) (*string, error) {
 		return nil, err
 	}
 	return v, nil
-}
-
-// Initialize calls the initialize function on the contract.
-func (c *BurnMintPoolClient) Initialize(ctx context.Context, owner string, token string, tokenDecimals uint32, router string, rampRegistry string, rmnProxy string) error {
-	args := []xdr.ScVal{
-		scval.AddressToScVal(owner),
-		scval.AddressToScVal(token),
-		scval.Uint32ToScVal(tokenDecimals),
-		scval.AddressToScVal(router),
-		scval.AddressToScVal(rampRegistry),
-		scval.AddressToScVal(rmnProxy),
-	}
-
-	result, err := c.invoker.InvokeContract(ctx, c.contractID, "initialize", args)
-	if err != nil {
-		return fmt.Errorf("failed to call initialize: %w", err)
-	}
-
-	_ = result // void return
-	return nil
 }
 
 // SetRouter calls the set_router function on the contract.

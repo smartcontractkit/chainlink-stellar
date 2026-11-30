@@ -8,6 +8,7 @@ import (
 
 	rrbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/ramp_registry"
 	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
+	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	rrops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/ramp_registry"
 )
 
@@ -34,7 +35,7 @@ var DeployRampRegistry = cldf_ops.NewSequence(
 			return ComponentDeployOutput{}, fmt.Errorf("encode RampRegistry constructor args: %w", err)
 		}
 		ctx := b.GetContext()
-		return deployConstructedComponent(ctx, b, deps, rrops.Deploy,
+		return DeployConstructedContract(ctx, b, deps, rrops.Deploy,
 			stellarccip.RampRegistryDatastoreRef(), in.ChainSelector, "ramp-registry", in.WasmPath, ctorArgs, in.ExistingAddresses,
 			func(contractID string) error {
 				c := rrbindings.NewRampRegistryClient(deps.Invoker, contractID)
@@ -42,7 +43,7 @@ var DeployRampRegistry = cldf_ops.NewSequence(
 				if err != nil {
 					return err
 				}
-				return requireOwner(gotOwner, owner)
+				return stellarops.RequireOwner(gotOwner, owner)
 			})
 	},
 )

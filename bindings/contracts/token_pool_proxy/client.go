@@ -32,6 +32,22 @@ func (c *TokenPoolProxyClient) ContractID() string {
 	return c.contractID
 }
 
+// ConstructorArgs encodes the TokenPoolProxy __constructor arguments in spec order.
+func ConstructorArgs(owner string, asset string) ([]xdr.ScVal, error) {
+	ownerVal, err := scval.CheckedAddressToScVal(owner)
+	if err != nil {
+		return nil, fmt.Errorf("encode constructor arg owner: %w", err)
+	}
+	assetVal, err := scval.CheckedAddressToScVal(asset)
+	if err != nil {
+		return nil, fmt.Errorf("encode constructor arg asset: %w", err)
+	}
+	return []xdr.ScVal{
+		ownerVal,
+		assetVal,
+	}, nil
+}
+
 // Burn calls the burn function on the contract.
 func (c *TokenPoolProxyClient) Burn(ctx context.Context, operator string, from string, amount *big.Int) error {
 	args := []xdr.ScVal{
@@ -148,22 +164,6 @@ func (c *TokenPoolProxyClient) SetAdmin(ctx context.Context, newAdmin string, op
 	result, err := c.invoker.InvokeContract(ctx, c.contractID, "set_admin", args)
 	if err != nil {
 		return fmt.Errorf("failed to call set_admin: %w", err)
-	}
-
-	_ = result // void return
-	return nil
-}
-
-// Initialize calls the initialize function on the contract.
-func (c *TokenPoolProxyClient) Initialize(ctx context.Context, owner string, asset string) error {
-	args := []xdr.ScVal{
-		scval.AddressToScVal(owner),
-		scval.AddressToScVal(asset),
-	}
-
-	result, err := c.invoker.InvokeContract(ctx, c.contractID, "initialize", args)
-	if err != nil {
-		return fmt.Errorf("failed to call initialize: %w", err)
 	}
 
 	_ = result // void return
