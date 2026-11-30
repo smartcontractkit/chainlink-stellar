@@ -49,13 +49,7 @@ func VerifyConstructed(ctx context.Context, inv bindings.Invoker, contractID str
 	if err := stellarops.RequireOwner(owner, want.Admin); err != nil {
 		return err
 	}
-	admin, err := c.Admin(ctx)
-	if err != nil {
-		return err
-	}
-	if err := stellarops.RequireField("admin", admin, want.Admin); err != nil {
-		return err
-	}
+	// admin() is skipped: set_admin moves it to the pool, and the owner check proves the constructor's admin.
 	name, err := c.Name(ctx)
 	if err != nil {
 		return err
