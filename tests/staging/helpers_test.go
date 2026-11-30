@@ -7,7 +7,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
+	"net/http"
 	"net/url"
 	"slices"
 	"strings"
@@ -155,7 +157,7 @@ func newStagingEnv(t *testing.T, ctx context.Context) *stagingEnv {
 	// A contract receiver given no callback gas runs out of gas immediately and
 	// the message fails on the destination with ReceiverError(0x).
 	if cfg.ExecCheckEnabled() && cfg.EVMGasLimit == 0 {
-		code, err := dialEVM(t, ctx, cfg).CodeAt(ctx, cfg.EVMReceiver, nil)
+		code, err := dialEVM(t, ctx, cfg.EVMRPCURL).CodeAt(ctx, cfg.EVMReceiver, nil)
 		require.NoError(t, err, "receiver code at %s", cfg.EVMReceiver.Hex())
 		if len(code) > 0 {
 			t.Fatalf("%s=0 but receiver %s is a contract: ccipReceive would get no gas and fail with ReceiverError(0x); set %s (e.g. %d)",
@@ -347,7 +349,7 @@ type evmExecWatcher struct {
 // newEVMExecWatcher must be created before sending so fromBlock predates execution.
 func (e *stagingEnv) newEVMExecWatcher(t *testing.T, ctx context.Context) *evmExecWatcher {
 	t.Helper()
-	client := dialEVM(t, ctx, e.cfg)
+	client := dialEVM(t, ctx, e.cfg.EVMRPCURL)
 
 	off, err := offramp.NewOffRamp(e.cfg.EVMOffRamp, client)
 	require.NoError(t, err)
@@ -361,10 +363,52 @@ func (e *stagingEnv) newEVMExecWatcher(t *testing.T, ctx context.Context) *evmEx
 	return &evmExecWatcher{client: client, offRamp: off, fromBlock: from}
 }
 
+// evmRetryTransport retries rate-limited (429) and overloaded (503) gateway
+// responses with backoff. Free-tier Sepolia providers throttle sporadically,
+// and a single throttled call — even a setup BlockNumber — would otherwise
+// fail the test.
+type evmRetryTransport struct{ base http.RoundTripper }
+
+func (t *evmRetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	backoff := time.Second
+	for attempt := 0; ; attempt++ {
+		resp, err := t.base.RoundTrip(req)
+		if err != nil || (resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable) || attempt == 4 {
+			return resp, err
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if req.GetBody == nil {
+			return nil, fmt.Errorf("request body not replayable after status %s", resp.Status)
+		}
+		body, err := req.GetBody()
+		if err != nil {
+			return nil, fmt.Errorf("replay request body: %w", err)
+		}
+		req.Body = body
+		select {
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+	}
+}
+
+// dialEVMRPC dials the EVM RPC with the retrying transport.
+func dialEVMRPC(ctx context.Context, rpcURL string) (*ethclient.Client, error) {
+	rpcClient, err := rpc.DialOptions(ctx, rpcURL,
+		rpc.WithHTTPClient(&http.Client{Transport: &evmRetryTransport{base: http.DefaultTransport}}))
+	if err != nil {
+		return nil, err
+	}
+	return ethclient.NewClient(rpcClient), nil
+}
+
 // dialEVM connects to the destination RPC; the client is closed at test cleanup.
-func dialEVM(t *testing.T, ctx context.Context, cfg *stagingConfig) *ethclient.Client {
+func dialEVM(t *testing.T, ctx context.Context, rpcURL string) *ethclient.Client {
 	t.Helper()
-	client, err := ethclient.DialContext(ctx, cfg.EVMRPCURL)
+	client, err := dialEVMRPC(ctx, rpcURL)
 	require.NoError(t, err, "dial %s", envEVMRPCURL)
 	t.Cleanup(client.Close)
 	return client
@@ -495,7 +539,7 @@ func newEVMToStellarEnv(t *testing.T, ctx context.Context) *evmToStellarEnv {
 	cfg := loadEVMToStellarConfig(t)
 	l := zerolog.New(zerolog.NewTestWriter(t)).With().Timestamp().Logger()
 
-	client, err := ethclient.DialContext(ctx, cfg.EVMRPCURL)
+	client, err := dialEVMRPC(ctx, cfg.EVMRPCURL)
 	require.NoError(t, err, "dial %s", envEVMRPCURL)
 	t.Cleanup(client.Close)
 	chainID, err := client.ChainID(ctx)
@@ -718,7 +762,7 @@ func sweepEphemeralETH(t *testing.T, cfg *evmToStellarConfig, funding *evmFundin
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	client, err := ethclient.DialContext(ctx, cfg.EVMRPCURL)
+	client, err := dialEVMRPC(ctx, cfg.EVMRPCURL)
 	if err != nil {
 		t.Logf("sweep: dial %s: %v (leftover ETH stays on the ephemeral sender)", redactURL(cfg.EVMRPCURL), err)
 		return
