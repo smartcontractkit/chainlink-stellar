@@ -382,13 +382,7 @@ impl BnmTokenContract {
     /// (the deployer, who later hands off to the burn-mint pool via the
     /// owner-gated `set_admin`) and the ERC20 metadata. No initial supply is
     /// minted — BnM is remotely-issued; supply tracks bridge flow.
-    pub fn __constructor(
-        env: Env,
-        admin: Address,
-        name: String,
-        symbol: String,
-        decimals: u32,
-    ) {
+    pub fn __constructor(env: Env, admin: Address, name: String, symbol: String, decimals: u32) {
         env.storage().instance().set(&INIT, &true);
         if let Err(e) = <Self as Ownable>::init_owner(&env, &admin) {
             env.panic_with_error(e);

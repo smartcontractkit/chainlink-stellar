@@ -18,6 +18,7 @@ import (
 	tokenpoolbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/token_pool"
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
 	stellardeployment "github.com/smartcontractkit/chainlink-stellar/deployment"
+	bnmops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/bnm_token"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/operations/operationstest"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/operations/stellardeps"
 )
@@ -240,4 +241,24 @@ func TestRunDeployBnmToken_HappyPath_RecordsOnboardingOrder(t *testing.T) {
 	// The pool is registered on the host exactly once, with the deployed pool ID.
 	require.Equal(t, []string{out.PoolID}, host.setPoolIDs)
 	require.Len(t, host.setPoolClients, 1)
+}
+
+// A rerun after step 3 reads back a token whose admin() is already the pool.
+func TestVerifyConstructed_AcceptsAdminMovedToPool(t *testing.T) {
+	t.Parallel()
+	deployerAddr := keypair.MustRandom().Address()
+	poolID := predictedID(t, "burn-mint-pool")
+	deployer, pool := scval.AddressToScVal(deployerAddr), scval.AddressToScVal(poolID)
+	name, symbol, decimals := scval.StringToScVal("BnM"), scval.StringToScVal("BnM"), scval.Uint32ToScVal(7)
+	inv := operationstest.NewRecordingInvoker().
+		WithSimulateResultForFn("owner", &deployer).
+		WithSimulateResultForFn("admin", &pool).
+		WithSimulateResultForFn("name", &name).
+		WithSimulateResultForFn("symbol", &symbol).
+		WithSimulateResultForFn("decimals", &decimals)
+
+	err := bnmops.VerifyConstructed(context.Background(), inv, operationstest.MockContractID, bnmops.ConstructorInput{
+		Admin: deployerAddr, Name: "BnM", Symbol: "BnM", Decimals: 7,
+	})
+	require.NoError(t, err)
 }
