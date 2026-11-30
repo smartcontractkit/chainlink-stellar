@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/stretchr/testify/require"
 
 	evmrouter "github.com/smartcontractkit/chainlink-ccip/chains/evm/gobindings/generated/v1_2_0/router"
@@ -41,7 +43,9 @@ func TestStagingEVMToStellarMessage(t *testing.T) {
 	require.True(t, supported, "EVM Router has no OnRamp for Stellar chain %d", cfg.StellarChainSelector)
 
 	startLedger := env.latestStellarLedger(t, ctx)
-	nativeBefore, tokenBefore := env.balances(t, ctx)
+	head, err := env.evm.HeaderByNumber(ctx, nil)
+	require.NoError(t, err, "pre-send head")
+	nativeBefore, tokenBefore := env.balances(t, ctx, head.Number)
 
 	data := []byte(fmt.Sprintf("staging evm->stellar %s", time.Now().UTC().Format(time.RFC3339Nano)))
 	sent := env.sendAndConfirm(t, ctx, env.buildMessage(t, data))
@@ -59,8 +63,10 @@ func TestStagingEVMToStellarMessage(t *testing.T) {
 
 	// Router pulls exactly the quote. Paying natively, the sender's ETH also covers
 	// the tx gas, which the receipt prices exactly; an ERC-20 fee comes only out of
-	// the token balance (the approval's gas is a separate tx).
-	nativeAfter, tokenAfter := env.balances(t, ctx)
+	// the token balance (the approval's gas is a separate tx). Both reads are
+	// block-pinned: the gateway's replicas serve inconsistent latest-state, which
+	// has produced phantom zero-delta accounting.
+	nativeAfter, tokenAfter := env.balances(t, ctx, sent.Receipt.BlockNumber)
 	nativeSpent := new(big.Int).Sub(nativeBefore, nativeAfter)
 	if env.nativeFee() {
 		gasCost := new(big.Int).Mul(new(big.Int).SetUint64(sent.Receipt.GasUsed), sent.Receipt.EffectiveGasPrice)
@@ -235,17 +241,38 @@ func TestStagingEVMToStellarUnsupportedDestination(t *testing.T) {
 }
 
 // balances returns the sender's native balance and, when paying in an ERC-20,
-// its fee-token balance (nil when paying natively).
-func (e *evmToStellarEnv) balances(t *testing.T, ctx context.Context) (native, token *big.Int) {
+// its fee-token balance (nil when paying natively), both read at blockNum —
+// pinned reads agree across the gateway's replicas, latest does not.
+func (e *evmToStellarEnv) balances(t *testing.T, ctx context.Context, blockNum *big.Int) (native, token *big.Int) {
 	t.Helper()
-	native, err := e.evm.BalanceAt(ctx, e.sender, nil)
+	native, err := balanceAtBlock(ctx, e.evm, e.sender, blockNum)
 	require.NoError(t, err)
 	if e.nativeFee() {
 		return native, nil
 	}
 	fee, err := erc20.NewFactoryBurnMintERC20(e.cfg.EVMFeeToken, e.evm)
 	require.NoError(t, err)
-	token, err = fee.BalanceOf(&bind.CallOpts{Context: ctx}, e.sender)
+	token, err = fee.BalanceOf(&bind.CallOpts{Context: ctx, BlockNumber: blockNum}, e.sender)
 	require.NoError(t, err)
 	return native, token
+}
+
+// balanceAtBlock reads a balance at a pinned block, retrying while a lagging
+// gateway replica has not reached that block yet.
+func balanceAtBlock(ctx context.Context, client *ethclient.Client, addr common.Address, blockNum *big.Int) (*big.Int, error) {
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		bal, err := client.BalanceAt(ctx, addr, blockNum)
+		if err == nil {
+			return bal, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(2 * time.Second):
+		}
+	}
 }

@@ -746,11 +746,6 @@ func sweepEphemeralETH(t *testing.T, cfg *evmToStellarConfig, funding *evmFundin
 		}
 	}
 
-	balance, err := client.BalanceAt(ctx, from, nil)
-	if err != nil {
-		t.Logf("sweep: ephemeral sender balance: %v", err)
-		return
-	}
 	pricing, err := promptTxPricing(t, ctx, client)
 	if err != nil {
 		t.Logf("sweep: %v", err)
@@ -763,41 +758,66 @@ func sweepEphemeralETH(t *testing.T, cfg *evmToStellarConfig, funding *evmFundin
 		t.Logf("sweep: %v", err)
 		return
 	}
-	// Reserve the worst-case fee (gas × feeCap) plus margin; the real fee is
-	// gas×(baseFee+tip) at inclusion, the difference stays behind as dust on
-	// the ephemeral key.
-	fee := new(big.Int).Add(pricing.feeCap, pricing.tip)
-	fee.Mul(fee, new(big.Int).SetUint64(gas))
-	net := new(big.Int).Sub(balance, fee)
-	if net.Sign() <= 0 || net.Cmp(big.NewInt(sweepDustWei)) < 0 { // < 0.001 ETH
-		t.Logf("sweep: ephemeral sender holds %s wei, below the 0.001 ETH threshold — skipping sweep", balance.String())
-		return
-	}
-
 	chainID, err := client.ChainID(ctx)
 	if err != nil {
 		t.Logf("sweep: chain id: %v", err)
 		return
 	}
-	nonce, err := client.PendingNonceAt(ctx, from)
-	if err != nil {
-		t.Logf("sweep: ephemeral sender nonce: %v", err)
-		return
+
+	// The gateway's replicas can serve stale latest-state (observed: a
+	// pre-send balance), so a computed net can over-withdraw and the node
+	// rejects the tx. Retry with fresh reads — the node's admission check is
+	// authoritative.
+	var signed *types.Transaction
+	var net *big.Int
+	sentSweep := false
+	for range 3 {
+		balance, err := client.BalanceAt(ctx, from, nil)
+		if err != nil {
+			t.Logf("sweep: ephemeral sender balance: %v", err)
+			return
+		}
+		// Reserve the worst-case fee (gas × feeCap) plus margin; the real fee is
+		// gas×(baseFee+tip) at inclusion, the difference stays behind as dust on
+		// the ephemeral key.
+		fee := new(big.Int).Add(pricing.feeCap, pricing.tip)
+		fee.Mul(fee, new(big.Int).SetUint64(gas))
+		net = new(big.Int).Sub(balance, fee)
+		if net.Sign() <= 0 || net.Cmp(big.NewInt(sweepDustWei)) < 0 { // < 0.001 ETH
+			t.Logf("sweep: ephemeral sender holds %s wei, below the 0.001 ETH threshold — skipping sweep", balance.String())
+			return
+		}
+		nonce, err := client.PendingNonceAt(ctx, from)
+		if err != nil {
+			t.Logf("sweep: ephemeral sender nonce: %v", err)
+			return
+		}
+		signed, err = types.SignNewTx(cfg.EVMSender, types.LatestSignerForChainID(chainID), &types.DynamicFeeTx{
+			Nonce:     nonce,
+			To:        &to,
+			Value:     net,
+			Gas:       gas,
+			GasTipCap: pricing.tip,
+			GasFeeCap: pricing.feeCap,
+		})
+		if err != nil {
+			t.Logf("sweep: sign: %v", err)
+			return
+		}
+		if err := client.SendTransaction(ctx, signed); err != nil {
+			if strings.Contains(err.Error(), "insufficient funds") || strings.Contains(err.Error(), "nonce too low") {
+				t.Logf("sweep: send rejected, likely stale gateway state (%v) — retrying with fresh reads", err)
+				time.Sleep(2 * time.Second)
+				continue
+			}
+			t.Logf("sweep: send: %v (leftover %s wei stays on the ephemeral sender)", err, net.String())
+			return
+		}
+		sentSweep = true
+		break
 	}
-	signed, err := types.SignNewTx(cfg.EVMSender, types.LatestSignerForChainID(chainID), &types.DynamicFeeTx{
-		Nonce:     nonce,
-		To:        &to,
-		Value:     net,
-		Gas:       gas,
-		GasTipCap: pricing.tip,
-		GasFeeCap: pricing.feeCap,
-	})
-	if err != nil {
-		t.Logf("sweep: sign: %v", err)
-		return
-	}
-	if err := client.SendTransaction(ctx, signed); err != nil {
-		t.Logf("sweep: send: %v (leftover %s wei stays on the ephemeral sender)", err, net.String())
+	if !sentSweep {
+		t.Logf("sweep: send repeatedly rejected on stale gateway state — leftover %s wei stays on the ephemeral sender", net.String())
 		return
 	}
 
