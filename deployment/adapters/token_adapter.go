@@ -1,6 +1,7 @@
 package adapters
 
 import (
+	"context"
 	"encoding/hex"
 	"fmt"
 	"math/big"
@@ -16,8 +17,8 @@ import (
 	"github.com/smartcontractkit/chainlink-deployments-framework/deployment"
 	cldf_ops "github.com/smartcontractkit/chainlink-deployments-framework/operations"
 
-	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
-	stellardeployment "github.com/smartcontractkit/chainlink-stellar/deployment"
+	bnmbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/bnm_token"
+	tarbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/token_admin_registry"
 	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
 	stellarutil "github.com/smartcontractkit/chainlink-stellar/deployment/ccip/stellarutil"
 	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
@@ -30,6 +31,7 @@ import (
 	tlbops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/token_lock_box"
 	poolops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/token_pool"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/ownership"
+	stellarsequences "github.com/smartcontractkit/chainlink-stellar/deployment/sequences"
 )
 
 var _ tokens.TokenAdapter = (*StellarTokenAdapter)(nil)
@@ -127,7 +129,7 @@ const bnmTokenDecimals uint32 = 7
 
 // DeployToken deploys a BnM Soroban token for a shared-pipeline pair and
 // pre-mints the deployer allocation. The pre-mint goes through mint_as before
-// any pool exists: the deployer is still MINTERS[0] right after initialize
+// any pool exists: the deployer is still MINTERS[0] right after construction
 // (DeployTokenPoolForToken hands mint authority to the pool afterwards), so no
 // secondary-minter setup is needed — the adapter's equivalent of the EVM
 // constructor pre-mint.
@@ -144,76 +146,86 @@ var stellarDeployToken = cldf_ops.NewSequence(
 		if !ok {
 			return sequences.OnChainOutput{}, fmt.Errorf("stellar chain %d not found", in.ChainSelector)
 		}
-		dep, err := stellardeployment.NewDeployerFromChain(ch, stellardeployment.WithLogger(b.Logger))
-		if err != nil {
-			return sequences.OnChainOutput{}, fmt.Errorf("build stellar deployer: %w", err)
-		}
-		deps := stellardeps.FromDeployer(dep)
-		deployerAddr := ch.Signer.KeypairFull().Address()
-
-		tokenRef := stellarccip.BnmTokenDatastoreRef()
-		tokenRef.Qualifier = in.Symbol
-		if existing, err := tokenRef.LookupAddressRef(in.ExistingDataStore, in.ChainSelector); err == nil {
-			return sequences.OnChainOutput{Addresses: []datastore.AddressRef{existing}}, nil
-		}
-
-		wasmPath, err := stellarReleaseWasm("bnm_token.wasm", "BnM token")
+		deps, err := stellarComponentDeps(ch, b)
 		if err != nil {
 			return sequences.OnChainOutput{}, err
 		}
-		deployOut, err := execStellarAdapterOp(b, deps, bnmops.Deploy, stellarops.DeployInput{
-			WasmPath: wasmPath,
-			Salt:     stellardeployment.GenerateDeterministicSalt(deployerAddr, "bnm-token-"+in.Symbol),
-		})
-		if err != nil {
-			return sequences.OnChainOutput{}, fmt.Errorf("deploy BnM token: %w", err)
-		}
-		tokenID := deployOut.ContractID
-
-		name := in.Name
-		if name == "" {
-			name = in.Symbol
-		}
-		if _, err := execStellarAdapterOp(b, deps, bnmops.Initialize, bnmops.InitializeInput{
-			ContractID: tokenID,
-			Admin:      deployerAddr,
-			Name:       name,
-			Symbol:     in.Symbol,
-			Decimals:   bnmTokenDecimals,
-		}); err != nil {
-			return sequences.OnChainOutput{}, fmt.Errorf("initialize BnM token: %w", err)
-		}
-
-		if in.PreMint != nil && *in.PreMint > 0 {
-			amount := new(big.Int).Mul(
-				new(big.Int).SetUint64(*in.PreMint),
-				new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(bnmTokenDecimals)), nil),
-			)
-			if _, err := execStellarAdapterOp(b, deps, bnmops.MintAs, bnmops.MintAsInput{
-				ContractID: tokenID,
-				Caller:     deployerAddr,
-				To:         deployerAddr,
-				Amount:     amount,
-			}); err != nil {
-				return sequences.OnChainOutput{}, fmt.Errorf("pre-mint BnM deployer allocation: %w", err)
-			}
-		}
-
-		hexAddr, err := stellarutil.StrkeyToHex(tokenID)
-		if err != nil {
-			return sequences.OnChainOutput{}, fmt.Errorf("convert BnM token address: %w", err)
-		}
-		return sequences.OnChainOutput{Addresses: []datastore.AddressRef{
-			tokenRef.FullAddressRef(in.ChainSelector, hexAddr),
-		}}, nil
+		return deployToken(b, deps, in, stellarReleaseWasm)
 	},
 )
 
+// releaseWasmFunc locates a built release WASM by file name; tests swap it.
+type releaseWasmFunc func(name, what string) (string, error)
+
+func deployToken(b cldf_ops.Bundle, deps stellarsequences.ComponentDeps, in tokens.DeployTokenInput, releaseWasm releaseWasmFunc) (sequences.OnChainOutput, error) {
+	ctx := b.GetContext()
+	deployerAddr := deps.DeployerAddress
+	tokenRef := stellarccip.BnmTokenDatastoreRef()
+	tokenRef.Qualifier = in.Symbol
+	if existing, err := tokenRef.LookupAddressRef(in.ExistingDataStore, in.ChainSelector); err == nil {
+		return liveRefOutput(ctx, deps.Ledger, existing)
+	}
+
+	wasmPath, err := releaseWasm("bnm_token.wasm", "BnM token")
+	if err != nil {
+		return sequences.OnChainOutput{}, err
+	}
+	name := in.Name
+	if name == "" {
+		name = in.Symbol
+	}
+	want := bnmops.ConstructorInput{Admin: deployerAddr, Name: name, Symbol: in.Symbol, Decimals: bnmTokenDecimals}
+	ctorArgs, err := bnmops.ConstructorArgs(want)
+	if err != nil {
+		return sequences.OnChainOutput{}, fmt.Errorf("encode BnM token constructor args: %w", err)
+	}
+	out, err := stellarsequences.DeployConstructedContract(ctx, b, deps, bnmops.Deploy, tokenRef, in.ChainSelector,
+		"bnm-token-"+in.Symbol, wasmPath, ctorArgs, nil,
+		func(contractID string) error {
+			return bnmops.VerifyConstructed(ctx, deps.Invoker, contractID, want)
+		})
+	if err != nil {
+		return sequences.OnChainOutput{}, fmt.Errorf("deploy BnM token: %w", err)
+	}
+
+	if in.PreMint != nil && *in.PreMint > 0 {
+		target := new(big.Int).Mul(
+			new(big.Int).SetUint64(*in.PreMint),
+			new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(bnmTokenDecimals)), nil),
+		)
+		if err := mintShortfall(b, deps.StellarDeps, out.ContractID, deployerAddr, target); err != nil {
+			return sequences.OnChainOutput{}, fmt.Errorf("pre-mint BnM deployer allocation: %w", err)
+		}
+	}
+	return sequences.OnChainOutput{Addresses: out.Refs}, nil
+}
+
+// mintShortfall mints only what the deployer's balance lacks of target, so a
+// rerun after an interrupted pre-mint never mints twice. The balance is read
+// live: a cached Balance report could predate a mint whose report was lost.
+func mintShortfall(b cldf_ops.Bundle, deps stellardeps.StellarDeps, tokenID, deployerAddr string, target *big.Int) error {
+	bal, err := bnmbindings.NewBnmTokenClient(deps.Invoker, tokenID).Balance(b.GetContext(), deployerAddr)
+	if err != nil {
+		return fmt.Errorf("read deployer balance: %w", err)
+	}
+	shortfall := new(big.Int).Sub(target, bal)
+	if shortfall.Sign() <= 0 {
+		return nil
+	}
+	_, err = execStellarAdapterOp(b, deps, bnmops.MintAs, bnmops.MintAsInput{
+		ContractID: tokenID,
+		Caller:     deployerAddr,
+		To:         deployerAddr,
+		Amount:     shortfall,
+	})
+	return err
+}
+
 // DeployTokenPoolForToken deploys a stellar burn-mint pool for the token the
-// shared pipeline deployed for the pair: deploy the pool, hand the token's
-// mint authority to it via set_admin, initialize it against the core CCIP
+// shared pipeline deployed for the pair: create the pool against the core CCIP
 // stack (Router/RampRegistry/RMN proxy resolved from the pipeline datastore),
-// and register the token↔pool link in the TokenAdminRegistry.
+// hand the token's mint authority to it via set_admin, and register the
+// token↔pool link in the TokenAdminRegistry.
 func (a *StellarTokenAdapter) DeployTokenPoolForToken() *cldf_ops.Sequence[tokens.DeployTokenPoolInput, sequences.OnChainOutput, cldf_chain.BlockChains] {
 	return stellarDeployTokenPool
 }
@@ -230,189 +242,210 @@ var stellarDeployTokenPool = cldf_ops.NewSequence(
 		if !ok {
 			return sequences.OnChainOutput{}, fmt.Errorf("stellar chain %d not found", in.ChainSelector)
 		}
-		dep, err := stellardeployment.NewDeployerFromChain(ch, stellardeployment.WithLogger(b.Logger))
+		deps, err := stellarComponentDeps(ch, b)
 		if err != nil {
-			return sequences.OnChainOutput{}, fmt.Errorf("build stellar deployer: %w", err)
+			return sequences.OnChainOutput{}, err
 		}
-		deps := stellardeps.FromDeployer(dep)
-		deployerAddr := ch.Signer.KeypairFull().Address()
+		return deployTokenPool(b, deps, in, stellarReleaseWasm)
+	},
+)
 
-		poolQualifier := in.TokenPoolQualifier
-		if poolQualifier == "" && in.TokenRef != nil {
-			poolQualifier = in.TokenRef.Qualifier
-		}
-		if poolQualifier == "" {
-			return sequences.OnChainOutput{}, fmt.Errorf("token pool qualifier is required")
-		}
-		poolRef := stellarccip.DatastoreSorobanContractRef{
-			Type:      datastore.ContractType(in.PoolType),
-			Version:   in.TokenPoolVersion,
-			Qualifier: poolQualifier,
-		}
-		if existing, err := poolRef.LookupAddressRef(in.ExistingDataStore, in.ChainSelector); err == nil {
-			// Caveat: the exit keys on the pool row only — a pool row without its
-			// lock box row skips the box (acceptable for fresh devenvs).
-			return sequences.OnChainOutput{Addresses: []datastore.AddressRef{existing}}, nil
-		}
+func deployTokenPool(b cldf_ops.Bundle, deps stellarsequences.ComponentDeps, in tokens.DeployTokenPoolInput, releaseWasm releaseWasmFunc) (sequences.OnChainOutput, error) {
+	ctx := b.GetContext()
+	deployerAddr := deps.DeployerAddress
 
-		if in.TokenRef == nil || in.TokenRef.Address == "" {
-			return sequences.OnChainOutput{}, fmt.Errorf("token ref is required")
-		}
-		tokenStrkey, err := scval.HexToContractStrkey(in.TokenRef.Address)
-		if err != nil {
-			return sequences.OnChainOutput{}, fmt.Errorf("convert token ref address %s: %w", in.TokenRef.Address, err)
-		}
+	poolQualifier := in.TokenPoolQualifier
+	if poolQualifier == "" && in.TokenRef != nil {
+		poolQualifier = in.TokenRef.Qualifier
+	}
+	if poolQualifier == "" {
+		return sequences.OnChainOutput{}, fmt.Errorf("token pool qualifier is required")
+	}
+	poolRef := stellarccip.DatastoreSorobanContractRef{
+		Type:      datastore.ContractType(in.PoolType),
+		Version:   in.TokenPoolVersion,
+		Qualifier: poolQualifier,
+	}
+	if existing, err := poolRef.LookupAddressRef(in.ExistingDataStore, in.ChainSelector); err == nil {
+		// Caveat: the exit keys on the pool row only, so a pool row without its
+		// lock box row skips the box (acceptable for fresh devenvs).
+		return liveRefOutput(ctx, deps.Ledger, existing)
+	}
 
-		routerID, err := stellarccip.RouterDatastoreRef().LookupStrkey(in.ExistingDataStore, in.ChainSelector)
-		if err != nil {
-			return sequences.OnChainOutput{}, fmt.Errorf("lookup local router: %w", err)
-		}
-		rampRegistryID, err := stellarccip.RampRegistryDatastoreRef().LookupStrkey(in.ExistingDataStore, in.ChainSelector)
-		if err != nil {
-			return sequences.OnChainOutput{}, fmt.Errorf("lookup local ramp registry: %w", err)
-		}
-		rmnProxyID, err := stellarccip.RMNProxyDatastoreRef().LookupStrkey(in.ExistingDataStore, in.ChainSelector)
-		if err != nil {
-			return sequences.OnChainOutput{}, fmt.Errorf("lookup local RMN proxy: %w", err)
-		}
-		tarID, err := stellarccip.TokenAdminRegistryDatastoreRef().LookupStrkey(in.ExistingDataStore, in.ChainSelector)
-		if err != nil {
-			return sequences.OnChainOutput{}, fmt.Errorf("lookup local token admin registry: %w", err)
-		}
+	if in.TokenRef == nil || in.TokenRef.Address == "" {
+		return sequences.OnChainOutput{}, fmt.Errorf("token ref is required")
+	}
+	tokenStrkey, err := ownership.NormalizeContractAddress(in.TokenRef.Address)
+	if err != nil {
+		return sequences.OnChainOutput{}, fmt.Errorf("convert token ref address %s: %w", in.TokenRef.Address, err)
+	}
 
-		var poolID string
-		var lockBoxHex string
-		switch in.PoolType {
-		case stellarccip.DevenvCatalogLockReleaseTokenPoolType:
-			// Plain LockRelease pool (EVM LockReleaseTokenPool 2.0.0 parity): a
-			// single immutable lock box fixed at `initialize` holds all liquidity
-			// (deposit at lock_or_burn, withdraw at release_or_mint); PostTokenDeploy
-			// seeds the box. No set_admin — the pool never takes mint authority.
-			boxWasm, err := stellarReleaseWasm("pools_token_lock_box.wasm", "token lock box")
-			if err != nil {
-				return sequences.OnChainOutput{}, err
-			}
-			boxDeploy, err := execStellarAdapterOp(b, deps, tlbops.Deploy, stellarops.DeployInput{
-				WasmPath: boxWasm,
-				Salt:     stellardeployment.GenerateDeterministicSalt(deployerAddr, "lock-release-box-"+poolQualifier),
+	routerID, err := stellarccip.RouterDatastoreRef().LookupStrkey(in.ExistingDataStore, in.ChainSelector)
+	if err != nil {
+		return sequences.OnChainOutput{}, fmt.Errorf("lookup local router: %w", err)
+	}
+	rampRegistryID, err := stellarccip.RampRegistryDatastoreRef().LookupStrkey(in.ExistingDataStore, in.ChainSelector)
+	if err != nil {
+		return sequences.OnChainOutput{}, fmt.Errorf("lookup local ramp registry: %w", err)
+	}
+	rmnProxyID, err := stellarccip.RMNProxyDatastoreRef().LookupStrkey(in.ExistingDataStore, in.ChainSelector)
+	if err != nil {
+		return sequences.OnChainOutput{}, fmt.Errorf("lookup local RMN proxy: %w", err)
+	}
+	tarID, err := stellarccip.TokenAdminRegistryDatastoreRef().LookupStrkey(in.ExistingDataStore, in.ChainSelector)
+	if err != nil {
+		return sequences.OnChainOutput{}, fmt.Errorf("lookup local token admin registry: %w", err)
+	}
+	base := poolops.ConstructorInput{
+		Owner:         deployerAddr,
+		Token:         tokenStrkey,
+		TokenDecimals: bnmTokenDecimals,
+		Router:        routerID,
+		RampRegistry:  rampRegistryID,
+		RmnProxy:      rmnProxyID,
+	}
+
+	var pool stellarsequences.ComponentDeployOutput
+	var lockBoxRefs []datastore.AddressRef
+	switch in.PoolType {
+	case stellarccip.DevenvCatalogLockReleaseTokenPoolType:
+		// Plain LockRelease pool (EVM LockReleaseTokenPool 2.0.0 parity): a
+		// single immutable lock box fixed at construction holds all liquidity
+		// (deposit at lock_or_burn, withdraw at release_or_mint); PostTokenDeploy
+		// seeds the box. No set_admin: the pool never takes mint authority.
+		boxWasm, err := releaseWasm("pools_token_lock_box.wasm", "token lock box")
+		if err != nil {
+			return sequences.OnChainOutput{}, err
+		}
+		boxWant := tlbops.ConstructorInput{Owner: deployerAddr, Token: tokenStrkey}
+		boxArgs, err := tlbops.ConstructorArgs(boxWant)
+		if err != nil {
+			return sequences.OnChainOutput{}, fmt.Errorf("encode token lock box constructor args: %w", err)
+		}
+		box, err := stellarsequences.DeployConstructedContract(ctx, b, deps, tlbops.Deploy,
+			stellarccip.TokenLockBoxDatastoreRef(poolQualifier), in.ChainSelector,
+			"lock-release-box-"+poolQualifier, boxWasm, boxArgs, nil,
+			func(contractID string) error {
+				return tlbops.VerifyConstructed(ctx, deps.Invoker, contractID, boxWant)
 			})
-			if err != nil {
-				return sequences.OnChainOutput{}, fmt.Errorf("deploy token lock box: %w", err)
-			}
-			lockBoxID := boxDeploy.ContractID
-			if _, err := execStellarAdapterOp(b, deps, tlbops.Initialize, tlbops.InitializeInput{
-				ContractID: lockBoxID,
-				Owner:      deployerAddr,
-				Token:      tokenStrkey,
-			}); err != nil {
-				return sequences.OnChainOutput{}, fmt.Errorf("initialize token lock box: %w", err)
-			}
-
-			poolWasm, err := stellarReleaseWasm("pools_lock_release_pool.wasm", "lock-release pool")
-			if err != nil {
-				return sequences.OnChainOutput{}, err
-			}
-			poolDeploy, err := execStellarAdapterOp(b, deps, poolops.Deploy, stellarops.DeployInput{
-				WasmPath: poolWasm,
-				Salt:     stellardeployment.GenerateDeterministicSalt(deployerAddr, "lock-release-pool-"+poolQualifier),
-			})
-			if err != nil {
-				return sequences.OnChainOutput{}, fmt.Errorf("deploy lock-release pool: %w", err)
-			}
-			poolID = poolDeploy.ContractID
-			if _, err := execStellarAdapterOp(b, deps, lrpops.Initialize, lrpops.InitializeInput{
-				ContractID:    poolID,
-				Owner:         deployerAddr,
-				Token:         tokenStrkey,
-				TokenDecimals: bnmTokenDecimals,
-				Router:        routerID,
-				RampRegistry:  rampRegistryID,
-				RmnProxy:      rmnProxyID,
-				LockBox:       lockBoxID,
-			}); err != nil {
-				return sequences.OnChainOutput{}, fmt.Errorf("initialize lock-release pool: %w", err)
-			}
-			if _, err := execStellarAdapterOp(b, deps, tlbops.AddAllowedCallers, tlbops.AddAllowedCallersInput{
-				ContractID: lockBoxID,
-				Callers:    []string{poolID, deployerAddr},
-			}); err != nil {
-				return sequences.OnChainOutput{}, fmt.Errorf("add lock-release pool and deployer as lock box callers: %w", err)
-			}
-			lockBoxHex, err = stellarutil.StrkeyToHex(lockBoxID)
-			if err != nil {
-				return sequences.OnChainOutput{}, fmt.Errorf("convert token lock box address: %w", err)
-			}
-		case stellarccip.DevenvCatalogBurnMintTokenPoolType, bmpops.ContractType:
-			wasmPath, err := stellarReleaseWasm("pools_burn_mint_pool.wasm", "burn-mint pool")
-			if err != nil {
-				return sequences.OnChainOutput{}, err
-			}
-			deployOut, err := execStellarAdapterOp(b, deps, bmpops.Deploy, stellarops.DeployInput{
-				WasmPath: wasmPath,
-				Salt:     stellardeployment.GenerateDeterministicSalt(deployerAddr, "burn-mint-pool-"+poolQualifier),
-			})
-			if err != nil {
-				return sequences.OnChainOutput{}, fmt.Errorf("deploy burn-mint pool: %w", err)
-			}
-			poolID = deployOut.ContractID
-
-			if _, err := execStellarAdapterOp(b, deps, sacops.SetAdmin, sacops.SetAdminInput{
-				ContractID: tokenStrkey,
-				NewAdmin:   poolID,
-			}); err != nil {
-				return sequences.OnChainOutput{}, fmt.Errorf("set_admin (BnM mint authority → pool): %w", err)
-			}
-
-			if _, err := execStellarAdapterOp(b, deps, bmpops.Initialize, bmpops.InitializeInput{
-				ContractID:    poolID,
-				Owner:         deployerAddr,
-				Token:         tokenStrkey,
-				TokenDecimals: bnmTokenDecimals,
-				Router:        routerID,
-				RampRegistry:  rampRegistryID,
-				RmnProxy:      rmnProxyID,
-			}); err != nil {
-				return sequences.OnChainOutput{}, fmt.Errorf("initialize burn-mint pool: %w", err)
-			}
-		default:
-			return sequences.OnChainOutput{}, fmt.Errorf("unsupported stellar pool type %q", in.PoolType)
+		if err != nil {
+			return sequences.OnChainOutput{}, fmt.Errorf("deploy token lock box: %w", err)
 		}
+		lockBoxRefs = box.Refs
 
-		if _, err := execStellarAdapterOp(b, deps, tarops.ProposeAdministrator, tarops.ProposeAdministratorInput{
-			ContractID:    tarID,
-			Caller:        deployerAddr,
-			LocalToken:    tokenStrkey,
-			Administrator: deployerAddr,
+		poolWasm, err := releaseWasm("pools_lock_release_pool.wasm", "lock-release pool")
+		if err != nil {
+			return sequences.OnChainOutput{}, err
+		}
+		poolWant := lrpops.ConstructorInput{ConstructorInput: base, LockBox: box.ContractID}
+		poolArgs, err := lrpops.ConstructorArgs(poolWant)
+		if err != nil {
+			return sequences.OnChainOutput{}, fmt.Errorf("encode lock-release pool constructor args: %w", err)
+		}
+		pool, err = stellarsequences.DeployConstructedContract(ctx, b, deps, poolops.Deploy, poolRef, in.ChainSelector,
+			"lock-release-pool-"+poolQualifier, poolWasm, poolArgs, nil,
+			func(contractID string) error {
+				return lrpops.VerifyConstructed(ctx, deps.Invoker, contractID, poolWant)
+			})
+		if err != nil {
+			return sequences.OnChainOutput{}, fmt.Errorf("deploy lock-release pool: %w", err)
+		}
+		if _, err := execStellarAdapterOp(b, deps.StellarDeps, tlbops.AddAllowedCallers, tlbops.AddAllowedCallersInput{
+			ContractID: box.ContractID,
+			Callers:    []string{pool.ContractID, deployerAddr},
 		}); err != nil {
-			return sequences.OnChainOutput{}, fmt.Errorf("propose BnM administrator in TokenAdminRegistry: %w", err)
+			return sequences.OnChainOutput{}, fmt.Errorf("add lock-release pool and deployer as lock box callers: %w", err)
+		}
+	case stellarccip.DevenvCatalogBurnMintTokenPoolType, bmpops.ContractType:
+		wasmPath, err := releaseWasm("pools_burn_mint_pool.wasm", "burn-mint pool")
+		if err != nil {
+			return sequences.OnChainOutput{}, err
+		}
+		poolArgs, err := bmpops.ConstructorArgs(base)
+		if err != nil {
+			return sequences.OnChainOutput{}, fmt.Errorf("encode burn-mint pool constructor args: %w", err)
+		}
+		pool, err = stellarsequences.DeployConstructedContract(ctx, b, deps, bmpops.Deploy, poolRef, in.ChainSelector,
+			"burn-mint-pool-"+poolQualifier, wasmPath, poolArgs, nil,
+			func(contractID string) error {
+				return poolops.VerifyConstructed(ctx, deps.Invoker, contractID, base)
+			})
+		if err != nil {
+			return sequences.OnChainOutput{}, fmt.Errorf("deploy burn-mint pool: %w", err)
+		}
+		if _, err := execStellarAdapterOp(b, deps.StellarDeps, sacops.SetAdmin, sacops.SetAdminInput{
+			ContractID: tokenStrkey,
+			NewAdmin:   pool.ContractID,
+		}); err != nil {
+			return sequences.OnChainOutput{}, fmt.Errorf("set_admin (BnM mint authority → pool): %w", err)
+		}
+	default:
+		return sequences.OnChainOutput{}, fmt.Errorf("unsupported stellar pool type %q", in.PoolType)
+	}
+	if err := registerTokenPool(b, deps.StellarDeps, tarID, tokenStrkey, pool.ContractID, deployerAddr); err != nil {
+		return sequences.OnChainOutput{}, err
+	}
+
+	// The lock box row rides along so PostTokenDeploy can resolve and fund it.
+	return sequences.OnChainOutput{Addresses: append(pool.Refs, lockBoxRefs...)}, nil
+}
+
+// registerTokenPool skips registry steps a crashed run already landed, since
+// propose_administrator reverts once the token has an administrator. The config
+// is read live: a lost op report must not hide a landed step.
+func registerTokenPool(b cldf_ops.Bundle, deps stellardeps.StellarDeps, tarID, tokenID, poolID, deployerAddr string) error {
+	cfg, err := tarbindings.NewTokenAdminRegistryClient(deps.Invoker, tarID).GetTokenConfig(b.GetContext(), tokenID)
+	if err != nil {
+		return fmt.Errorf("read BnM token config in TokenAdminRegistry: %w", err)
+	}
+	switch {
+	case cfg.Administrator != nil && *cfg.Administrator != deployerAddr:
+		return fmt.Errorf("token %s already has TokenAdminRegistry administrator %s, expected %s", tokenID, *cfg.Administrator, deployerAddr)
+	case cfg.Administrator == nil:
+		if cfg.PendingAdministrator == nil || *cfg.PendingAdministrator != deployerAddr {
+			if _, err := execStellarAdapterOp(b, deps, tarops.ProposeAdministrator, tarops.ProposeAdministratorInput{
+				ContractID:    tarID,
+				Caller:        deployerAddr,
+				LocalToken:    tokenID,
+				Administrator: deployerAddr,
+			}); err != nil {
+				return fmt.Errorf("propose BnM administrator in TokenAdminRegistry: %w", err)
+			}
 		}
 		if _, err := execStellarAdapterOp(b, deps, tarops.AcceptAdminRole, tarops.AcceptAdminRoleInput{
 			ContractID: tarID,
-			LocalToken: tokenStrkey,
+			LocalToken: tokenID,
 		}); err != nil {
-			return sequences.OnChainOutput{}, fmt.Errorf("accept BnM admin role in TokenAdminRegistry: %w", err)
+			return fmt.Errorf("accept BnM admin role in TokenAdminRegistry: %w", err)
 		}
-		if _, err := execStellarAdapterOp(b, deps, tarops.SetPool, tarops.SetPoolInput{
-			ContractID: tarID,
-			LocalToken: tokenStrkey,
-			Pool:       &poolID,
-		}); err != nil {
-			return sequences.OnChainOutput{}, fmt.Errorf("register BnM pool in TokenAdminRegistry: %w", err)
-		}
+	}
+	if cfg.TokenPool != nil && *cfg.TokenPool == poolID {
+		return nil
+	}
+	if _, err := execStellarAdapterOp(b, deps, tarops.SetPool, tarops.SetPoolInput{
+		ContractID: tarID,
+		LocalToken: tokenID,
+		Pool:       &poolID,
+	}); err != nil {
+		return fmt.Errorf("register BnM pool in TokenAdminRegistry: %w", err)
+	}
+	return nil
+}
 
-		hexAddr, err := stellarutil.StrkeyToHex(poolID)
-		if err != nil {
-			return sequences.OnChainOutput{}, fmt.Errorf("convert token pool address: %w", err)
+// liveRefOutput returns a live ref in the hex form later readers decode,
+// rewriting hand-recorded strkey rows.
+func liveRefOutput(ctx context.Context, ledger stellarsequences.InstanceStateReader, ref datastore.AddressRef) (sequences.OnChainOutput, error) {
+	id, err := stellarsequences.RequireLiveContractRef(ctx, ledger, ref)
+	if err != nil {
+		return sequences.OnChainOutput{}, err
+	}
+	if !strings.HasPrefix(ref.Address, "0x") {
+		if ref.Address, err = stellarutil.StrkeyToHex(id); err != nil {
+			return sequences.OnChainOutput{}, fmt.Errorf("convert %s ref to hex: %w", ref.Type, err)
 		}
-		addresses := []datastore.AddressRef{poolRef.FullAddressRef(in.ChainSelector, hexAddr)}
-		if lockBoxHex != "" {
-			// The lock box row rides along so PostTokenDeploy can resolve and fund it.
-			addresses = append(addresses, stellarccip.TokenLockBoxDatastoreRef(poolQualifier).
-				FullAddressRef(in.ChainSelector, lockBoxHex))
-		}
-		return sequences.OnChainOutput{Addresses: addresses}, nil
-	},
-)
+	}
+	return sequences.OnChainOutput{Addresses: []datastore.AddressRef{ref}}, nil
+}
 
 // DeployTokenVerify validates a shared-pipeline BnM token deploy (EVM parity):
 // only the inputs are checked — the framework runs verify before the deploy

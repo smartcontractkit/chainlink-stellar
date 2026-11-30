@@ -2,12 +2,16 @@
 package lock_release_pool
 
 import (
+	"context"
 	"fmt"
 
 	cldfops "github.com/smartcontractkit/chainlink-deployments-framework/operations"
+	"github.com/smartcontractkit/chainlink-stellar/bindings"
 	lrpbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/lock_release_pool"
 	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/operations/stellardeps"
+	poolops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/token_pool"
+	"github.com/stellar/go-stellar-sdk/xdr"
 )
 
 // ContractType labels lock-release pool contracts.
@@ -16,53 +20,36 @@ const ContractType = "LockReleasePool"
 // Deploy uploads pools_lock_release_pool.wasm.
 var Deploy = stellarops.NewDeployOperation("lock-release-pool:deploy", "Deploys the lock-release pool Soroban contract from WASM")
 
-// InitializeInput matches lock-release pool `initialize`.
-type InitializeInput struct {
-	ContractID    string `json:"contract_id"`
-	Owner         string `json:"owner"`
-	Token         string `json:"token"`
-	TokenDecimals uint32 `json:"token_decimals"`
-	Router        string `json:"router"`
-	RampRegistry  string `json:"ramp_registry"`
-	// RmnProxy is the RMN proxy stored immutably on the pool at initialize (mirrors EVM
-	// TokenPool's `immutable i_rmnProxy` constructor arg — there is NO set_rmn_proxy
-	// entrypoint). The pool consults it directly for curse checks in
-	// lock_or_burn/release_or_mint. Must match the Router's RMN proxy and be non-empty
-	// (EVM parity: the constructor reverts on the zero address; Soroban has no zero
-	// address, so the op enforces non-empty here).
-	RmnProxy string `json:"rmn_proxy"`
-	// LockBox is the token lock box stored immutably on the pool at initialize
-	// (mirrors EVM `LockReleaseTokenPool`'s `immutable i_lockBox` constructor arg
-	// — there is no configure_lock_boxes entrypoint on the canonical pool; the
-	// per-chain mapping is the siloed pool's design). The pool deposits the
-	// post-fee amount into it on lock_or_burn and withdraws from it on
-	// release_or_mint. Must be an initialized TokenLockBox for the same token
-	// and be non-empty (the pool validates token support on-chain).
+// ConstructorInput holds the lock-release pool __constructor arguments.
+type ConstructorInput struct {
+	poolops.ConstructorInput
+	// LockBox is stored immutably on the pool (EVM `immutable i_lockBox`). It must
+	// already exist and hold the pool's token, or the constructor aborts creation.
 	LockBox string `json:"lock_box"`
 }
 
-// Initialize calls lock-release pool `initialize` with owner, token, router, ramp
-// registry, the immutable RMN proxy (EVM `immutable i_rmnProxy` parity — set once,
-// no setter), and the immutable lock box (EVM `immutable i_lockBox` parity — set
-// once, no configure_lock_boxes entrypoint).
-var Initialize = cldfops.NewOperation(
-	"lock-release-pool:initialize",
-	stellarops.ContractDeploymentVersion,
-	"Initializes lock-release pool with owner, token, router, ramp registry, RMN proxy, and lock box",
-	func(b cldfops.Bundle, d stellardeps.StellarDeps, in InitializeInput) (stellarops.Void, error) {
-		if in.RmnProxy == "" {
-			return stellarops.Void{}, fmt.Errorf("lock-release pool initialize: rmn_proxy is required (EVM i_rmnProxy parity, no zero address)")
-		}
-		if in.LockBox == "" {
-			return stellarops.Void{}, fmt.Errorf("lock-release pool initialize: lock_box is required (EVM i_lockBox parity, immutable constructor arg)")
-		}
-		c := lrpbindings.NewLockReleasePoolClient(d.Invoker, in.ContractID)
-		if err := c.Initialize(b.GetContext(), in.Owner, in.Token, in.TokenDecimals, in.Router, in.RampRegistry, in.RmnProxy, in.LockBox); err != nil {
-			return stellarops.Void{}, err
-		}
-		return stellarops.Void{}, nil
-	},
-)
+// ConstructorArgs validates in and encodes the lock-release pool __constructor arguments.
+func ConstructorArgs(in ConstructorInput) ([]xdr.ScVal, error) {
+	if err := in.Validate(); err != nil {
+		return nil, err
+	}
+	if in.LockBox == "" {
+		return nil, fmt.Errorf("lock-release pool constructor: lock_box is required (EVM i_lockBox parity, immutable constructor arg)")
+	}
+	return lrpbindings.ConstructorArgs(in.Owner, in.Token, in.TokenDecimals, in.Router, in.RampRegistry, in.RmnProxy, in.LockBox)
+}
+
+// VerifyConstructed reads back every lock-release pool constructor field of contractID.
+func VerifyConstructed(ctx context.Context, inv bindings.Invoker, contractID string, want ConstructorInput) error {
+	if err := poolops.VerifyConstructed(ctx, inv, contractID, want.ConstructorInput); err != nil {
+		return err
+	}
+	lockBox, err := lrpbindings.NewLockReleasePoolClient(inv, contractID).GetLockBox(ctx)
+	if err != nil {
+		return err
+	}
+	return stellarops.RequireField("lock box", lockBox, want.LockBox)
+}
 
 // TransferOwnershipInput starts two-step ownership transfer.
 type TransferOwnershipInput struct {

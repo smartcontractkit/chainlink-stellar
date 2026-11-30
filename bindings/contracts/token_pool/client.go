@@ -30,26 +30,6 @@ func (c *TokenPoolClient) ContractID() string {
 	return c.contractID
 }
 
-// Initialize calls the initialize function on the contract.
-func (c *TokenPoolClient) Initialize(ctx context.Context, owner string, token string, tokenDecimals uint32, router string, rampRegistry string, rmnProxy string) error {
-	args := []xdr.ScVal{
-		scval.AddressToScVal(owner),
-		scval.AddressToScVal(token),
-		scval.Uint32ToScVal(tokenDecimals),
-		scval.AddressToScVal(router),
-		scval.AddressToScVal(rampRegistry),
-		scval.AddressToScVal(rmnProxy),
-	}
-
-	result, err := c.invoker.InvokeContract(ctx, c.contractID, "initialize", args)
-	if err != nil {
-		return fmt.Errorf("failed to call initialize: %w", err)
-	}
-
-	_ = result // void return
-	return nil
-}
-
 // TypeAndVersion calls the type_and_version function on the contract.
 func (c *TokenPoolClient) TypeAndVersion(ctx context.Context) (string, error) {
 	args := []xdr.ScVal{}

@@ -1,11 +1,14 @@
 package sequences
 
 import (
+	"fmt"
+
 	"github.com/smartcontractkit/chainlink-deployments-framework/datastore"
 	cldf_ops "github.com/smartcontractkit/chainlink-deployments-framework/operations"
 
 	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
 	lrops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/lock_release_pool"
+	poolops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/token_pool"
 )
 
 // DeployLockReleasePoolInput deploys and initializes the canonical (non-siloed)
@@ -32,27 +35,33 @@ type DeployLockReleasePoolInput struct {
 var DeployLockReleasePool = cldf_ops.NewSequence(
 	"stellar-deploy-lock-release-pool",
 	SequenceVersion,
-	"Deploys and initializes the canonical lock-release token pool with skip-if-exists",
+	"Creates the canonical lock-release token pool through its constructor with skip-if-exists",
 	func(b cldf_ops.Bundle, deps ComponentDeps, in DeployLockReleasePoolInput) (ComponentDeployOutput, error) {
 		owner := defaultOwner(in.Owner, deps.DeployerAddress)
 		if err := statReleaseWasm(in.WasmPath, "Lock-release pool"); err != nil {
 			return ComponentDeployOutput{}, err
 		}
-		return deployAndInitialize(b.GetContext(), b, deps, lrops.Deploy,
+		want := lrops.ConstructorInput{
+			ConstructorInput: poolops.ConstructorInput{
+				Owner:         owner,
+				Token:         in.Token,
+				TokenDecimals: in.TokenDecimals,
+				Router:        in.Router,
+				RampRegistry:  in.RampRegistry,
+				RmnProxy:      in.RmnProxy,
+			},
+			LockBox: in.LockBox,
+		}
+		ctorArgs, err := lrops.ConstructorArgs(want)
+		if err != nil {
+			return ComponentDeployOutput{}, fmt.Errorf("encode lock-release pool constructor args: %w", err)
+		}
+		ctx := b.GetContext()
+		return DeployConstructedContract(ctx, b, deps, lrops.Deploy,
 			stellarccip.LockReleasePoolDatastoreRef(in.Qualifier), in.ChainSelector,
-			componentSaltLabel("lock-release-pool", in.Qualifier), in.WasmPath, owner, in.ExistingAddresses,
+			componentSaltLabel("lock-release-pool", in.Qualifier), in.WasmPath, ctorArgs, in.ExistingAddresses,
 			func(contractID string) error {
-				_, err := execStellarCCIPOp(b, deps.StellarDeps, lrops.Initialize, lrops.InitializeInput{
-					ContractID:    contractID,
-					Owner:         owner,
-					Token:         in.Token,
-					TokenDecimals: in.TokenDecimals,
-					Router:        in.Router,
-					RampRegistry:  in.RampRegistry,
-					RmnProxy:      in.RmnProxy,
-					LockBox:       in.LockBox,
-				}, withComponentInstanceIdempotencyKey[lrops.InitializeInput](in.ChainSelector, in.Qualifier))
-				return err
+				return lrops.VerifyConstructed(ctx, deps.Invoker, contractID, want)
 			})
 	},
 )

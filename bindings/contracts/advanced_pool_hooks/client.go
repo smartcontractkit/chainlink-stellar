@@ -32,6 +32,33 @@ func (c *AdvancedPoolHooksClient) ContractID() string {
 	return c.contractID
 }
 
+// ConstructorArgs encodes the AdvancedPoolHooks __constructor arguments in spec order.
+func ConstructorArgs(owner string, allowlist []string, thresholdAmount *big.Int, authorizedCallers []string, policyEngine *string) ([]xdr.ScVal, error) {
+	ownerVal, err := scval.CheckedAddressToScVal(owner)
+	if err != nil {
+		return nil, fmt.Errorf("encode constructor arg owner: %w", err)
+	}
+	allowlistVal, err := scval.CheckedAddressSliceToScVal(allowlist)
+	if err != nil {
+		return nil, fmt.Errorf("encode constructor arg allowlist: %w", err)
+	}
+	authorizedCallersVal, err := scval.CheckedAddressSliceToScVal(authorizedCallers)
+	if err != nil {
+		return nil, fmt.Errorf("encode constructor arg authorized_callers: %w", err)
+	}
+	policyEngineVal, err := scval.CheckedOptionalAddressToScVal(policyEngine)
+	if err != nil {
+		return nil, fmt.Errorf("encode constructor arg policy_engine: %w", err)
+	}
+	return []xdr.ScVal{
+		ownerVal,
+		allowlistVal,
+		scval.I128ToScVal(thresholdAmount),
+		authorizedCallersVal,
+		policyEngineVal,
+	}, nil
+}
+
 // Owner calls the owner function on the contract.
 func (c *AdvancedPoolHooksClient) Owner(ctx context.Context) (*string, error) {
 	args := []xdr.ScVal{}
@@ -61,25 +88,6 @@ func (c *AdvancedPoolHooksClient) Upgrade(ctx context.Context, newWasmHash [32]b
 	result, err := c.invoker.InvokeContract(ctx, c.contractID, "upgrade", args)
 	if err != nil {
 		return fmt.Errorf("failed to call upgrade: %w", err)
-	}
-
-	_ = result // void return
-	return nil
-}
-
-// Initialize calls the initialize function on the contract.
-func (c *AdvancedPoolHooksClient) Initialize(ctx context.Context, owner string, allowlist []string, thresholdAmount *big.Int, authorizedCallers []string, policyEngine *string) error {
-	args := []xdr.ScVal{
-		scval.AddressToScVal(owner),
-		scval.AddressSliceToScVal(allowlist),
-		scval.I128ToScVal(thresholdAmount),
-		scval.AddressSliceToScVal(authorizedCallers),
-		scval.OptionalAddressToScVal(policyEngine),
-	}
-
-	result, err := c.invoker.InvokeContract(ctx, c.contractID, "initialize", args)
-	if err != nil {
-		return fmt.Errorf("failed to call initialize: %w", err)
 	}
 
 	_ = result // void return

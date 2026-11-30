@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"math/big"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -49,9 +48,9 @@ type bnmLane struct {
 // deployBnmTokenPool is the burn-mint analogue of fullStack.deployTokenPool: it
 // deploys the custom BnM token and a burn-mint pool for it, and registers the
 // lane in the stack's TokenAdminRegistry. Mirrors the canonical onboarding
-// order of deployment.RunDeployBnmToken: deploy BnM + initialize → deploy
+// order of deployment.RunDeployBnmToken: create BnM → ramp registry → create
 // burn-mint pool → set_admin(bnm → pool, the mint-authority handoff) →
-// initialize pool → TAR triple. Unlike the lock-release lane there is NO
+// TAR triple. Unlike the lock-release lane there is NO
 // TokenLockBox: the pool burns on outbound and mints on inbound, so its own
 // balance only ever holds accrued fees.
 func (s *fullStack) deployBnmTokenPool(
@@ -65,17 +64,6 @@ func (s *fullStack) deployBnmTokenPool(
 ) *bnmLane {
 	t.Helper()
 
-	deploy := func(name, wasmFile string) string {
-		t.Helper()
-		salt := deployment.GenerateDeterministicSalt(deployerAddr, saltPrefix+"-"+name)
-		p := filepath.Join(projectRoot, "target", "wasm32v1-none", "release", wasmFile)
-		id, err := deployer.DeployContract(ctx, p, salt)
-		if err != nil {
-			t.Fatalf("deploy %s: %v", name, err)
-		}
-		return id
-	}
-
 	if s.RouterID == "" {
 		t.Fatal("fullStack.RouterID is empty; deployFullStack must run before deployBnmTokenPool")
 	}
@@ -85,12 +73,11 @@ func (s *fullStack) deployBnmTokenPool(
 
 	lane := &bnmLane{}
 
-	// 1. BnM token: deploy + initialize with the deployer as admin (one-shot).
-	lane.TokenID = deploy("bnm-token", "bnm_token.wasm")
+	// 1. BnM token: created with the deployer as admin.
+	lane.TokenID = deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "bnm_token.wasm",
+		saltPrefix+"-bnm-token", mustCtor(t)(bnmbindings.ConstructorArgs(deployerAddr, bnmTokenName, bnmTokenSymbol, bnmTokenDecimals)))
 	lane.TokenClient = bnmbindings.NewBnmTokenClient(deployer, lane.TokenID)
-	if err := lane.TokenClient.Initialize(ctx, deployerAddr, bnmTokenName, bnmTokenSymbol, bnmTokenDecimals); err != nil {
-		t.Fatalf("BnmToken Initialize: %v", err)
-	}
+	requireNoInitializeExport(ctx, t, deployer, lane.TokenID)
 
 	// Sanity: the SAC read entrypoints simulate through the binding (they are
 	// the readonly_fns list in scripts/gen_bindings.sh, not the name heuristic).
@@ -109,23 +96,7 @@ func (s *fullStack) deployBnmTokenPool(
 		t.Fatalf("BnmToken decimals mismatch: want %d, got %d", bnmTokenDecimals, decimals)
 	}
 
-	// 2. Burn-mint pool contract; hand BnM mint authority to the pool BEFORE
-	// pool initialize (canonical RunDeployBnmToken order). set_admin requires
-	// the current admin (the deployer) to authorize.
-	lane.PoolID = deploy("burn-mint-pool", "pools_burn_mint_pool.wasm")
-	lane.PoolClient = burnmintpoolbindings.NewBurnMintPoolClient(deployer, lane.PoolID)
-	if err := lane.TokenClient.SetAdmin(ctx, lane.PoolID); err != nil {
-		t.Fatalf("BnmToken SetAdmin(pool): %v", err)
-	}
-	admin, err := lane.TokenClient.Admin(ctx)
-	if err != nil {
-		t.Fatalf("BnmToken Admin: %v", err)
-	}
-	if admin != lane.PoolID {
-		t.Fatalf("BnmToken admin after handoff: want pool %s, got %s", lane.PoolID, admin)
-	}
-
-	// 3. Ramp registry (mirrors deployTokenPool): the pool's authorized-caller
+	// 2. Ramp registry (mirrors deployTokenPool): the pool's authorized-caller
 	// checks resolve the OnRamp/OffRamp through it.
 	s.RampRegistryID = deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "ccip_ramp_registry.wasm",
 		saltPrefix+"-ramp-registry", mustCtor(t)(rampregistrybindings.ConstructorArgs(deployerAddr)))
@@ -140,11 +111,26 @@ func (s *fullStack) deployBnmTokenPool(
 		t.Fatalf("RampRegistry AddOfframp: %v", err)
 	}
 
-	// 4. Initialize the pool against the stack's Router/RampRegistry/RmnProxy.
-	// The RMN proxy is set immutably at initialize (EVM `immutable i_rmnProxy`
-	// parity) and must match the Router's.
-	if err := lane.PoolClient.Initialize(ctx, deployerAddr, lane.TokenID, bnmTokenDecimals, s.RouterID, s.RampRegistryID, s.RmnProxyID); err != nil {
-		t.Fatalf("BurnMintPool Initialize: %v", err)
+	// 3. Burn-mint pool, created against the stack's Router/RampRegistry/RmnProxy.
+	// The RMN proxy is fixed at construction (EVM `immutable i_rmnProxy` parity)
+	// and must match the Router's.
+	lane.PoolID = deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "pools_burn_mint_pool.wasm",
+		saltPrefix+"-burn-mint-pool", mustCtor(t)(burnmintpoolbindings.ConstructorArgs(
+			deployerAddr, lane.TokenID, bnmTokenDecimals, s.RouterID, s.RampRegistryID, s.RmnProxyID)))
+	lane.PoolClient = burnmintpoolbindings.NewBurnMintPoolClient(deployer, lane.PoolID)
+	requireNoInitializeExport(ctx, t, deployer, lane.PoolID)
+
+	// 4. Hand BnM mint authority to the pool. set_admin requires the current
+	// admin (the deployer) to authorize.
+	if err := lane.TokenClient.SetAdmin(ctx, lane.PoolID); err != nil {
+		t.Fatalf("BnmToken SetAdmin(pool): %v", err)
+	}
+	admin, err := lane.TokenClient.Admin(ctx)
+	if err != nil {
+		t.Fatalf("BnmToken Admin: %v", err)
+	}
+	if admin != lane.PoolID {
+		t.Fatalf("BnmToken admin after handoff: want pool %s, got %s", lane.PoolID, admin)
 	}
 
 	// 5. TAR triple (reuses the stack's registry; deployFullStack(true) or

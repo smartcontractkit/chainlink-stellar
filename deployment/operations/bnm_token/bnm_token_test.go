@@ -17,56 +17,40 @@ import (
 
 func ptrScVal(v xdr.ScVal) *xdr.ScVal { return &v }
 
-func TestInitialize_operation(t *testing.T) {
+func TestConstructorArgs_encodesAdminNameSymbolDecimals(t *testing.T) {
 	t.Parallel()
-	inv := operationstest.NewRecordingInvoker()
-	deps := stellardeps.StellarDeps{Deploy: &operationstest.FakeDeployer{}, Invoker: inv}
-	cid := operationstest.MockContractID
 	admin := keypair.MustRandom().Address()
 
-	_, err := cldfops.ExecuteOperation(operationstest.NewBundle(t), bnm_token.Initialize, deps, bnm_token.InitializeInput{
-		ContractID: cid,
-		Admin:      admin,
-		Name:       "CCIP BnM",
-		Symbol:     "BnM",
-		Decimals:   7,
+	args, err := bnm_token.ConstructorArgs(bnm_token.ConstructorInput{
+		Admin:    admin,
+		Name:     "CCIP BnM",
+		Symbol:   "BnM",
+		Decimals: 7,
 	})
 	require.NoError(t, err)
+	require.Len(t, args, 4)
 
-	rec := inv.Last()
-	require.Equal(t, cid, rec.ContractID)
-	require.Equal(t, "initialize", rec.Fn)
-	require.Len(t, rec.Args, 4)
-
-	gotAdmin, err := scval.AddressFromScVal(rec.Args[0])
+	gotAdmin, err := scval.AddressFromScVal(args[0])
 	require.NoError(t, err)
 	require.Equal(t, admin, gotAdmin)
 
-	gotName, err := scval.StringFromScVal(rec.Args[1])
+	gotName, err := scval.StringFromScVal(args[1])
 	require.NoError(t, err)
 	require.Equal(t, "CCIP BnM", gotName)
 
-	gotSymbol, err := scval.StringFromScVal(rec.Args[2])
+	gotSymbol, err := scval.StringFromScVal(args[2])
 	require.NoError(t, err)
 	require.Equal(t, "BnM", gotSymbol)
 
-	gotDecimals, err := scval.Uint32FromScVal(rec.Args[3])
+	gotDecimals, err := scval.Uint32FromScVal(args[3])
 	require.NoError(t, err)
 	require.Equal(t, uint32(7), gotDecimals)
 }
 
-func TestInitialize_rejectsEmptyAdmin(t *testing.T) {
+func TestConstructorArgs_rejectsEmptyAdmin(t *testing.T) {
 	t.Parallel()
-	inv := operationstest.NewRecordingInvoker()
-	deps := stellardeps.StellarDeps{Deploy: &operationstest.FakeDeployer{}, Invoker: inv}
-	_, err := cldfops.ExecuteOperation(operationstest.NewBundle(t), bnm_token.Initialize, deps, bnm_token.InitializeInput{
-		ContractID: operationstest.MockContractID,
-		Admin:      "",
-		Name:       "CCIP BnM",
-		Symbol:     "BnM",
-		Decimals:   7,
-	})
-	require.Error(t, err)
+	_, err := bnm_token.ConstructorArgs(bnm_token.ConstructorInput{Name: "CCIP BnM", Symbol: "BnM", Decimals: 7})
+	require.ErrorContains(t, err, "admin is required")
 }
 
 func TestDrip_operation(t *testing.T) {

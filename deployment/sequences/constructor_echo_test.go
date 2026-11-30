@@ -30,7 +30,16 @@ var echoGetters = map[string]map[string]int{
 	"ccip_ramp_registry.wasm":               {},
 	"router.wasm":                           {},
 	"token_admin_registry.wasm":             {},
+	"bnm_token.wasm":                        {"name": 1, "symbol": 2, "decimals": 3},
+	"link_token.wasm":                       {"admin": 0, "name": 1, "symbol": 2, "decimals": 3},
+	"pools_burn_mint_pool.wasm":             poolEchoGetters,
+	"pools_siloed_lock_release_pool.wasm":   poolEchoGetters,
+	"pools_lock_release_pool.wasm":          {"get_token": 1, "get_token_decimals": 2, "get_router": 3, "get_ramp_registry": 4, "get_rmn_proxy": 5, "get_lock_box": 6},
+	"pools_token_lock_box.wasm":             {"get_token": 1},
+	"pools_advanced_pool_hooks.wasm":        {"get_allowlist": 1, "get_threshold_amount": 2, "get_all_authorized_callers": 3, "get_policy_engine": 4},
 }
+
+var poolEchoGetters = map[string]int{"get_token": 1, "get_token_decimals": 2, "get_router": 3, "get_ramp_registry": 4, "get_rmn_proxy": 5}
 
 type echoedContract struct {
 	wasm string
@@ -92,6 +101,9 @@ func echoReadback(c echoedContract, fn string) (xdr.ScVal, bool) {
 	case c.wasm == "router.wasm" && fn == "get_config":
 		v, err := scval.BuildStructScVal(map[string]xdr.ScVal{"rmn_proxy": c.args[1]})
 		return v, err == nil
+	case c.wasm == "pools_advanced_pool_hooks.wasm" && fn == "get_allowlist_enabled":
+		allowlist, ok := c.args[1].GetVec()
+		return scval.BoolToScVal(ok && allowlist != nil && len(*allowlist) > 0), true
 	case c.wasm == "token_admin_registry.wasm" && fn == "get_all_configured_tokens":
 		return scval.VecToScVal(nil), true
 	case c.wasm == "fee_quoter.wasm" && (fn == "get_token_price" || fn == "get_dest_chain_gas_price"):

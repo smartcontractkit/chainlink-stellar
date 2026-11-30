@@ -1,6 +1,8 @@
 package sequences
 
 import (
+	"fmt"
+
 	"github.com/smartcontractkit/chainlink-deployments-framework/datastore"
 	cldf_ops "github.com/smartcontractkit/chainlink-deployments-framework/operations"
 
@@ -28,24 +30,24 @@ type DeployBnmTokenContractInput struct {
 var DeployBnmToken = cldf_ops.NewSequence(
 	"stellar-deploy-bnm-token",
 	SequenceVersion,
-	"Deploys and initializes the BnM Soroban token with skip-if-exists",
+	"Creates the BnM Soroban token through its constructor with skip-if-exists",
 	func(b cldf_ops.Bundle, deps ComponentDeps, in DeployBnmTokenContractInput) (ComponentDeployOutput, error) {
 		owner := defaultOwner(in.Owner, deps.DeployerAddress)
 		name, symbol, decimals := bnmTokenDefaults(in.Name, in.Symbol, in.Decimals)
 		if err := statReleaseWasm(in.WasmPath, "BnM token"); err != nil {
 			return ComponentDeployOutput{}, err
 		}
-		return deployAndInitialize(b.GetContext(), b, deps, bnmops.Deploy,
-			stellarccip.BnmTokenDatastoreRef(), in.ChainSelector, "bnm-token", in.WasmPath, owner, in.ExistingAddresses,
+		want := bnmops.ConstructorInput{Admin: owner, Name: name, Symbol: symbol, Decimals: decimals}
+		ctorArgs, err := bnmops.ConstructorArgs(want)
+		if err != nil {
+			return ComponentDeployOutput{}, fmt.Errorf("encode BnM token constructor args: %w", err)
+		}
+		ctx := b.GetContext()
+		return DeployConstructedContract(ctx, b, deps, bnmops.Deploy,
+			stellarccip.BnmTokenDatastoreRef(), in.ChainSelector,
+			"bnm-token", in.WasmPath, ctorArgs, in.ExistingAddresses,
 			func(contractID string) error {
-				_, err := execStellarCCIPOp(b, deps.StellarDeps, bnmops.Initialize, bnmops.InitializeInput{
-					ContractID: contractID,
-					Admin:      owner,
-					Name:       name,
-					Symbol:     symbol,
-					Decimals:   decimals,
-				}, withComponentIdempotencyKey[bnmops.InitializeInput](in.ChainSelector))
-				return err
+				return bnmops.VerifyConstructed(ctx, deps.Invoker, contractID, want)
 			})
 	},
 )

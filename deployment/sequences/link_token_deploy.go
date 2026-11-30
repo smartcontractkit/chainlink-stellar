@@ -1,6 +1,8 @@
 package sequences
 
 import (
+	"fmt"
+
 	"github.com/smartcontractkit/chainlink-deployments-framework/datastore"
 	cldf_ops "github.com/smartcontractkit/chainlink-deployments-framework/operations"
 
@@ -29,24 +31,28 @@ type DeployLinkTokenInput struct {
 var DeployLinkToken = cldf_ops.NewSequence(
 	"stellar-deploy-link-token",
 	SequenceVersion,
-	"Deploys and initializes the LINK Soroban token with skip-if-exists",
+	"Creates the LINK Soroban token through its constructor with skip-if-exists",
 	func(b cldf_ops.Bundle, deps ComponentDeps, in DeployLinkTokenInput) (ComponentDeployOutput, error) {
 		owner := defaultOwner(in.Owner, deps.DeployerAddress)
 		name, symbol, decimals := linkTokenDefaults(in.Name, in.Symbol, in.Decimals)
 		if err := statReleaseWasm(in.WasmPath, "LINK token"); err != nil {
 			return ComponentDeployOutput{}, err
 		}
-		return deployAndInitialize(b.GetContext(), b, deps, lnkops.Deploy,
-			stellarccip.LinkTokenDatastoreRef(), in.ChainSelector, "link-token", in.WasmPath, owner, in.ExistingAddresses,
+		ref := stellarccip.LinkTokenDatastoreRef()
+		if owner != deps.DeployerAddress && findExistingComponentRef(in.ExistingAddresses, ref, in.ChainSelector) == nil {
+			return ComponentDeployOutput{}, fmt.Errorf("LINK admin %s must be the deployer %s: the constructor requires the admin's authorization", owner, deps.DeployerAddress)
+		}
+		want := lnkops.ConstructorInput{Admin: owner, Name: name, Symbol: symbol, Decimals: decimals}
+		ctorArgs, err := lnkops.ConstructorArgs(want)
+		if err != nil {
+			return ComponentDeployOutput{}, fmt.Errorf("encode LINK token constructor args: %w", err)
+		}
+		ctx := b.GetContext()
+		return DeployConstructedContract(ctx, b, deps, lnkops.Deploy,
+			ref, in.ChainSelector,
+			"link-token", in.WasmPath, ctorArgs, in.ExistingAddresses,
 			func(contractID string) error {
-				_, err := execStellarCCIPOp(b, deps.StellarDeps, lnkops.Initialize, lnkops.InitializeInput{
-					ContractID: contractID,
-					Admin:      owner,
-					Name:       name,
-					Symbol:     symbol,
-					Decimals:   decimals,
-				}, withComponentIdempotencyKey[lnkops.InitializeInput](in.ChainSelector))
-				return err
+				return lnkops.VerifyConstructed(ctx, deps.Invoker, contractID, want)
 			})
 	},
 )

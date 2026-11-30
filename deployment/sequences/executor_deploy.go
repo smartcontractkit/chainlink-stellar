@@ -10,6 +10,7 @@ import (
 
 	executorbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/executor"
 	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
+	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	execops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/executor"
 )
 
@@ -85,7 +86,7 @@ var DeployExecutor = cldf_ops.NewSequence(
 			return ComponentDeployOutput{}, fmt.Errorf("encode Executor constructor args: %w", err)
 		}
 		ctx := b.GetContext()
-		out, err := deployConstructedComponent(ctx, b, deps, execops.Deploy,
+		out, err := DeployConstructedContract(ctx, b, deps, execops.Deploy,
 			stellarccip.ExecutorDatastoreRefWithQualifier(in.Qualifier), in.ChainSelector, componentSaltLabel("executor", in.Qualifier), in.WasmPath, ctorArgs, in.ExistingAddresses,
 			func(contractID string) error {
 				c := executorbindings.NewExecutorClient(deps.Invoker, contractID)
@@ -93,27 +94,27 @@ var DeployExecutor = cldf_ops.NewSequence(
 				if err != nil {
 					return err
 				}
-				if err := requireOwner(gotOwner, owner); err != nil {
+				if err := stellarops.RequireOwner(gotOwner, owner); err != nil {
 					return err
 				}
 				gotMax, err := c.GetMaxCcvsPerMessage(ctx)
 				if err != nil {
 					return err
 				}
-				if err := requireField("max CCVs per message", gotMax, maxCCVs); err != nil {
+				if err := stellarops.RequireField("max CCVs per message", gotMax, maxCCVs); err != nil {
 					return err
 				}
 				dynamic, err := c.GetDynamicConfig(ctx)
 				if err != nil {
 					return err
 				}
-				if err := requireField("allowed finality config", dynamic.AllowedFinalityConfig, dynamicConfig.AllowedFinalityConfig); err != nil {
+				if err := stellarops.RequireField("allowed finality config", dynamic.AllowedFinalityConfig, dynamicConfig.AllowedFinalityConfig); err != nil {
 					return err
 				}
-				if err := requireField("CCV allowlist enabled", dynamic.CcvAllowlistEnabled, dynamicConfig.CcvAllowlistEnabled); err != nil {
+				if err := stellarops.RequireField("CCV allowlist enabled", dynamic.CcvAllowlistEnabled, dynamicConfig.CcvAllowlistEnabled); err != nil {
 					return err
 				}
-				return requireField("fee aggregator", ptrString(dynamic.FeeAggregator), feeAggregator)
+				return stellarops.RequireField("fee aggregator", ptrString(dynamic.FeeAggregator), feeAggregator)
 			})
 		if err != nil {
 			return ComponentDeployOutput{}, err

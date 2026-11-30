@@ -20,7 +20,7 @@
 //! # Parity status vs EVM `AdvancedPoolHooks.sol`
 //!
 //! Shipped now:
-//! - Sender allowlist with an immutable enable flag set at `initialize` (EVM
+//! - Sender allowlist with an immutable enable flag set in the constructor (EVM
 //!   `i_allowlistEnabled` + `s_allowlist`), checked in `preflight_check` via
 //!   `check_allowlist`.
 //! - Per-chain CCV config storage + `apply_ccv_config_updates` (owner-only),
@@ -49,7 +49,7 @@
 //!   pattern. The pool passes its own address (`env.current_contract_address()`)
 //!   as `caller`; a direct unconfigured caller cannot satisfy both the auth and
 //!   the set check. `get_required_ccvs` stays ungated, as on EVM. The
-//!   `authorized_callers` set is seeded at `initialize` and edited owner-only via
+//!   `authorized_callers` set is seeded in the constructor and edited owner-only via
 //!   `apply_authorized_callers_updates` (EVM `applyAuthorizedCallerUpdates`).
 //!
 //! Diverged (Soroban cannot support faithfully):
@@ -101,7 +101,7 @@ const PENDING_OWNER: Symbol = symbol_short!("PNDGOWNR");
 /// Allowed original-sender addresses (EVM `s_allowlist`).
 const ALLOWLIST: Symbol = symbol_short!("ALWLIST");
 /// Immutable enable flag for the sender allowlist (EVM `i_allowlistEnabled`),
-/// derived at `initialize` from whether a non-empty allowlist was supplied.
+/// derived in the constructor from whether a non-empty allowlist was supplied.
 const ALLOWLIST_ENABLED: Symbol = symbol_short!("ALWENBL");
 /// Token-transfer amount at which above-threshold CCVs become required
 /// (EVM `s_thresholdAmountForAdditionalCCVs`). 0 means no threshold.
@@ -162,7 +162,7 @@ impl AdvancedPoolHooksContract {
     /// both the allowlist and the authorized-callers set, matching EVM
     /// `_applyAllowListUpdates` / `_applyAuthorizedCallerUpdates` bookkeeping.
     /// `policy_engine = None` leaves policy checks dormant (EVM `address(0)`).
-    pub fn initialize(
+    pub fn __constructor(
         env: Env,
         owner: Address,
         allowlist: Vec<Address>,
@@ -170,7 +170,6 @@ impl AdvancedPoolHooksContract {
         authorized_callers: Vec<Address>,
         policy_engine: Option<Address>,
     ) -> Result<(), CCIPError> {
-        <Self as Initializable>::require_not_initialized(&env)?;
         <Self as Initializable>::init(&env)?;
         <Self as Ownable>::init_owner(&env, &owner)?;
 
@@ -381,7 +380,7 @@ impl AdvancedPoolHooksContract {
     }
 
     /// Owner-only update of the allowlist contents (EVM `applyAllowListUpdates`).
-    /// Reverts `FeatureNotEnabled` if the allowlist was disabled at `initialize`,
+    /// Reverts `FeatureNotEnabled` if the allowlist was disabled in the constructor,
     /// matching EVM `AllowListNotEnabled`. Removals first, then validated adds
     /// (zero-account skipped, duplicates collapsed).
     pub fn apply_allowlist_updates(

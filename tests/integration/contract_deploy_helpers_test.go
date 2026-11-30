@@ -89,9 +89,8 @@ type fullStack struct {
 	TokenPoolClient          *tokenpoolbindings.TokenPoolClient
 	RampRegistryClient       *rampregistrybindings.RampRegistryClient
 
-	// LockReleasePoolClient exposes the lock-release-specific initialize (it
-	// takes the lockbox — EVM `i_lockBox` constructor parity) that the generic
-	// TokenPoolClient interface's initialize omits.
+	// LockReleasePoolClient exposes the lock-release-specific entrypoints
+	// that the generic TokenPoolClient interface omits.
 	LockReleasePoolClient *lockreleasepoolbindings.LockReleasePoolClient
 	LockBoxClient         *tokenlockboxbindings.TokenLockBoxClient
 
@@ -323,8 +322,8 @@ func (s *fullStack) buildValidMessage(t *testing.T, destChainSelector uint64, se
 
 // deployTokenPool deploys a TokenAdminRegistry and a LockRelease pool contract,
 // registers the pool for the given token, and wires everything into the fullStack.
-// It also deploys + initializes a TokenLockBox and fixes it on the pool at
-// initialize (EVM `LockReleaseTokenPool.i_lockBox` constructor parity — a single
+// It also deploys a TokenLockBox and fixes it on the pool at
+// construction (EVM `LockReleaseTokenPool.i_lockBox` constructor parity: a single
 // lockbox for all remote chains), so lock_or_burn / release_or_mint escrow
 // through the lockbox and the pool's own balance stays fees-only. This is
 // additive — call after deployFullStack.
@@ -339,27 +338,12 @@ func (s *fullStack) deployTokenPool(
 ) {
 	t.Helper()
 
-	deploy := func(name, wasmFile string) string {
-		t.Helper()
-		salt := deployment.GenerateDeterministicSalt(deployerAddr, saltPrefix+"-"+name)
-		p := filepath.Join(projectRoot, "target", "wasm32v1-none", "release", wasmFile)
-		id, err := deployer.DeployContract(ctx, p, salt)
-		if err != nil {
-			t.Fatalf("deploy %s: %v", name, err)
-		}
-		return id
-	}
-
 	if s.TokenAdminRegistryID == "" {
 		s.TokenAdminRegistryID = deployTokenAdminRegistry(ctx, t, projectRoot, deployer, deployerAddr, saltPrefix+"-token-admin-registry")
 		s.TokenAdminRegistryClient = tarbindings.NewTokenAdminRegistryClient(deployer, s.TokenAdminRegistryID)
 	} else if s.TokenAdminRegistryClient == nil {
 		s.TokenAdminRegistryClient = tarbindings.NewTokenAdminRegistryClient(deployer, s.TokenAdminRegistryID)
 	}
-
-	s.TokenPoolID = deploy("lock-release-pool", "pools_lock_release_pool.wasm")
-	s.TokenPoolClient = tokenpoolbindings.NewTokenPoolClient(deployer, s.TokenPoolID)
-	s.LockReleasePoolClient = lockreleasepoolbindings.NewLockReleasePoolClient(deployer, s.TokenPoolID)
 
 	s.RampRegistryID = deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "ccip_ramp_registry.wasm",
 		saltPrefix+"-ramp-registry", mustCtor(t)(rampregistrybindings.ConstructorArgs(deployerAddr)))
@@ -374,11 +358,9 @@ func (s *fullStack) deployTokenPool(
 		t.Fatalf("RampRegistry AddOfframp: %v", err)
 	}
 
-	// Initialize pool with the token (decimals must match pool math; SAC test asset uses 7).
-	// Router and ramp registry must match the deployed stack so ramp checks succeed.
-	// RMN proxy is set immutably at initialize (EVM `immutable i_rmnProxy` parity — no
-	// set_rmn_proxy entrypoint); it must match the Router's RMN proxy so curse checks in
-	// lock_or_burn/release_or_mint resolve from pool storage instead of reverting #318.
+	// The pool's constructor takes the token, decimals, router, ramp registry and RMN proxy
+	// (EVM immutables parity; no setter). Decimals must match pool math; the SAC test asset uses 7.
+	// The RMN proxy must match the Router's so curse checks resolve from pool storage.
 	const tokenPoolDecimals uint32 = 7
 	if s.RouterID == "" {
 		t.Fatal("fullStack.RouterID is empty; deployFullStack must run before deployTokenPool")
@@ -386,19 +368,17 @@ func (s *fullStack) deployTokenPool(
 	if s.RmnProxyID == "" {
 		t.Fatal("fullStack.RmnProxyID is empty; deployFullStack must run before deployTokenPool")
 	}
-	// L-4 lockbox-escrow parity (EVM LockReleaseTokenPool): the pool escrows
-	// bridged liquidity in a single TokenLockBox fixed at `initialize` (EVM
-	// `immutable i_lockBox` constructor parity) rather than its own balance.
-	// Stand the lockbox up first so its address can be passed into the pool's
-	// initialize; the pool validates it holds the pool's token on-chain.
-	s.LockBoxID = deploy("token-lock-box", "pools_token_lock_box.wasm")
+	// Lockbox-escrow parity (EVM LockReleaseTokenPool): the pool escrows bridged liquidity
+	// in a single TokenLockBox fixed at construction. The lockbox is created first because the
+	// pool constructor checks it supports the pool's token.
+	s.LockBoxID = deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "pools_token_lock_box.wasm",
+		saltPrefix+"-token-lock-box", mustCtor(t)(tokenlockboxbindings.ConstructorArgs(deployerAddr, tokenID)))
 	s.LockBoxClient = tokenlockboxbindings.NewTokenLockBoxClient(deployer, s.LockBoxID)
-	if err := s.LockBoxClient.Initialize(ctx, deployerAddr, tokenID); err != nil {
-		t.Fatalf("TokenLockBox Initialize: %v", err)
-	}
-	if err := s.LockReleasePoolClient.Initialize(ctx, deployerAddr, tokenID, tokenPoolDecimals, s.RouterID, s.RampRegistryID, s.RmnProxyID, s.LockBoxID); err != nil {
-		t.Fatalf("LockReleasePool Initialize: %v", err)
-	}
+	s.TokenPoolID = deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "pools_lock_release_pool.wasm",
+		saltPrefix+"-lock-release-pool", mustCtor(t)(lockreleasepoolbindings.ConstructorArgs(
+			deployerAddr, tokenID, tokenPoolDecimals, s.RouterID, s.RampRegistryID, s.RmnProxyID, s.LockBoxID)))
+	s.TokenPoolClient = tokenpoolbindings.NewTokenPoolClient(deployer, s.TokenPoolID)
+	s.LockReleasePoolClient = lockreleasepoolbindings.NewLockReleasePoolClient(deployer, s.TokenPoolID)
 	// Only the pool may deposit / withdraw from the lockbox.
 	if err := s.LockBoxClient.AddAllowedCallers(ctx, []string{s.TokenPoolID}); err != nil {
 		t.Fatalf("TokenLockBox AddAllowedCallers: %v", err)
@@ -706,7 +686,7 @@ func deployOutboundSendWire(
 	// The OnRamp fee path cross-calls Executor::get_fee on the default executor
 	// (and on any concrete executor a sender puts in extra_args). A bare generated
 	// Address has no contract instance, so that cross-call traps with
-	// Error(Storage, MissingValue). Deploy and initialize a real Executor here,
+	// Error(Storage, MissingValue). Create a real Executor here,
 	// mirroring the Rust setup_executor helper and the devenv deploy sequence, and
 	// expose it on the stack so tests can use it as their concrete executor.
 	executorFeeAgg := helpers.GenerateMockContractID(t, deployerAddr, saltPrefix+"-executor-fee-agg")

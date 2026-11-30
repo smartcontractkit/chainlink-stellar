@@ -8,6 +8,7 @@ import (
 
 	vvrbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/versioned_verifier_resolver"
 	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
+	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	vvrops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/versioned_verifier_resolver"
 )
 
@@ -43,7 +44,7 @@ var DeployVVR = cldf_ops.NewSequence(
 			return ComponentDeployOutput{}, fmt.Errorf("encode VVR constructor args: %w", err)
 		}
 		ctx := b.GetContext()
-		return deployConstructedComponent(ctx, b, deps, vvrops.Deploy,
+		return DeployConstructedContract(ctx, b, deps, vvrops.Deploy,
 			stellarccip.VVRDatastoreRefWithQualifier(in.Qualifier), in.ChainSelector, componentSaltLabel("versioned-verifier-resolver", in.Qualifier), in.WasmPath, ctorArgs, in.ExistingAddresses,
 			func(contractID string) error {
 				c := vvrbindings.NewVersionedVerifierResolverClient(deps.Invoker, contractID)
@@ -51,14 +52,14 @@ var DeployVVR = cldf_ops.NewSequence(
 				if err != nil {
 					return err
 				}
-				if err := requireOwner(gotOwner, owner); err != nil {
+				if err := stellarops.RequireOwner(gotOwner, owner); err != nil {
 					return err
 				}
 				gotFeeAggregator, err := c.GetFeeAggregator(ctx)
 				if err != nil {
 					return err
 				}
-				return requireField("fee aggregator", gotFeeAggregator, feeAggregator)
+				return stellarops.RequireField("fee aggregator", gotFeeAggregator, feeAggregator)
 			})
 	},
 )

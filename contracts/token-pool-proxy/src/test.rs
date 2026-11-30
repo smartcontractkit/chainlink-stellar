@@ -6,7 +6,7 @@ use soroban_sdk::{
     contract, contractimpl,
     testutils::{Address as _, MockAuth, MockAuthInvoke},
     token::{StellarAssetClient, TokenClient},
-    vec, Address, Env, IntoVal,
+    vec, Address, Env, IntoVal, Symbol,
 };
 
 struct Setup<'a> {
@@ -19,7 +19,7 @@ struct Setup<'a> {
     token: TokenClient<'a>,
 }
 
-/// Real SAC, proxy initialized and installed as the SAC admin. Auths are
+/// Real SAC, proxy constructed and installed as the SAC admin. Auths are
 /// mocked; tests that exercise auth failures clear them with `set_auths(&[])`.
 fn setup<'a>() -> Setup<'a> {
     let env = Env::default();
@@ -31,9 +31,8 @@ fn setup<'a>() -> Setup<'a> {
         .register_stellar_asset_contract_v2(issuer.clone())
         .address();
 
-    let proxy_id = env.register(TokenPoolProxy, ());
+    let proxy_id = env.register(TokenPoolProxy, (&owner, &asset));
     let proxy = TokenPoolProxyClient::new(&env, &proxy_id);
-    proxy.initialize(&owner, &asset);
 
     let sac = StellarAssetClient::new(&env, &asset);
     sac.set_admin(&proxy_id);
@@ -72,7 +71,7 @@ fn contract_err(e: CCIPError) -> soroban_sdk::Error {
 // ------------------------------------------------------------------
 
 #[test]
-fn test_initialize_sets_owner_and_asset() {
+fn test_constructor_sets_owner_and_asset() {
     let s = setup();
     assert_eq!(s.proxy.owner(), Some(s.owner.clone()));
     assert_eq!(s.proxy.get_asset(), s.asset);
@@ -85,20 +84,20 @@ fn test_initialize_sets_owner_and_asset() {
 }
 
 #[test]
-fn test_double_initialize_fails() {
+fn test_initialize_is_not_exported() {
     let s = setup();
-    let res = s.proxy.try_initialize(&s.owner, &s.asset);
-    assert_eq!(res, Err(Ok(CCIPError::AlreadyInitialized)));
-}
-
-#[test]
-fn test_mint_before_initialize_fails() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let proxy = TokenPoolProxyClient::new(&env, &env.register(TokenPoolProxy, ()));
-    let who = Address::generate(&env);
-    let res = proxy.try_mint(&who, &1, &who);
-    assert_eq!(res, Err(Ok(contract_err(CCIPError::NotInitialized))));
+    let args = vec![&s.env, s.owner.to_val(), s.asset.to_val()];
+    let res = s.env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &s.proxy.address,
+        &Symbol::new(&s.env, "initialize"),
+        args.clone(),
+    );
+    let missing = s.env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &s.proxy.address,
+        &Symbol::new(&s.env, "no_such_function"),
+        args,
+    );
+    assert_eq!(res, missing, "initialize must fail as a missing function");
 }
 
 // ------------------------------------------------------------------
@@ -410,8 +409,7 @@ fn test_set_authorized_and_clawback_forward_to_sac() {
         .set_flag(soroban_sdk::xdr::AccountFlags::ClawbackEnabledFlag);
     let asset = sac_contract.address();
 
-    let proxy = TokenPoolProxyClient::new(&env, &env.register(TokenPoolProxy, ()));
-    proxy.initialize(&owner, &asset);
+    let proxy = TokenPoolProxyClient::new(&env, &env.register(TokenPoolProxy, (&owner, &asset)));
     StellarAssetClient::new(&env, &asset).set_admin(&proxy.address);
 
     let pool = Address::generate(&env);

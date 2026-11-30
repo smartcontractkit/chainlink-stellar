@@ -8,6 +8,7 @@ import (
 
 	offrampbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/offramp"
 	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
+	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	offrampops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/offramp"
 )
 
@@ -47,7 +48,7 @@ var DeployOffRamp = cldf_ops.NewSequence(
 			return ComponentDeployOutput{}, fmt.Errorf("encode OffRamp constructor args: %w", err)
 		}
 		ctx := b.GetContext()
-		return deployConstructedComponent(ctx, b, deps, offrampops.Deploy,
+		return DeployConstructedContract(ctx, b, deps, offrampops.Deploy,
 			stellarccip.OffRampDatastoreRef(), in.ChainSelector, "offramp", in.WasmPath, ctorArgs, in.ExistingAddresses,
 			func(contractID string) error {
 				c := offrampbindings.NewOffRampClient(deps.Invoker, contractID)
@@ -55,14 +56,14 @@ var DeployOffRamp = cldf_ops.NewSequence(
 				if err != nil {
 					return err
 				}
-				if err := requireOwner(gotOwner, owner); err != nil {
+				if err := stellarops.RequireOwner(gotOwner, owner); err != nil {
 					return err
 				}
 				static, err := c.GetStaticConfig(ctx)
 				if err != nil {
 					return err
 				}
-				return requireField("static config", *static, staticConfig)
+				return stellarops.RequireField("static config", *static, staticConfig)
 			})
 	},
 )

@@ -8,6 +8,7 @@ import (
 
 	tarbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/token_admin_registry"
 	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
+	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	tarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/token_admin_registry"
 )
 
@@ -34,7 +35,7 @@ var DeployTokenAdminRegistry = cldf_ops.NewSequence(
 			return ComponentDeployOutput{}, fmt.Errorf("encode TokenAdminRegistry constructor args: %w", err)
 		}
 		ctx := b.GetContext()
-		return deployConstructedComponent(ctx, b, deps, tarops.Deploy,
+		return DeployConstructedContract(ctx, b, deps, tarops.Deploy,
 			stellarccip.TokenAdminRegistryDatastoreRef(), in.ChainSelector, "token-admin-registry", in.WasmPath,
 			ctorArgs, in.ExistingAddresses,
 			func(contractID string) error {
@@ -43,7 +44,7 @@ var DeployTokenAdminRegistry = cldf_ops.NewSequence(
 				if err != nil {
 					return err
 				}
-				if err := requireOwner(got, owner); err != nil {
+				if err := stellarops.RequireOwner(got, owner); err != nil {
 					return err
 				}
 				tokens, err := c.GetAllConfiguredTokens(ctx, 0, 1)

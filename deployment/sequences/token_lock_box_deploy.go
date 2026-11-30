@@ -1,6 +1,8 @@
 package sequences
 
 import (
+	"fmt"
+
 	"github.com/smartcontractkit/chainlink-deployments-framework/datastore"
 	cldf_ops "github.com/smartcontractkit/chainlink-deployments-framework/operations"
 
@@ -25,22 +27,23 @@ type DeployTokenLockBoxInput struct {
 var DeployTokenLockBox = cldf_ops.NewSequence(
 	"stellar-deploy-token-lock-box",
 	SequenceVersion,
-	"Deploys and initializes the TokenLockBox Soroban contract with skip-if-exists",
+	"Creates the TokenLockBox Soroban contract through its constructor with skip-if-exists",
 	func(b cldf_ops.Bundle, deps ComponentDeps, in DeployTokenLockBoxInput) (ComponentDeployOutput, error) {
 		owner := defaultOwner(in.Owner, deps.DeployerAddress)
 		if err := statReleaseWasm(in.WasmPath, "Token lock box"); err != nil {
 			return ComponentDeployOutput{}, err
 		}
-		return deployAndInitialize(b.GetContext(), b, deps, tlbops.Deploy,
+		want := tlbops.ConstructorInput{Owner: owner, Token: in.Token}
+		ctorArgs, err := tlbops.ConstructorArgs(want)
+		if err != nil {
+			return ComponentDeployOutput{}, fmt.Errorf("encode token lock box constructor args: %w", err)
+		}
+		ctx := b.GetContext()
+		return DeployConstructedContract(ctx, b, deps, tlbops.Deploy,
 			stellarccip.TokenLockBoxDatastoreRef(in.Qualifier), in.ChainSelector,
-			componentSaltLabel("token-lock-box", in.Qualifier), in.WasmPath, owner, in.ExistingAddresses,
+			componentSaltLabel("token-lock-box", in.Qualifier), in.WasmPath, ctorArgs, in.ExistingAddresses,
 			func(contractID string) error {
-				_, err := execStellarCCIPOp(b, deps.StellarDeps, tlbops.Initialize, tlbops.InitializeInput{
-					ContractID: contractID,
-					Owner:      owner,
-					Token:      in.Token,
-				}, withComponentInstanceIdempotencyKey[tlbops.InitializeInput](in.ChainSelector, in.Qualifier))
-				return err
+				return tlbops.VerifyConstructed(ctx, deps.Invoker, contractID, want)
 			})
 	},
 )

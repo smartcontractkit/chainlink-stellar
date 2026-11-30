@@ -8,6 +8,7 @@ import (
 
 	recvbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/ccip_receiver"
 	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
+	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	recvops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/ccip_receiver"
 )
 
@@ -44,7 +45,7 @@ var DeployCCIPReceiver = cldf_ops.NewSequence(
 			return ComponentDeployOutput{}, fmt.Errorf("encode ccip_receiver_example constructor args: %w", err)
 		}
 		ctx := b.GetContext()
-		return deployConstructedComponent(ctx, b, deps, recvops.Deploy,
+		return DeployConstructedContract(ctx, b, deps, recvops.Deploy,
 			stellarccip.CCIPReceiverDatastoreRefWithQualifier(in.Qualifier), in.ChainSelector,
 			componentSaltLabel("ccip-receiver-example", in.Qualifier), in.WasmPath, ctorArgs, in.ExistingAddresses,
 			func(contractID string) error {
@@ -53,14 +54,14 @@ var DeployCCIPReceiver = cldf_ops.NewSequence(
 				if err != nil {
 					return err
 				}
-				if err := requireOwner(gotOwner, owner); err != nil {
+				if err := stellarops.RequireOwner(gotOwner, owner); err != nil {
 					return err
 				}
 				router, err := c.GetRouter(ctx)
 				if err != nil {
 					return err
 				}
-				return requireField("router", router, in.Router)
+				return stellarops.RequireField("router", router, in.Router)
 			})
 	},
 )

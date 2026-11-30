@@ -119,7 +119,7 @@ pub enum DataKey {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum LinkError {
-    /// `initialize` called on an already-initialized contract.
+    /// Unused since construction replaced `initialize`; kept to preserve error codes.
     AlreadyInitialized = 1,
     /// A required-admin entrypoint was invoked by a non-admin caller.
     NotAdmin = 2,
@@ -132,7 +132,7 @@ pub enum LinkError {
     /// A credit/debit entrypoint (`mint` / `approve` / `transfer` / `burn`)
     /// was given a negative amount.
     NegativeAmount = 5,
-    /// A read entrypoint was called before `initialize`.
+    /// A read entrypoint was called on an instance with no `INIT` flag.
     NotInitialized = 6,
     /// An intentionally-disabled entrypoint was invoked — clawback is not
     /// supported (LINK is a plain ERC20-style token, matching EVM LINK,
@@ -157,8 +157,7 @@ pub enum LinkError {
 #[contract]
 pub struct LinkTokenContract;
 
-/// One-shot `INIT` guard shared by the token's own `initialize` and the
-/// `Ownable` trait's `init_owner` (the token's `initialize` seeds both).
+/// `INIT` flag written by the constructor and read by `require_initialized`.
 #[contractimpl]
 impl Initializable for LinkTokenContract {
     const INITIALIZED: Symbol = INIT;
@@ -391,22 +390,12 @@ impl LinkTokenContract {
         <Self as Ownable>::accept_ownership(&env)
     }
 
-    /// One-time initialization. Sets the token owner **and** primary minter
+    /// Constructor. Sets the token owner **and** primary minter
     /// (the deployer, who later hands off to the burn-mint pool via the
     /// owner-gated `set_admin`) and the ERC20 metadata. No initial supply is
     /// minted — LINK is remotely-issued; supply tracks bridge flow, and the
     /// only minters are the pool(s) in `MINTERS`.
-    pub fn initialize(
-        env: Env,
-        admin: Address,
-        name: String,
-        symbol: String,
-        decimals: u32,
-    ) -> Result<(), LinkError> {
-        if env.storage().instance().has(&INIT) {
-            return Err(LinkError::AlreadyInitialized);
-        }
-
+    pub fn __constructor(env: Env, admin: Address, name: String, symbol: String, decimals: u32) {
         admin.require_auth();
         env.storage().instance().set(&INIT, &true);
         if let Err(e) = <Self as Ownable>::init_owner(&env, &admin) {
@@ -418,7 +407,6 @@ impl LinkTokenContract {
         env.storage().instance().set(&NAME, &name);
         env.storage().instance().set(&SYMBOL, &symbol);
         env.storage().instance().set(&DECIMALS, &decimals);
-        Ok(())
     }
 
     /// Human-readable version tag (EVM `typeAndVersion` analogue).

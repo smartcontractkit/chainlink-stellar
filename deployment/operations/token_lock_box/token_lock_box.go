@@ -1,12 +1,15 @@
 package token_lock_box
 
 import (
+	"context"
 	"math/big"
 
 	cldfops "github.com/smartcontractkit/chainlink-deployments-framework/operations"
+	"github.com/smartcontractkit/chainlink-stellar/bindings"
 	tlbbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/token_lock_box"
 	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/operations/stellardeps"
+	"github.com/stellar/go-stellar-sdk/xdr"
 )
 
 // ContractType labels token lock box contracts.
@@ -15,26 +18,33 @@ const ContractType = "TokenLockBox"
 // Deploy uploads pools_token_lock_box.wasm.
 var Deploy = stellarops.NewDeployOperation("token-lock-box:deploy", "Deploys the token lock box Soroban contract from WASM")
 
-// InitializeInput configures lock box owner and token.
-type InitializeInput struct {
-	ContractID string `json:"contract_id"`
-	Owner      string `json:"owner"`
-	Token      string `json:"token"`
+// ConstructorInput holds the token lock box __constructor arguments.
+type ConstructorInput struct {
+	Owner string `json:"owner"`
+	Token string `json:"token"`
 }
 
-// Initialize calls token lock box `initialize`.
-var Initialize = cldfops.NewOperation(
-	"token-lock-box:initialize",
-	stellarops.ContractDeploymentVersion,
-	"Initializes token lock box with owner and token",
-	func(b cldfops.Bundle, d stellardeps.StellarDeps, in InitializeInput) (stellarops.Void, error) {
-		c := tlbbindings.NewTokenLockBoxClient(d.Invoker, in.ContractID)
-		if err := c.Initialize(b.GetContext(), in.Owner, in.Token); err != nil {
-			return stellarops.Void{}, err
-		}
-		return stellarops.Void{}, nil
-	},
-)
+// ConstructorArgs encodes the token lock box __constructor arguments.
+func ConstructorArgs(in ConstructorInput) ([]xdr.ScVal, error) {
+	return tlbbindings.ConstructorArgs(in.Owner, in.Token)
+}
+
+// VerifyConstructed reads back every token lock box constructor field of contractID.
+func VerifyConstructed(ctx context.Context, inv bindings.Invoker, contractID string, want ConstructorInput) error {
+	c := tlbbindings.NewTokenLockBoxClient(inv, contractID)
+	owner, err := c.Owner(ctx)
+	if err != nil {
+		return err
+	}
+	if err := stellarops.RequireOwner(owner, want.Owner); err != nil {
+		return err
+	}
+	token, err := c.GetToken(ctx)
+	if err != nil {
+		return err
+	}
+	return stellarops.RequireField("token", token, want.Token)
+}
 
 // TransferOwnershipInput starts two-step ownership transfer.
 type TransferOwnershipInput struct {

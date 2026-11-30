@@ -8,6 +8,7 @@ import (
 
 	rmnproxybindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/rmn_proxy"
 	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
+	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	rmnproxyops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/rmn_proxy"
 )
 
@@ -38,7 +39,7 @@ var DeployRMNProxy = cldf_ops.NewSequence(
 			return ComponentDeployOutput{}, fmt.Errorf("encode RMN Proxy constructor args: %w", err)
 		}
 		ctx := b.GetContext()
-		return deployConstructedComponent(ctx, b, deps, rmnproxyops.Deploy,
+		return DeployConstructedContract(ctx, b, deps, rmnproxyops.Deploy,
 			stellarccip.RMNProxyDatastoreRef(), in.ChainSelector, "rmn-proxy", in.WasmPath, ctorArgs, in.ExistingAddresses,
 			func(contractID string) error {
 				c := rmnproxybindings.NewRmnProxyClient(deps.Invoker, contractID)
@@ -46,14 +47,14 @@ var DeployRMNProxy = cldf_ops.NewSequence(
 				if err != nil {
 					return err
 				}
-				if err := requireOwner(gotOwner, owner); err != nil {
+				if err := stellarops.RequireOwner(gotOwner, owner); err != nil {
 					return err
 				}
 				rmn, err := c.GetRmn(ctx)
 				if err != nil {
 					return err
 				}
-				return requireField("rmn", rmn, in.RmnRemote)
+				return stellarops.RequireField("rmn", rmn, in.RmnRemote)
 			})
 	},
 )

@@ -1,11 +1,14 @@
 package sequences
 
 import (
+	"fmt"
+
 	"github.com/smartcontractkit/chainlink-deployments-framework/datastore"
 	cldf_ops "github.com/smartcontractkit/chainlink-deployments-framework/operations"
 
 	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
 	bmpops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/burn_mint_pool"
+	poolops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/token_pool"
 )
 
 // DeployBurnMintPoolInput deploys and initializes a burn-mint token pool
@@ -33,26 +36,30 @@ type DeployBurnMintPoolInput struct {
 var DeployBurnMintPool = cldf_ops.NewSequence(
 	"stellar-deploy-burn-mint-pool",
 	SequenceVersion,
-	"Deploys and initializes the burn-mint token pool with skip-if-exists",
+	"Creates the burn-mint token pool through its constructor with skip-if-exists",
 	func(b cldf_ops.Bundle, deps ComponentDeps, in DeployBurnMintPoolInput) (ComponentDeployOutput, error) {
 		owner := defaultOwner(in.Owner, deps.DeployerAddress)
 		if err := statReleaseWasm(in.WasmPath, "Burn-mint pool"); err != nil {
 			return ComponentDeployOutput{}, err
 		}
-		return deployAndInitialize(b.GetContext(), b, deps, bmpops.Deploy,
+		want := poolops.ConstructorInput{
+			Owner:         owner,
+			Token:         in.Token,
+			TokenDecimals: in.TokenDecimals,
+			Router:        in.Router,
+			RampRegistry:  in.RampRegistry,
+			RmnProxy:      in.RmnProxy,
+		}
+		ctorArgs, err := bmpops.ConstructorArgs(want)
+		if err != nil {
+			return ComponentDeployOutput{}, fmt.Errorf("encode burn-mint pool constructor args: %w", err)
+		}
+		ctx := b.GetContext()
+		return DeployConstructedContract(ctx, b, deps, bmpops.Deploy,
 			stellarccip.BurnMintPoolDatastoreRef(in.Qualifier), in.ChainSelector,
-			componentSaltLabel("burn-mint-pool", in.Qualifier), in.WasmPath, owner, in.ExistingAddresses,
+			componentSaltLabel("burn-mint-pool", in.Qualifier), in.WasmPath, ctorArgs, in.ExistingAddresses,
 			func(contractID string) error {
-				_, err := execStellarCCIPOp(b, deps.StellarDeps, bmpops.Initialize, bmpops.InitializeInput{
-					ContractID:    contractID,
-					Owner:         owner,
-					Token:         in.Token,
-					TokenDecimals: in.TokenDecimals,
-					Router:        in.Router,
-					RampRegistry:  in.RampRegistry,
-					RmnProxy:      in.RmnProxy,
-				}, withComponentInstanceIdempotencyKey[bmpops.InitializeInput](in.ChainSelector, in.Qualifier))
-				return err
+				return poolops.VerifyConstructed(ctx, deps.Invoker, contractID, want)
 			})
 	},
 )
