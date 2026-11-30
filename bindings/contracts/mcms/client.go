@@ -583,10 +583,32 @@ func ParseConfigSetEvent(e protocolrpc.EventInfo) (*ConfigSetEvent, error) {
 		}
 
 		switch string(key) {
-		case "config":
-			v, err := ConfigFromScVal(entry.Val)
+		case "signer_addresses":
+			vec, ok := entry.Val.GetVec()
+			if ok && vec != nil {
+				parsed := make([][32]byte, len(*vec))
+				for i, item := range *vec {
+					v, err := scval.Bytes32FromScVal(item)
+					if err == nil {
+						parsed[i] = v
+					}
+				}
+				result.SignerAddresses = parsed
+			}
+		case "signer_groups":
+			v, ok := entry.Val.GetBytes()
+			if ok {
+				result.SignerGroups = []byte(v)
+			}
+		case "group_quorums":
+			v, err := scval.Bytes32FromScVal(entry.Val)
 			if err == nil {
-				result.Config = *v
+				result.GroupQuorums = v
+			}
+		case "group_parents":
+			v, err := scval.Bytes32FromScVal(entry.Val)
+			if err == nil {
+				result.GroupParents = v
 			}
 		case "config_version":
 			v, err := scval.Uint64FromScVal(entry.Val)
