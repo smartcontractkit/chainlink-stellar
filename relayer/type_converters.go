@@ -288,9 +288,13 @@ func convertTopicFilterFromDomain(topic stellartypes.TopicFilter) (protocol.Topi
 			if err != nil {
 				return nil, fmt.Errorf("segments[%d]: value: %w", i, err)
 			}
+			view, err := value.MarshalBinary()
+			if err != nil {
+				return nil, fmt.Errorf("segments[%d]: encode scval: %w", i, err)
+			}
 
 			segments[i] = protocol.SegmentFilter{
-				ScVal: &value,
+				ScVal: view,
 			}
 		}
 	}
