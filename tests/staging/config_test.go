@@ -189,10 +189,10 @@ func loadStagingConfig(t *testing.T) *stagingConfig {
 		DestChainSelector:   mustUint(t, envDestChainSel, chainsel.ETHEREUM_TESTNET_SEPOLIA.Selector),
 		EVMGasLimit:         uint32(mustUintBits(t, envEVMGasLimit, defaultEVMGasLimit, 32)),
 		BatchSize:           int(mustUint(t, envSendBatchSize, 3)),
-		SentEventTimeout:    mustDuration(t, envSentEventTimeout, 2*time.Minute),
+		SentEventTimeout:    capToDeadline(t, mustDuration(t, envSentEventTimeout, 2*time.Minute)),
 		RouterLegacyFeeArg:  mustBool(t, envRouterLegacyFeeArg, false),
 		EVMRPCURL:           strings.TrimSpace(os.Getenv(envEVMRPCURL)),
-		EVMExecTimeout:      mustDuration(t, envEVMExecTimeout, 30*time.Minute),
+		EVMExecTimeout:      capToDeadline(t, mustDuration(t, envEVMExecTimeout, 30*time.Minute)),
 		EVMLookbackBlocks:   mustUint(t, envEVMLogLookbackBlks, 50),
 	}
 
@@ -342,8 +342,8 @@ func loadEVMToStellarConfig(t *testing.T) *evmToStellarConfig {
 		StellarGasLimit:      uint32(mustUintBits(t, envStellarGasLimit, defaultStellarGasLimit, 32)),
 		EVMFinality:          uint32(mustUintBits(t, envEVMFinality, 0, 32)),
 		BatchSize:            int(mustUint(t, envSendBatchSize, 3)),
-		EVMSentTimeout:       mustDuration(t, envEVMSentEventTimeout, 5*time.Minute),
-		ExecTimeout:          mustDuration(t, envStellarExecTimeout, 30*time.Minute),
+		EVMSentTimeout:       capToDeadline(t, mustDuration(t, envEVMSentEventTimeout, 5*time.Minute)),
+		ExecTimeout:          capToDeadline(t, mustDuration(t, envStellarExecTimeout, 30*time.Minute)),
 	}
 
 	if ephemeral {
@@ -679,4 +679,24 @@ func mustDuration(t *testing.T, name string, def time.Duration) time.Duration {
 		t.Fatalf("%s: invalid duration %q: %v", name, v, err)
 	}
 	return d
+}
+
+// cleanupReserve is the time kept between a capped wait and the package
+// deadline for t.Cleanup (the ephemeral-ETH sweep) to finish: the -timeout
+// panic skips cleanups, so waits must expire while cleanup time remains.
+const cleanupReserve = 3 * time.Minute
+
+// capToDeadline bounds a wait budget below the remaining package deadline
+// (-timeout) so the wait's own context fails the test, not the package
+// timeout. Without -timeout (local runs) the budget is unchanged.
+func capToDeadline(t *testing.T, d time.Duration) time.Duration {
+	deadline, ok := t.Deadline()
+	if !ok {
+		return d
+	}
+	remaining := time.Until(deadline) - cleanupReserve
+	if remaining < time.Minute {
+		remaining = time.Minute
+	}
+	return min(d, remaining)
 }

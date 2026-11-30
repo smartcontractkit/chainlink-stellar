@@ -68,9 +68,10 @@ permissions: {}
 jobs:
   test-staging:
     name: Staging Tests (testnet, ephemeral senders)
-    # Latency-bound (Sepolia finality waits), not CPU-bound.
+    # Latency-bound (Sepolia finality waits), not CPU-bound. 40m leaves the
+    # go-test 30m package timeout room for build + t.Cleanup sweeps.
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 40
     environment: staging
     steps:
       - name: Checkout
