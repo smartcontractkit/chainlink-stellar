@@ -22,13 +22,6 @@ pub trait TimelockInterface {
         role: soroban_sdk::Symbol,
         account: soroban_sdk::Address,
     ) -> Result<(), TimelockError>;
-    fn initialize(
-        env: soroban_sdk::Env,
-        min_delay: u64,
-        proposers: soroban_sdk::Vec<soroban_sdk::Address>,
-        cancellers: soroban_sdk::Vec<soroban_sdk::Address>,
-        bypassers: soroban_sdk::Vec<soroban_sdk::Address>,
-    ) -> Result<(), TimelockError>;
     fn revoke_role(
         env: soroban_sdk::Env,
         caller: soroban_sdk::Address,
@@ -40,6 +33,13 @@ pub trait TimelockInterface {
         env: soroban_sdk::Env,
         caller: soroban_sdk::Address,
         new_delay: u64,
+    ) -> Result<(), TimelockError>;
+    fn __constructor(
+        env: soroban_sdk::Env,
+        min_delay: u64,
+        proposers: soroban_sdk::Vec<soroban_sdk::Address>,
+        cancellers: soroban_sdk::Vec<soroban_sdk::Address>,
+        bypassers: soroban_sdk::Vec<soroban_sdk::Address>,
     ) -> Result<(), TimelockError>;
     fn execute_batch(
         env: soroban_sdk::Env,

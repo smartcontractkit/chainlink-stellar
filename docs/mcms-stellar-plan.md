@@ -10,7 +10,7 @@
 
 | Contract | Role |
 |----------|------|
-| **MCMS** | Cross-chain–style **multisig over a Merkle root**: threshold ECDSA on `set_root`, ordered **`execute`** of one operation per leaf, each op is a Soroban **`invoke_contract`** (`to` + XDR `data`). Network-bound via passphrase hash at `initialize`. |
+| **MCMS** | Cross-chain-style **multisig over a Merkle root**: threshold ECDSA on `set_root`, ordered **`execute`** of one operation per leaf, each op is a Soroban **`invoke_contract`** (`to` + XDR `data`). Network-bound via passphrase hash at construction. |
 | **Timelock** | **RBACTimelock** port: role-gated **schedule → delay → execute** (or **bypass**) for **batches** of calls. Operation identity is **`hash_operation_batch`** (distinct from MCMS Merkle leaves). |
 
 They are **separate crates** with no Rust crate dependency from timelock → mcms. A common deployment pattern is:
@@ -70,13 +70,13 @@ Soroban separates **where** data lives and **how long** it stays live before it 
 1. **Merkle leaves:** Off-chain builders must supply leaves whose **`keccak256` preimages** match [`hash_stellar_op`](../contracts/mcms/src/abi_encoding.rs) and [`hash_root_metadata`](../contracts/mcms/src/abi_encoding.rs).
 2. **`set_root` signing:** Inner hash `keccak256(abi.encode(bytes32 root, uint32 validUntil))` then **EIP-191** personal-sign over that 32-byte digest ([`hash_set_root_inner`](../contracts/mcms/src/abi_encoding.rs), [`eth_signed_message_hash_32`](../contracts/mcms/src/abi_encoding.rs)).
 3. **Signers:** Ethereum **address identity**, stored as **32-byte left-padded** words; recovery via secp256k1 with **low-s** ([`recover_eth_address_vrs`](../contracts/mcms/src/crypto.rs)).
-4. **Chain binding:** [`initialize`](../contracts/mcms/src/lib.rs) stores **network passphrase hash** (`ChainID` from chain-selectors: 32-byte hex) in **instance** storage (`CHAIN_NETWORK_ID`); metadata and ops must match.
+4. **Chain binding:** the [`__constructor`](../contracts/mcms/src/lib.rs) stores **network passphrase hash** (`ChainID` from chain-selectors: 32-byte hex) in **instance** storage (`CHAIN_NETWORK_ID`); metadata and ops must match.
 
 ### 3.2 MCMS storage map (instance vs persistent)
 
 | Key / pattern | Storage class | Contents |
 |---------------|---------------|----------|
-| `CHAIN_NETWORK_ID` | **Instance** | `BytesN<32>` network passphrase hash set once at `initialize`. |
+| `CHAIN_NETWORK_ID` | **Instance** | `BytesN<32>` network passphrase hash set once by the constructor. |
 | `INITIALIZED`, owner keys | **Instance** | From `Initializable` / `Ownable` helpers (same instance bucket as other framework keys). |
 | `CONFIG`, `SIGNER_MAP`, `EXPIRING_ROOT`, `ROOT_META_STORE` | **Persistent** | Merkle root metadata, op counter, signer config (fixed Soroban `Symbol` keys — see [`lib.rs`](../contracts/mcms/src/lib.rs)). |
 | `MIN_SPL` | **Persistent** | Operator `min_secs_per_ledger` for dynamic `validUntil` cap (optional; default used if unset). |
@@ -185,7 +185,7 @@ Signing inner: `(bytes32,uint32)`
 
 ### 4.1 Roles
 
-[`types.rs`](../contracts/timelock/src/types.rs): `ADMIN`, `PROPOSER`, `CANCELLER`, `BYPASSER`. There is no executor role: `execute_batch` is permissionless once the delay has passed. Admin grants/revokes roles; the timelock holds `ADMIN` itself, so role changes go through a scheduled self-call. **`initialize`** wires initial role holders and **`min_delay`**.
+[`types.rs`](../contracts/timelock/src/types.rs): `ADMIN`, `PROPOSER`, `CANCELLER`, `BYPASSER`. There is no executor role: `execute_batch` is permissionless once the delay has passed. Admin grants/revokes roles; the timelock holds `ADMIN` itself, so role changes go through a scheduled self-call. The **`__constructor`** wires initial role holders and **`min_delay`**.
 
 **Design note:** Comments recommend **`admin`** be a **contract** (e.g. multisig), not an EOA.
 
@@ -218,7 +218,7 @@ id = keccak256(DOMAIN || n_calls || call_hash_0 || … || call_hash_n || predece
 
 | Key / pattern | Storage class | Contents |
 |---------------|---------------|----------|
-| `MIN_DELAY` (`MNDELAY`) | **Instance** | Minimum delay (seconds) between schedule and execute; set at `initialize`, updatable by admin ([`storage.rs`](../contracts/timelock/src/storage.rs)). |
+| `MIN_DELAY` (`MNDELAY`) | **Instance** | Minimum delay (seconds) between schedule and execute; set by the constructor, updatable by admin ([`storage.rs`](../contracts/timelock/src/storage.rs)). |
 | `INITIALIZED` | **Instance** | From `Initializable` helper. |
 | `ROLES_KEY` (`ROLES`) | **Persistent** | `Map<Symbol, Vec<Address>>` — role membership lists. |
 | `BLK_SEL` | **Persistent** | `Vec<Symbol>` — blocked function names (schedule-time checks). |
@@ -252,7 +252,7 @@ Not enforced in code: operators choose whether MCMS **only** drives timelock, or
 
 **Typical gated flow:**
 
-1. Timelock **`initialize`**: include the proposer MCMS address in **`proposers`** (and the canceller and bypasser MCMS in their roles).
+1. Timelock **`__constructor`**: include the proposer MCMS address in **`proposers`** (and the canceller and bypasser MCMS in their roles).
 2. Root on MCMS includes a **`StellarOp`** whose **`to`** is timelock’s contract id and **`data`** encodes **`schedule_batch`** with the batch the multisig intends to queue.
 3. After delay, anyone calls **`execute_batch`** on the timelock (CLD's execute workflow does); inner calls hit governed contracts.
 

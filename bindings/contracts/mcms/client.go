@@ -31,6 +31,31 @@ func (c *McmsClient) ContractID() string {
 	return c.contractID
 }
 
+// ConstructorArgs encodes the Mcms __constructor arguments in spec order.
+func ConstructorArgs(owner string, chainNetworkId [32]byte, signerAddresses SignerAddresses, signerGroups SignerGroups, groupQuorums [32]byte, groupParents [32]byte, instanceLabel string) ([]xdr.ScVal, error) {
+	ownerVal, err := scval.CheckedAddressToScVal(owner)
+	if err != nil {
+		return nil, fmt.Errorf("encode constructor arg owner: %w", err)
+	}
+	signerAddressesVal, err := signerAddresses.ToScVal()
+	if err != nil {
+		return nil, fmt.Errorf("encode constructor arg signer_addresses: %w", err)
+	}
+	signerGroupsVal, err := signerGroups.ToScVal()
+	if err != nil {
+		return nil, fmt.Errorf("encode constructor arg signer_groups: %w", err)
+	}
+	return []xdr.ScVal{
+		ownerVal,
+		scval.Bytes32ToScVal(chainNetworkId),
+		signerAddressesVal,
+		signerGroupsVal,
+		scval.Bytes32ToScVal(groupQuorums),
+		scval.Bytes32ToScVal(groupParents),
+		scval.SymbolToScVal(instanceLabel),
+	}, nil
+}
+
 // Owner calls the owner function on the contract.
 func (c *McmsClient) Owner(ctx context.Context) (*string, error) {
 	args := []xdr.ScVal{}
@@ -150,27 +175,6 @@ func (c *McmsClient) GetConfig(ctx context.Context) (*Config, error) {
 	}
 
 	return ConfigFromScVal(*result)
-}
-
-// Initialize calls the initialize function on the contract.
-func (c *McmsClient) Initialize(ctx context.Context, owner string, chainNetworkId [32]byte, signerAddresses SignerAddresses, signerGroups SignerGroups, groupQuorums [32]byte, groupParents [32]byte, instanceLabel string) error {
-	args := []xdr.ScVal{
-		scval.AddressToScVal(owner),
-		scval.Bytes32ToScVal(chainNetworkId),
-		scval.MustToScVal(signerAddresses.ToScVal()),
-		scval.MustToScVal(signerGroups.ToScVal()),
-		scval.Bytes32ToScVal(groupQuorums),
-		scval.Bytes32ToScVal(groupParents),
-		scval.SymbolToScVal(instanceLabel),
-	}
-
-	result, err := c.invoker.InvokeContract(ctx, c.contractID, "initialize", args)
-	if err != nil {
-		return fmt.Errorf("failed to call initialize: %w", err)
-	}
-
-	_ = result // void return
-	return nil
 }
 
 // SetConfig calls the set_config function on the contract.

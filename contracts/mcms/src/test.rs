@@ -65,9 +65,40 @@ fn test_label(env: &Env) -> Symbol {
     Symbol::new(env, "PROPOSER")
 }
 
-/// Atomic `initialize` with the `signer_a` 1-of-1 config and the test instance label.
-fn initialize_default(env: &Env, client: &McmsContractClient, owner: &Address, chain: &BytesN<32>) {
-    client.initialize(
+#[allow(clippy::too_many_arguments)]
+fn register_mcms<'a>(
+    env: &'a Env,
+    owner: &Address,
+    chain: &BytesN<32>,
+    signer_addresses: &SignerAddresses,
+    signer_groups: &SignerGroups,
+    group_quorums: &BytesN<32>,
+    group_parents: &BytesN<32>,
+    instance_label: &Symbol,
+) -> McmsContractClient<'a> {
+    let id = env.register(
+        McmsContract,
+        (
+            owner,
+            chain,
+            signer_addresses.clone(),
+            signer_groups.clone(),
+            group_quorums,
+            group_parents,
+            instance_label,
+        ),
+    );
+    McmsContractClient::new(env, &id)
+}
+
+/// MCMS constructed with the `signer_a` 1-of-1 config and the test instance label.
+fn register_default<'a>(
+    env: &'a Env,
+    owner: &Address,
+    chain: &BytesN<32>,
+) -> McmsContractClient<'a> {
+    register_mcms(
+        env,
         owner,
         chain,
         &SignerAddresses {
@@ -79,16 +110,20 @@ fn initialize_default(env: &Env, client: &McmsContractClient, owner: &Address, c
         &one_of_one_quorum(env),
         &all_zero_parents(env),
         &test_label(env),
+    )
+}
+
+fn register_timelock<'a>(
+    env: &'a Env,
+    min_delay: &u64,
+    proposers: &SorobanVec<Address>,
+    cancellers: &SorobanVec<Address>,
+    bypassers: &SorobanVec<Address>,
+) -> TimelockContractClient<'a> {
+    let id = env.register(
+        TimelockContract,
+        (*min_delay, proposers, cancellers, bypassers),
     );
-}
-
-fn register_client(env: &Env) -> McmsContractClient<'_> {
-    let id = env.register(McmsContract, ());
-    McmsContractClient::new(env, &id)
-}
-
-fn register_timelock(env: &Env) -> TimelockContractClient<'_> {
-    let id = env.register(TimelockContract, ());
     TimelockContractClient::new(env, &id)
 }
 
@@ -207,14 +242,12 @@ mod test_support {
 // --- lifecycle ---
 
 #[test]
-fn test_initialize_and_chain_id() {
+fn test_constructor_sets_state_and_chain_id() {
     let env = Env::default();
     env.mock_all_auths();
     let owner = Address::generate(&env);
     let chain = zero_chain_id(&env);
-    let client = register_client(&env);
-
-    initialize_default(&env, &client, &owner, &chain);
+    let client = register_default(&env, &owner, &chain);
     assert_eq!(client.chain_network_id(), chain);
     assert_eq!(client.get_config_version(), 1);
     assert_eq!(client.get_instance_label(), test_label(&env));
@@ -224,7 +257,6 @@ fn test_initialize_and_chain_id() {
     assert_eq!(valid_until, 0u32);
 }
 
-/// Second `initialize` returns contract error; non-`try` entrypoint may panic in tests.
 #[test]
 fn test_ttl_bump_extends_instance_and_data_but_not_code() {
     use soroban_sdk::testutils::storage::Persistent as _;
@@ -232,16 +264,7 @@ fn test_ttl_bump_extends_instance_and_data_but_not_code() {
 
     let env = Env::default();
     env.mock_all_auths();
-    let client = register_client(&env);
-    let code_ttl_before = env.deployer().get_contract_code_ttl(&client.address);
-    assert!(code_ttl_before < LEDGER_THRESHOLD);
-
-    initialize_default(
-        &env,
-        &client,
-        &Address::generate(&env),
-        &zero_chain_id(&env),
-    );
+    let client = register_default(&env, &Address::generate(&env), &zero_chain_id(&env));
 
     let (max_ttl, config_ttl) = env.as_contract(&client.address, || {
         (
@@ -254,22 +277,139 @@ fn test_ttl_bump_extends_instance_and_data_but_not_code() {
         max_ttl
     );
     assert_eq!(config_ttl, max_ttl);
-    assert_eq!(
-        env.deployer().get_contract_code_ttl(&client.address),
-        code_ttl_before
-    );
+    assert!(env.deployer().get_contract_code_ttl(&client.address) < LEDGER_THRESHOLD);
 }
 
 #[test]
-#[should_panic]
-fn test_double_initialize_panics() {
+fn test_initialize_is_not_exported() {
     let env = Env::default();
     env.mock_all_auths();
     let owner = Address::generate(&env);
     let chain = zero_chain_id(&env);
-    let client = register_client(&env);
-    initialize_default(&env, &client, &owner, &chain);
-    initialize_default(&env, &client, &owner, &chain);
+    let client = register_default(&env, &owner, &chain);
+
+    let args = soroban_sdk::vec![
+        &env,
+        owner.to_val(),
+        chain.to_val(),
+        SignerAddresses {
+            inner: SorobanVec::from_array(&env, [signer_a(&env)]),
+        }
+        .into_val(&env),
+        SignerGroups {
+            inner: SorobanVec::from_array(&env, [0u32]),
+        }
+        .into_val(&env),
+        one_of_one_quorum(&env).to_val(),
+        all_zero_parents(&env).to_val(),
+        test_label(&env).to_val(),
+    ];
+    let res = env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &client.address,
+        &Symbol::new(&env, "initialize"),
+        args.clone(),
+    );
+    let missing = env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &client.address,
+        &Symbol::new(&env, "no_such_function"),
+        args,
+    );
+    assert_eq!(res, missing, "initialize must fail as a missing function");
+}
+
+fn register_with_config(
+    env: &Env,
+    addrs: SorobanVec<BytesN<32>>,
+    groups: SorobanVec<u32>,
+    quorum: BytesN<32>,
+) {
+    register_mcms(
+        env,
+        &Address::generate(env),
+        &zero_chain_id(env),
+        &SignerAddresses { inner: addrs },
+        &SignerGroups { inner: groups },
+        &quorum,
+        &all_zero_parents(env),
+        &test_label(env),
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #10)")]
+fn test_constructor_rejects_zero_signers() {
+    let env = Env::default();
+    register_with_config(
+        &env,
+        SorobanVec::new(&env),
+        SorobanVec::new(&env),
+        one_of_one_quorum(&env),
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #10)")]
+fn test_constructor_rejects_more_than_max_signers() {
+    let env = Env::default();
+    let (addrs, groups) = sequential_signers(&env, crate::MAX_NUM_SIGNERS + 1);
+    register_with_config(&env, addrs, groups, one_of_one_quorum(&env));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #11)")]
+fn test_constructor_rejects_group_length_mismatch() {
+    let env = Env::default();
+    register_with_config(
+        &env,
+        SorobanVec::from_array(&env, [signer_a(&env)]),
+        SorobanVec::new(&env),
+        one_of_one_quorum(&env),
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #15)")]
+fn test_constructor_rejects_signer_in_disabled_group() {
+    let env = Env::default();
+    register_with_config(
+        &env,
+        SorobanVec::from_array(&env, [signer_a(&env)]),
+        SorobanVec::from_array(&env, [0u32]),
+        BytesN::from_array(&env, &[0u8; NUM_GROUP_BYTES]),
+    );
+}
+
+fn sequential_signers(env: &Env, n: u32) -> (SorobanVec<BytesN<32>>, SorobanVec<u32>) {
+    let mut addrs = SorobanVec::new(env);
+    let mut groups = SorobanVec::new(env);
+    for i in 0..n {
+        let mut a = [0u8; 32];
+        a[28..32].copy_from_slice(&(i + 1).to_be_bytes());
+        addrs.push_back(BytesN::from_array(env, &a));
+        groups.push_back(0u32);
+    }
+    (addrs, groups)
+}
+
+// 143 is the largest signer set whose ConfigSetEvent fits the 16384-byte event limit.
+#[test]
+fn test_constructor_accepts_largest_config_within_event_limit() {
+    let env = Env::default();
+    let owner = Address::generate(&env);
+    let (addrs, groups) = sequential_signers(&env, 143);
+    let client = register_mcms(
+        &env,
+        &owner,
+        &zero_chain_id(&env),
+        &SignerAddresses { inner: addrs },
+        &SignerGroups { inner: groups },
+        &one_of_one_quorum(&env),
+        &all_zero_parents(&env),
+        &test_label(&env),
+    );
+
+    assert_eq!(client.get_config().signers.len(), 143);
+    assert_eq!(client.owner(), Some(owner));
 }
 
 #[test]
@@ -278,8 +418,7 @@ fn test_set_config_1_of_1_and_get_config() {
     env.mock_all_auths();
     let owner = Address::generate(&env);
     let chain = zero_chain_id(&env);
-    let client = register_client(&env);
-    initialize_default(&env, &client, &owner, &chain);
+    let client = register_default(&env, &owner, &chain);
 
     let s = signer_a(&env);
     let addrs = SignerAddresses {
@@ -305,22 +444,6 @@ fn test_set_config_1_of_1_and_get_config() {
     assert_eq!(cfg.signers.get(0).unwrap().group, 0u32);
 }
 
-/// `initialize` applies the config atomically, so the only config-less state is
-/// pre-initialization: `get_config` fails with `NotInitialized`.
-#[test]
-fn test_get_config_fails_before_initialize() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let client = register_client(&env);
-
-    // Generated `try_*` type: `Result<Result<Config, ConversionError>, Result<McmsError, InvokeError>>`
-    // — contract `Err(_)` is `Err(Ok(McmsError::...))` on the outer `Result`.
-    assert!(matches!(
-        client.try_get_config(),
-        Err(Ok(McmsError::NotInitialized))
-    ));
-}
-
 /// Without a prior `set_root`, stored root metadata is absent: `execute` must fail
 #[test]
 fn test_execute_fails_missing_root_metadata() {
@@ -328,8 +451,7 @@ fn test_execute_fails_missing_root_metadata() {
     env.mock_all_auths();
     let owner = Address::generate(&env);
     let chain = zero_chain_id(&env);
-    let client = register_client(&env);
-    initialize_default(&env, &client, &owner, &chain);
+    let client = register_default(&env, &owner, &chain);
     let op = build_operation(
         &env,
         chain.clone(),
@@ -347,30 +469,6 @@ fn test_execute_fails_missing_root_metadata() {
     ));
 }
 
-/// `initialize` applies the config atomically, so a config-less `set_root` can only happen
-/// pre-initialization and must fail before reaching signature verification.
-#[test]
-fn test_set_root_fails_before_initialize() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let chain = zero_chain_id(&env);
-    let client = register_client(&env);
-
-    let root = BytesN::from_array(&env, &[0u8; 32]);
-    let metadata = build_metadata(chain, client.address.clone(), 0, 1, false, 1);
-    let metadata_proof = MerkleProof {
-        inner: SorobanVec::new(&env),
-    };
-    let signatures = SignatureVec {
-        inner: SorobanVec::new(&env),
-    };
-
-    assert!(matches!(
-        client.try_set_root(&root, &0u32, &metadata, &metadata_proof, &signatures),
-        Err(Ok(McmsError::NotInitialized))
-    ));
-}
-
 /// `set_config(clear_root=true)` must zero the expiring root, preserve op_count, and
 /// write root metadata — exercising a security path (invalidating pending ops) and
 /// the otherwise-untested `get_root_metadata` getter.
@@ -380,8 +478,7 @@ fn test_set_config_clear_root_resets_state() {
     env.mock_all_auths();
     let owner = Address::generate(&env);
     let chain = zero_chain_id(&env);
-    let client = register_client(&env);
-    initialize_default(&env, &client, &owner, &chain);
+    let client = register_default(&env, &owner, &chain);
 
     let s = signer_a(&env);
     let addrs = SignerAddresses {
@@ -418,8 +515,7 @@ fn test_set_config_mismatched_vec_lengths() {
     env.mock_all_auths();
     let owner = Address::generate(&env);
     let chain = zero_chain_id(&env);
-    let client = register_client(&env);
-    initialize_default(&env, &client, &owner, &chain);
+    let client = register_default(&env, &owner, &chain);
 
     let s = signer_a(&env);
     let addrs = SignerAddresses {
@@ -579,10 +675,10 @@ fn setup_single_operation<'a>(
 
     let owner = Address::generate(env);
     let chain = zero_chain_id(env);
-    let client = register_client(env);
 
     let sk = SigningKey::from_slice(&ANVIL_SK_0).unwrap();
-    client.initialize(
+    let client = register_mcms(
+        env,
         &owner,
         &chain,
         &SignerAddresses {
@@ -690,8 +786,7 @@ fn test_set_config_rejects_without_owner_auth() {
     env.mock_auths(&[]);
     let owner = Address::generate(&env);
     let chain = zero_chain_id(&env);
-    let client = register_client(&env);
-    initialize_default(&env, &client, &owner, &chain);
+    let client = register_default(&env, &owner, &chain);
 
     let sk = SigningKey::from_slice(&ANVIL_SK_0).unwrap();
     let addr = padded_eth_address(&env, &sk);
@@ -719,8 +814,7 @@ fn test_extend_all_ttls_without_auth_succeeds() {
     env.mock_auths(&[]);
     let owner = Address::generate(&env);
     let chain = zero_chain_id(&env);
-    let client = register_client(&env);
-    initialize_default(&env, &client, &owner, &chain);
+    let client = register_default(&env, &owner, &chain);
 
     let r = client.try_extend_all_ttls();
     assert!(r.is_ok());
@@ -732,8 +826,7 @@ fn test_set_config_rejects_zero_signers() {
     env.mock_all_auths();
     let owner = Address::generate(&env);
     let chain = zero_chain_id(&env);
-    let client = register_client(&env);
-    initialize_default(&env, &client, &owner, &chain);
+    let client = register_default(&env, &owner, &chain);
 
     let addrs = SignerAddresses {
         inner: SorobanVec::new(&env),
@@ -765,7 +858,6 @@ fn test_set_root_execute_and_post_op_count_reached() {
 
     let owner = Address::generate(&env);
     let chain = zero_chain_id(&env);
-    let client = register_client(&env);
 
     let sk = SigningKey::from_slice(&ANVIL_SK_0).unwrap();
     let signer_addr = padded_eth_address(&env, &sk);
@@ -775,7 +867,8 @@ fn test_set_root_execute_and_post_op_count_reached() {
     let groups = SignerGroups {
         inner: SorobanVec::from_array(&env, [0u32]),
     };
-    client.initialize(
+    let client = register_mcms(
+        &env,
         &owner,
         &chain,
         &addrs,
@@ -936,10 +1029,10 @@ fn test_execute_persists_nonce_before_reentrant_nested_execute() {
 
     let owner = Address::generate(&env);
     let chain = zero_chain_id(&env);
-    let client = register_client(&env);
 
     let sk = SigningKey::from_slice(&ANVIL_SK_0).unwrap();
-    client.initialize(
+    let client = register_mcms(
+        &env,
         &owner,
         &chain,
         &SignerAddresses {
@@ -1023,11 +1116,11 @@ fn test_execute_reverts_bad_proof() {
 
     let owner = Address::generate(&env);
     let chain = zero_chain_id(&env);
-    let client = register_client(&env);
 
     let sk = SigningKey::from_slice(&ANVIL_SK_0).unwrap();
     let signer_addr = padded_eth_address(&env, &sk);
-    client.initialize(
+    let client = register_mcms(
+        &env,
         &owner,
         &chain,
         &SignerAddresses {
@@ -1082,11 +1175,11 @@ fn test_execute_reverts_wrong_chain_id_op() {
 
     let owner = Address::generate(&env);
     let chain = zero_chain_id(&env);
-    let client = register_client(&env);
 
     let sk = SigningKey::from_slice(&ANVIL_SK_0).unwrap();
     let signer_addr = padded_eth_address(&env, &sk);
-    client.initialize(
+    let client = register_mcms(
+        &env,
         &owner,
         &chain,
         &SignerAddresses {
@@ -1143,12 +1236,12 @@ fn test_execute_reverts_wrong_multisig_op() {
 
     let owner = Address::generate(&env);
     let chain = zero_chain_id(&env);
-    let client = register_client(&env);
-    let other_mcms = register_client(&env);
+    let other_mcms = register_default(&env, &owner, &chain);
 
     let sk = SigningKey::from_slice(&ANVIL_SK_0).unwrap();
     let signer_addr = padded_eth_address(&env, &sk);
-    client.initialize(
+    let client = register_mcms(
+        &env,
         &owner,
         &chain,
         &SignerAddresses {
@@ -1204,11 +1297,11 @@ fn test_set_root_reverts_valid_until_expired() {
 
     let owner = Address::generate(&env);
     let chain = zero_chain_id(&env);
-    let client = register_client(&env);
 
     let sk = SigningKey::from_slice(&ANVIL_SK_0).unwrap();
     let signer_addr = padded_eth_address(&env, &sk);
-    client.initialize(
+    let client = register_mcms(
+        &env,
         &owner,
         &chain,
         &SignerAddresses {
@@ -1260,11 +1353,11 @@ fn test_set_root_reverts_valid_until_exceeds_90_day_cap() {
 
     let owner = Address::generate(&env);
     let chain = zero_chain_id(&env);
-    let client = register_client(&env);
 
     let sk = SigningKey::from_slice(&ANVIL_SK_0).unwrap();
     let signer_addr = padded_eth_address(&env, &sk);
-    client.initialize(
+    let client = register_mcms(
+        &env,
         &owner,
         &chain,
         &SignerAddresses {
@@ -1319,7 +1412,6 @@ fn test_set_root_reverts_when_quorum_not_met_insufficient_signatures() {
 
     let owner = Address::generate(&env);
     let chain = zero_chain_id(&env);
-    let client = register_client(&env);
 
     let sk0 = SigningKey::from_slice(&ANVIL_SK_0).unwrap();
     let sk1 = SigningKey::from_slice(&ANVIL_SK_1).unwrap();
@@ -1331,7 +1423,8 @@ fn test_set_root_reverts_when_quorum_not_met_insufficient_signatures() {
         (a1, a0)
     };
 
-    client.initialize(
+    let client = register_mcms(
+        &env,
         &owner,
         &chain,
         &SignerAddresses {
@@ -1386,11 +1479,10 @@ fn test_mcms_ownership_round_trip_via_ramp_registry() {
     let mcms_owner = Address::generate(&env);
     let chain = zero_chain_id(&env);
 
-    let mcms_client = register_client(&env);
-
     let sk = SigningKey::from_slice(&ANVIL_SK_0).unwrap();
     let signer_addr = padded_eth_address(&env, &sk);
-    mcms_client.initialize(
+    let mcms_client = register_mcms(
+        &env,
         &mcms_owner,
         &chain,
         &SignerAddresses {
@@ -1485,11 +1577,10 @@ fn test_mcms_execute_timelock_schedule_batch_proposer_self_auth() {
     let bypasser = Address::generate(&env);
     let chain = zero_chain_id(&env);
 
-    let mcms_client = register_client(&env);
-
     let sk = SigningKey::from_slice(&ANVIL_SK_0).unwrap();
     let signer_addr = padded_eth_address(&env, &sk);
-    mcms_client.initialize(
+    let mcms_client = register_mcms(
+        &env,
         &owner,
         &chain,
         &SignerAddresses {
@@ -1504,8 +1595,8 @@ fn test_mcms_execute_timelock_schedule_batch_proposer_self_auth() {
     );
 
     let mcms_addr = mcms_client.address.clone();
-    let tl_client = register_timelock(&env);
-    tl_client.initialize(
+    let tl_client = register_timelock(
+        &env,
         &100u64,
         &SorobanVec::from_array(&env, [mcms_addr.clone()]),
         &SorobanVec::from_array(&env, [canceller]),
@@ -1613,8 +1704,7 @@ fn test_upgrade_by_owner_swaps_executable_and_emits_event() {
     env.mock_all_auths();
 
     let owner = Address::generate(&env);
-    let client = register_client(&env);
-    initialize_default(&env, &client, &owner, &zero_chain_id(&env));
+    let client = register_default(&env, &owner, &zero_chain_id(&env));
 
     // Upload the fixture Wasm and upgrade MCMS to it. `mock_all_auths` satisfies
     // `require_owner` -> `owner.require_auth()`.
@@ -1642,11 +1732,9 @@ fn test_upgrade_by_owner_swaps_executable_and_emits_event() {
 fn test_upgrade_by_non_owner_rejected() {
     let env = Env::default();
     // No `mock_all_auths`: `require_owner` -> `owner.require_auth()` fails before
-    // the executable is touched. `initialize` needs no auth (only
-    // `require_not_initialized` + `init_owner`), so setup succeeds.
+    // the executable is touched. The constructor needs no auth, so setup succeeds.
     let owner = Address::generate(&env);
-    let client = register_client(&env);
-    initialize_default(&env, &client, &owner, &zero_chain_id(&env));
+    let client = register_default(&env, &owner, &zero_chain_id(&env));
 
     // A hash need not correspond to a real uploaded Wasm here — the auth check
     // runs first and panics, so `update_current_contract_wasm` is never reached.
@@ -1683,7 +1771,7 @@ fn test_extend_contract_ttls_without_auth_extends_instance_and_code() {
 
     let env = Env::default();
     env.mock_auths(&[]);
-    let client = register_client(&env);
+    let client = register_default(&env, &Address::generate(&env), &zero_chain_id(&env));
     let ping = env.register(ExecPingMock, ());
     let failure = env.register(ExecFailureMock, ());
     assert!(env.deployer().get_contract_instance_ttl(&ping) < EXTEND_TO);
@@ -1705,7 +1793,7 @@ fn test_extend_contract_ttls_without_auth_extends_instance_and_code() {
 #[test]
 fn test_extend_contract_ttls_rejects_account_address() {
     let env = Env::default();
-    let client = register_client(&env);
+    let client = register_default(&env, &Address::generate(&env), &zero_chain_id(&env));
     let account = Address::from_str(
         &env,
         "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
@@ -1723,16 +1811,10 @@ fn test_extend_contract_ttls_via_timelock_batch() {
     env.mock_all_auths();
     env.ledger().with_mut(|li| li.timestamp = 2_000);
 
-    let client = register_client(&env);
-    initialize_default(
-        &env,
-        &client,
-        &Address::generate(&env),
-        &zero_chain_id(&env),
-    );
+    let client = register_default(&env, &Address::generate(&env), &zero_chain_id(&env));
     let proposer = Address::generate(&env);
-    let tl_client = register_timelock(&env);
-    tl_client.initialize(
+    let tl_client = register_timelock(
+        &env,
         &100u64,
         &SorobanVec::from_array(&env, [proposer.clone()]),
         &SorobanVec::from_array(&env, [Address::generate(&env)]),
@@ -1772,9 +1854,9 @@ fn test_extend_contract_ttls_via_own_execute_aborts() {
     env.ledger().with_mut(|li| li.timestamp = 1_000);
 
     let chain = zero_chain_id(&env);
-    let client = register_client(&env);
     let sk = SigningKey::from_slice(&ANVIL_SK_0).unwrap();
-    client.initialize(
+    let client = register_mcms(
+        &env,
         &Address::generate(&env),
         &chain,
         &SignerAddresses {

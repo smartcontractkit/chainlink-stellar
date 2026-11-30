@@ -17,16 +17,6 @@ pub trait McmsInterface {
         signatures: SignatureVec,
     ) -> Result<(), McmsError>;
     fn get_config(env: soroban_sdk::Env) -> Result<Config, McmsError>;
-    fn initialize(
-        env: soroban_sdk::Env,
-        owner: soroban_sdk::Address,
-        chain_network_id: soroban_sdk::BytesN<32>,
-        signer_addresses: SignerAddresses,
-        signer_groups: SignerGroups,
-        group_quorums: soroban_sdk::BytesN<32>,
-        group_parents: soroban_sdk::BytesN<32>,
-        instance_label: soroban_sdk::Symbol,
-    ) -> Result<(), McmsError>;
     fn set_config(
         env: soroban_sdk::Env,
         signer_addresses: SignerAddresses,
@@ -36,6 +26,16 @@ pub trait McmsInterface {
         clear_root: bool,
     ) -> Result<(), McmsError>;
     fn get_op_count(env: soroban_sdk::Env) -> Result<u64, McmsError>;
+    fn __constructor(
+        env: soroban_sdk::Env,
+        owner: soroban_sdk::Address,
+        chain_network_id: soroban_sdk::BytesN<32>,
+        signer_addresses: SignerAddresses,
+        signer_groups: SignerGroups,
+        group_quorums: soroban_sdk::BytesN<32>,
+        group_parents: soroban_sdk::BytesN<32>,
+        instance_label: soroban_sdk::Symbol,
+    ) -> Result<(), McmsError>;
     fn extend_all_ttls(env: soroban_sdk::Env) -> Result<(), McmsError>;
     fn accept_ownership(env: soroban_sdk::Env) -> Result<(), CCIPError>;
     fn chain_network_id(env: soroban_sdk::Env) -> Result<soroban_sdk::BytesN<32>, McmsError>;

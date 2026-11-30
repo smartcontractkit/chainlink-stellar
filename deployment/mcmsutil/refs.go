@@ -24,7 +24,7 @@ const (
 // AllMCMSRoles is the deployment order for the three role-specific MCMS instances.
 var AllMCMSRoles = []MCMSRole{RoleProposer, RoleCanceller, RoleBypasser}
 
-// InstanceLabel is the immutable on-chain label passed to MCMS initialize (PROPOSER/CANCELLER/BYPASSER).
+// InstanceLabel is the immutable on-chain label passed to the MCMS constructor (PROPOSER/CANCELLER/BYPASSER).
 func (r MCMSRole) InstanceLabel() string {
 	return strings.ToUpper(string(r))
 }

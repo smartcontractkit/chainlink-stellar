@@ -64,8 +64,17 @@ impl FailingTarget {
     }
 }
 
-fn register(env: &Env) -> TimelockContractClient<'_> {
-    let address = env.register(TimelockContract, ());
+fn register<'a>(
+    env: &'a Env,
+    min_delay: u64,
+    proposers: Vec<Address>,
+    cancellers: Vec<Address>,
+    bypassers: Vec<Address>,
+) -> TimelockContractClient<'a> {
+    let address = env.register(
+        TimelockContract,
+        (min_delay, proposers, cancellers, bypassers),
+    );
     TimelockContractClient::new(env, &address)
 }
 
@@ -101,31 +110,30 @@ fn salt(env: &Env, marker: u8) -> BytesN<32> {
     BytesN::from_array(env, &bytes)
 }
 
-fn initialize<'a>(
+fn construct<'a>(
     env: &'a Env,
     min_delay: u64,
     proposer: &Address,
     canceller: &Address,
     bypasser: &Address,
 ) -> TimelockContractClient<'a> {
-    let client = register(env);
-    client.initialize(
-        &min_delay,
-        &Vec::from_array(env, [proposer.clone()]),
-        &Vec::from_array(env, [canceller.clone()]),
-        &Vec::from_array(env, [bypasser.clone()]),
-    );
-    client
+    register(
+        env,
+        min_delay,
+        Vec::from_array(env, [proposer.clone()]),
+        Vec::from_array(env, [canceller.clone()]),
+        Vec::from_array(env, [bypasser.clone()]),
+    )
 }
 
 #[test]
-fn initialization_is_self_administered_and_roles_are_exact() {
+fn constructor_is_self_administered_and_roles_are_exact() {
     let env = Env::default();
     env.mock_all_auths();
     let proposer = Address::generate(&env);
     let canceller = Address::generate(&env);
     let bypasser = Address::generate(&env);
-    let client = initialize(&env, 100, &proposer, &canceller, &bypasser);
+    let client = construct(&env, 100, &proposer, &canceller, &bypasser);
 
     assert!(client.has_role(&ADMIN_ROLE, &client.address));
     assert!(client.has_role(&PROPOSER_ROLE, &proposer));
@@ -144,15 +152,12 @@ fn ttl_bump_extends_instance_and_role_keys_but_not_code() {
     let env = Env::default();
     env.mock_all_auths();
     let proposer = Address::generate(&env);
-    let client = register(&env);
-    let code_ttl_before = env.deployer().get_contract_code_ttl(&client.address);
-    assert!(code_ttl_before < LEDGER_THRESHOLD);
-
-    client.initialize(
-        &100,
-        &Vec::from_array(&env, [proposer.clone()]),
-        &Vec::from_array(&env, [Address::generate(&env)]),
-        &Vec::from_array(&env, [Address::generate(&env)]),
+    let client = register(
+        &env,
+        100,
+        Vec::from_array(&env, [proposer.clone()]),
+        Vec::from_array(&env, [Address::generate(&env)]),
+        Vec::from_array(&env, [Address::generate(&env)]),
     );
 
     let (max_ttl, member_ttl) = env.as_contract(&client.address, || {
@@ -171,17 +176,14 @@ fn ttl_bump_extends_instance_and_role_keys_but_not_code() {
         max_ttl
     );
     assert_eq!(member_ttl, max_ttl);
-    assert_eq!(
-        env.deployer().get_contract_code_ttl(&client.address),
-        code_ttl_before
-    );
+    assert!(env.deployer().get_contract_code_ttl(&client.address) < LEDGER_THRESHOLD);
 }
 
 #[test]
 fn unknown_roles_are_rejected() {
     let env = Env::default();
     let address = Address::generate(&env);
-    let client = initialize(&env, 0, &address, &address, &address);
+    let client = construct(&env, 0, &address, &address, &address);
     let unknown = Symbol::new(&env, "EXECUTOR");
     assert!(matches!(
         client.try_has_role(&unknown, &address),
@@ -194,15 +196,29 @@ fn unknown_roles_are_rejected() {
 }
 
 #[test]
-fn double_initialization_is_rejected() {
+fn test_initialize_is_not_exported() {
     let env = Env::default();
     let address = Address::generate(&env);
-    let client = initialize(&env, 0, &address, &address, &address);
+    let client = construct(&env, 0, &address, &address, &address);
     let empty = Vec::<Address>::new(&env);
-    assert!(matches!(
-        client.try_initialize(&0, &empty, &empty, &empty),
-        Err(Ok(TimelockError::AlreadyInitialized))
-    ));
+    let args = soroban_sdk::vec![
+        &env,
+        0u64.into_val(&env),
+        empty.to_val(),
+        empty.to_val(),
+        empty.to_val(),
+    ];
+    let res = env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &client.address,
+        &Symbol::new(&env, "initialize"),
+        args.clone(),
+    );
+    let missing = env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &client.address,
+        &Symbol::new(&env, "no_such_function"),
+        args,
+    );
+    assert_eq!(res, missing, "initialize must fail as a missing function");
 }
 
 #[test]
@@ -212,7 +228,7 @@ fn typed_batch_schedules_and_anyone_executes_when_ready() {
     env.ledger().with_mut(|ledger| ledger.timestamp = 1_000);
     let proposer = Address::generate(&env);
     let other = Address::generate(&env);
-    let client = initialize(&env, 100, &proposer, &other, &other);
+    let client = construct(&env, 100, &proposer, &other, &other);
     let target = env.register(MockTarget, ());
     let target_client = MockTargetClient::new(&env, &target);
     let batch = calls(
@@ -241,7 +257,7 @@ fn schedule_requires_exact_proposer_role() {
     env.mock_all_auths();
     let proposer = Address::generate(&env);
     let canceller = Address::generate(&env);
-    let client = initialize(&env, 0, &proposer, &canceller, &canceller);
+    let client = construct(&env, 0, &proposer, &canceller, &canceller);
     let target = env.register(MockTarget, ());
     let batch = calls(
         &env,
@@ -259,7 +275,7 @@ fn cancellation_requires_exact_canceller_role() {
     env.mock_all_auths();
     let proposer = Address::generate(&env);
     let canceller = Address::generate(&env);
-    let client = initialize(&env, 100, &proposer, &canceller, &canceller);
+    let client = construct(&env, 100, &proposer, &canceller, &canceller);
     let target = env.register(MockTarget, ());
     let batch = calls(
         &env,
@@ -283,7 +299,7 @@ fn predecessor_must_be_done() {
     env.mock_all_auths();
     env.ledger().with_mut(|ledger| ledger.timestamp = 1_000);
     let proposer = Address::generate(&env);
-    let client = initialize(&env, 0, &proposer, &proposer, &proposer);
+    let client = construct(&env, 0, &proposer, &proposer, &proposer);
     let target = env.register(MockTarget, ());
     let first = calls(
         &env,
@@ -312,7 +328,7 @@ fn target_scoped_block_does_not_block_same_function_elsewhere() {
     env.mock_all_auths();
     let proposer = Address::generate(&env);
     let bypasser = Address::generate(&env);
-    let client = initialize(&env, 0, &proposer, &proposer, &bypasser);
+    let client = construct(&env, 0, &proposer, &proposer, &bypasser);
     let first = env.register(MockTarget, ());
     let second = env.register(MockTarget, ());
 
@@ -353,7 +369,7 @@ fn self_admin_can_change_roles() {
     env.mock_all_auths();
     let initial = Address::generate(&env);
     let replacement = Address::generate(&env);
-    let client = initialize(&env, 0, &initial, &initial, &initial);
+    let client = construct(&env, 0, &initial, &initial, &initial);
     let grant = call(
         &env,
         &client.address,
@@ -373,7 +389,7 @@ fn empty_batch_invalid_target_and_empty_args_are_rejected() {
     let env = Env::default();
     env.mock_all_auths();
     let role = Address::generate(&env);
-    let client = initialize(&env, 0, &role, &role, &role);
+    let client = construct(&env, 0, &role, &role, &role);
     let empty = Calls {
         inner: Vec::new(&env),
     };
@@ -414,7 +430,7 @@ fn returned_call_error_rolls_back_done_and_can_retry() {
     env.mock_all_auths();
     env.ledger().with_mut(|ledger| ledger.timestamp = 1_000);
     let role = Address::generate(&env);
-    let client = initialize(&env, 0, &role, &role, &role);
+    let client = construct(&env, 0, &role, &role, &role);
     let target = env.register(FailingTarget, ());
     let target_client = FailingTargetClient::new(&env, &target);
     target_client.set_reject(&true);
@@ -438,7 +454,7 @@ fn aborted_call_is_distinct_and_rolls_back_done() {
     env.mock_all_auths();
     env.ledger().with_mut(|ledger| ledger.timestamp = 1_000);
     let role = Address::generate(&env);
-    let client = initialize(&env, 0, &role, &role, &role);
+    let client = construct(&env, 0, &role, &role, &role);
     let target = env.register(FailingTarget, ());
     let batch = calls(&env, call(&env, &target, "abort", &[]));
     let operation_salt = salt(&env, 10);
@@ -460,7 +476,7 @@ fn aborted_call_is_distinct_and_rolls_back_done() {
 // the timelock address after `upgrade` proves the executable was swapped in
 // place (address + storage preserved, only the Wasm backing replaced).
 //
-// The timelock grants ADMIN only to itself at `initialize`, so the admin caller
+// The timelock grants ADMIN only to itself at construction, so the admin caller
 // is the timelock's own address (`client.address`). In production an upgrade is
 // performed by scheduling+executing an `upgrade` call through the timelock
 // itself (the EVM governance pattern), or by an external ADMIN member (MCMS).
@@ -500,7 +516,7 @@ fn test_upgrade_by_admin_swaps_executable_and_emits_event() {
     let proposer = Address::generate(&env);
     let canceller = Address::generate(&env);
     let bypasser = Address::generate(&env);
-    let client = initialize(&env, 0, &proposer, &canceller, &bypasser);
+    let client = construct(&env, 0, &proposer, &canceller, &bypasser);
 
     // The timelock's own address is the sole ADMIN member.
     assert!(client.has_role(&ADMIN_ROLE, &client.address));
@@ -534,7 +550,7 @@ fn test_upgrade_by_non_admin_rejected() {
     let proposer = Address::generate(&env);
     let canceller = Address::generate(&env);
     let bypasser = Address::generate(&env);
-    let client = initialize(&env, 0, &proposer, &canceller, &bypasser);
+    let client = construct(&env, 0, &proposer, &canceller, &bypasser);
 
     // The proposer holds only PROPOSER_ROLE, not ADMIN_ROLE, so `require_admin`
     // rejects before the executable is touched. `try_upgrade` recovers the
@@ -551,7 +567,7 @@ fn scheduled_self_call_upgrades_the_timelock() {
     env.mock_all_auths();
     env.ledger().with_mut(|ledger| ledger.timestamp = 1_000);
     let role = Address::generate(&env);
-    let client = initialize(&env, 0, &role, &role, &role);
+    let client = construct(&env, 0, &role, &role, &role);
     let hash = env.deployer().upload_contract_wasm(UPGRADE_TARGET_WASM);
     let batch = calls(
         &env,
@@ -580,7 +596,7 @@ fn self_call_upgrade_rejects_a_foreign_caller() {
     let env = Env::default();
     env.mock_all_auths();
     let bypasser = Address::generate(&env);
-    let client = initialize(&env, 0, &bypasser, &bypasser, &bypasser);
+    let client = construct(&env, 0, &bypasser, &bypasser, &bypasser);
     let batch = calls(
         &env,
         call(
