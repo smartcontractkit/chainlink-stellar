@@ -395,14 +395,7 @@ impl LinkTokenContract {
     /// owner-gated `set_admin`) and the ERC20 metadata. No initial supply is
     /// minted — LINK is remotely-issued; supply tracks bridge flow, and the
     /// only minters are the pool(s) in `MINTERS`.
-    pub fn __constructor(
-        env: Env,
-        admin: Address,
-        name: String,
-        symbol: String,
-        decimals: u32,
-    ) {
-
+    pub fn __constructor(env: Env, admin: Address, name: String, symbol: String, decimals: u32) {
         admin.require_auth();
         env.storage().instance().set(&INIT, &true);
         if let Err(e) = <Self as Ownable>::init_owner(&env, &admin) {
