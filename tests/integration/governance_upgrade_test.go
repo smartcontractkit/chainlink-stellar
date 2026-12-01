@@ -20,18 +20,19 @@ import (
 	helpers "github.com/smartcontractkit/chainlink-stellar/tests/testutils"
 )
 
-// The docker-built CRE artifacts differ in bytes from the local release build,
-// so upgrading to them swaps the executable while keeping the same API.
+// CI builds the same bytes as the CRE artifact, so an appended Wasm custom
+// section gives the upgrade target a new hash with the same code.
 func uploadCREArtifact(ctx context.Context, t *testing.T, projectRoot string, upload func(context.Context, []byte) (xdr.Hash, error), name string) xdr.Hash {
 	t.Helper()
 	wasm, err := os.ReadFile(filepath.Join(projectRoot, "deployment", "cre", "artifacts", name))
 	require.NoError(t, err)
+	wasm = append(wasm, 0x00, 0x08, 0x07, 'u', 'p', 'g', 'r', 'a', 'd', 'e')
 	hash, err := upload(ctx, wasm)
 	require.NoError(t, err)
 	return hash
 }
 
-func TestGovernanceUpgradeKeepsConstructorState(t *testing.T) {
+func TestGovernanceTimelockUpgradeKeepsConstructorState(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()

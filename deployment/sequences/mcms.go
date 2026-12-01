@@ -50,7 +50,7 @@ func timelockMinDelay(in deploy.MCMSDeploymentConfigPerChainWithAddress) (uint64
 // ref-backed instance is left untouched (config changes go through governance).
 var DeployStellarMCMS = cldfops.NewSequence(
 	"stellar-deploy-mcms",
-	deploy.MCMSVersion,
+	SequenceVersion,
 	"Deploy three role-specific Soroban MCMS instances and a self-administered RBACTimelock",
 	func(b cldfops.Bundle, chains cldfchain.BlockChains, in deploy.MCMSDeploymentConfigPerChainWithAddress) (seqcore.OnChainOutput, error) {
 		ch, ok := chains.StellarChains()[in.ChainSelector]
@@ -250,7 +250,7 @@ func createGovernanceContract(
 // deployment if any residual deployer authority remains or the timelock does not own each MCMS.
 var FinalizeStellarDeployMCMS = cldfops.NewSequence(
 	"stellar-finalize-deploy-mcms",
-	deploy.MCMSVersion,
+	SequenceVersion,
 	"Verify no residual deployer authority and timelock ownership of each MCMS after deploy",
 	func(b cldfops.Bundle, chains cldfchain.BlockChains, in deploy.MCMSDeploymentConfigPerChainWithAddress) (seqcore.OnChainOutput, error) {
 		ch, ok := chains.StellarChains()[in.ChainSelector]
