@@ -106,19 +106,38 @@ func resolveComponentContract(
 	}
 
 	salt := stellardeployment.GenerateDeterministicSalt(deps.DeployerAddress, saltLabel)
+	return createOrAdoptAtSalt(ctx, b, deps, deployOp, string(ref.Type), salt, wasmPath, ctorArgs,
+		componentIdempotencyKey(chainSelector, saltLabel))
+}
+
+// createOrAdoptAtSalt predicts the contract ID from (network, deployer, salt)
+// and checks the ledger there. A missing instance is created with ctorArgs and
+// must land at the prediction; a present one is adopted when its WASM hash
+// matches wasmPath. A mismatch is an error, never a silent second deploy.
+func createOrAdoptAtSalt(
+	ctx context.Context,
+	b cldf_ops.Bundle,
+	deps ComponentDeps,
+	deployOp *cldf_ops.Operation[stellarops.DeployInput, stellarops.DeployOutput, stellardeps.StellarDeps],
+	typeName string,
+	salt [32]byte,
+	wasmPath string,
+	ctorArgs []xdr.ScVal,
+	idempotencyKey string,
+) (componentContract, error) {
 	predicted, err := stellardeployment.ComputeContractID(deps.NetworkPassphrase, deps.DeployerAddress, salt)
 	if err != nil {
-		return componentContract{}, fmt.Errorf("predict %s contract ID: %w", ref.Type, err)
+		return componentContract{}, fmt.Errorf("predict %s contract ID: %w", typeName, err)
 	}
 	exists, onChainWasm, err := deps.Ledger.ContractInstanceState(ctx, predicted)
 	if err != nil {
-		return componentContract{}, fmt.Errorf("read %s instance state: %w", ref.Type, err)
+		return componentContract{}, fmt.Errorf("read %s instance state: %w", typeName, err)
 	}
 	if !exists {
 		out, err := execStellarCCIPOp(b, deps.StellarDeps, deployOp, stellarops.DeployInput{WasmPath: wasmPath, Salt: salt, ConstructorArgs: ctorArgs},
-			cldf_ops.WithIdempotencyKey[stellarops.DeployInput, stellardeps.StellarDeps](componentIdempotencyKey(chainSelector, saltLabel)))
+			cldf_ops.WithIdempotencyKey[stellarops.DeployInput, stellardeps.StellarDeps](idempotencyKey))
 		if err != nil {
-			return componentContract{}, fmt.Errorf("deploy %s: %w", ref.Type, err)
+			return componentContract{}, fmt.Errorf("deploy %s: %w", typeName, err)
 		}
 		// The chain must land the contract at the predicted ID; anything else means
 		// ComponentDeps (passphrase or deployer address) does not match the key that
@@ -126,20 +145,20 @@ func resolveComponentContract(
 		if out.ContractID != predicted {
 			return componentContract{}, fmt.Errorf(
 				"deploy %s returned contract %s but the salt predicted %s: check ComponentDeps NetworkPassphrase and DeployerAddress",
-				ref.Type, out.ContractID, predicted)
+				typeName, out.ContractID, predicted)
 		}
 		return componentContract{ID: out.ContractID, Deployed: true}, nil
 	}
 
 	wasmBytes, err := os.ReadFile(wasmPath)
 	if err != nil {
-		return componentContract{}, fmt.Errorf("read %s wasm: %w", ref.Type, err)
+		return componentContract{}, fmt.Errorf("read %s wasm: %w", typeName, err)
 	}
 	localWasm := sha256.Sum256(wasmBytes)
 	if xdr.Hash(localWasm) != onChainWasm {
 		return componentContract{}, fmt.Errorf(
 			"%s contract %s runs wasm %x, local wasm hash is %x: record the ref by hand or deploy with another deployer",
-			ref.Type, predicted, onChainWasm, localWasm)
+			typeName, predicted, onChainWasm, localWasm)
 	}
 	return componentContract{ID: predicted, Adopted: true}, nil
 }

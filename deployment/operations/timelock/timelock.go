@@ -1,7 +1,14 @@
 package timelock
 
 import (
+	"context"
+	"fmt"
+	"slices"
+
 	cldfops "github.com/smartcontractkit/chainlink-deployments-framework/operations"
+	"github.com/stellar/go-stellar-sdk/xdr"
+
+	"github.com/smartcontractkit/chainlink-stellar/bindings"
 	tlbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/timelock"
 	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/operations/stellardeps"
@@ -10,36 +17,85 @@ import (
 // ContractType labels Timelock.
 const ContractType = "Timelock"
 
-// Deploy uploads timelock.wasm.
+// Deploy uploads timelock.wasm and creates the contract through its constructor.
 var Deploy = stellarops.NewDeployOperation("timelock:deploy", "Deploys the Timelock Soroban contract from WASM")
 
-// InitializeInput configures timelock roles and minimum delay.
-//
-// There is deliberately no Admin or Executors field: `initialize` grants ADMIN_ROLE only to
-// the contract itself (contracts/timelock/src/lib.rs), so role administration must go through
-// scheduled ops, and the contract defines no executor role — `execute_batch` is permissionless
-// once an operation is ready. Both fields existed here previously and were silently dropped.
-type InitializeInput struct {
-	ContractID string   `json:"contract_id"`
+// Timelock role symbols (contracts/timelock/src/types.rs).
+const (
+	RoleAdmin     = "ADMIN"
+	RoleProposer  = "PROPOSER"
+	RoleCanceller = "CANCELLER"
+	RoleBypasser  = "BYPASSER"
+)
+
+// ConstructorInput holds the Timelock __constructor arguments. There is no
+// admin or executor field: the constructor grants ADMIN only to the contract
+// itself, and execute_batch is permissionless once an operation is ready.
+type ConstructorInput struct {
 	MinDelay   uint64   `json:"min_delay"`
 	Proposers  []string `json:"proposers"`
 	Cancellers []string `json:"cancellers"`
 	Bypassers  []string `json:"bypassers"`
 }
 
-// Initialize calls Timelock `initialize`.
-var Initialize = cldfops.NewOperation(
-	"timelock:initialize",
-	stellarops.ContractDeploymentVersion,
-	"Initializes Timelock with delay and role holders",
-	func(b cldfops.Bundle, d stellardeps.StellarDeps, in InitializeInput) (stellarops.Void, error) {
-		c := tlbindings.NewTimelockClient(d.Invoker, in.ContractID)
-		if err := c.Initialize(b.GetContext(), in.MinDelay, in.Proposers, in.Cancellers, in.Bypassers); err != nil {
-			return stellarops.Void{}, err
+// ConstructorArgs encodes the Timelock __constructor arguments.
+func ConstructorArgs(in ConstructorInput) ([]xdr.ScVal, error) {
+	return tlbindings.ConstructorArgs(in.MinDelay, in.Proposers, in.Cancellers, in.Bypassers)
+}
+
+// VerifyConstructed reads back the Timelock min delay and every role's members
+// of contractID: ADMIN must be the contract alone and the other roles must
+// hold exactly the requested accounts.
+func VerifyConstructed(ctx context.Context, inv bindings.Invoker, contractID string, want ConstructorInput) error {
+	c := tlbindings.NewTimelockClient(inv, contractID)
+	delay, err := c.GetMinDelay(ctx)
+	if err != nil {
+		return err
+	}
+	if err := stellarops.RequireField("min delay", delay, want.MinDelay); err != nil {
+		return err
+	}
+	for _, r := range []struct {
+		role    string
+		members []string
+	}{
+		{RoleAdmin, []string{contractID}},
+		{RoleProposer, want.Proposers},
+		{RoleCanceller, want.Cancellers},
+		{RoleBypasser, want.Bypassers},
+	} {
+		got, err := roleMembers(ctx, c, r.role)
+		if err != nil {
+			return fmt.Errorf("read %s members: %w", r.role, err)
 		}
-		return stellarops.Void{}, nil
-	},
-)
+		if !slices.Equal(sortedUnique(got), sortedUnique(r.members)) {
+			return fmt.Errorf("%s members are %v, expected %v", r.role, got, r.members)
+		}
+	}
+	return nil
+}
+
+func roleMembers(ctx context.Context, c *tlbindings.TimelockClient, role string) ([]string, error) {
+	n, err := c.GetRoleMemberCount(ctx, role)
+	if err != nil {
+		return nil, err
+	}
+	members := make([]string, 0, n)
+	for i := range n {
+		m, err := c.GetRoleMember(ctx, role, i)
+		if err != nil {
+			return nil, err
+		}
+		members = append(members, m)
+	}
+	return members, nil
+}
+
+func sortedUnique(addrs []string) []string {
+	out := slices.Clone(addrs)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
 
 // GrantRoleInput grants a role on Timelock to an account. Used by Deployer to grant ADMIN_ROLE
 // to the Timelock itself so role administration goes through scheduled ops.

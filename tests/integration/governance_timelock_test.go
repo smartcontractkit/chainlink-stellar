@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -121,36 +120,18 @@ func TestGovernanceTimelockRampRegistry(t *testing.T) {
 	anyoneDep := deployment.NewDeployer(rpcClient, passphrase, anyoneKP)
 	strangerDep := deployment.NewDeployer(rpcClient, passphrase, strangerKP)
 
-	deploy := func(name, wasm string) string {
-		t.Helper()
-		salt := deployment.GenerateDeterministicSalt(deployerKP.Address(), name)
-		p := filepath.Join(projectRoot, "target", "wasm32v1-none", "release", wasm)
-		id, err := deployer.DeployContract(ctx, p, salt)
-		if err != nil {
-			t.Fatalf("deploy %s: %v", name, err)
-		}
-		return id
-	}
-
 	registryID := deployConstructed(ctx, t, projectRoot, deployer, deployerKP.Address(), "ccip_ramp_registry.wasm",
 		"gov-tl-ramp-registry", mustCtor(t)(rampbindings.ConstructorArgs(deployerKP.Address())))
-	timelockID := deploy("gov-tl-timelock", "timelock.wasm")
+	const minDelaySec uint64 = 3
+
+	// Timelock grants ADMIN to itself; there is no admin input and no executor role.
+	timelockID := deployConstructed(ctx, t, projectRoot, deployer, deployerKP.Address(), "timelock.wasm",
+		"gov-tl-timelock", mustCtor(t)(timelockbindings.ConstructorArgs(minDelaySec, []string{proposerKP.Address()}, []string{}, []string{})))
 
 	tlReader := timelockbindings.NewTimelockClient(deployer, timelockID)
 	tlProposer := timelockbindings.NewTimelockClient(proposerDep, timelockID)
 	tlAnyone := timelockbindings.NewTimelockClient(anyoneDep, timelockID)
 	tlStranger := timelockbindings.NewTimelockClient(strangerDep, timelockID)
-
-	const minDelaySec uint64 = 3
-
-	// Timelock grants ADMIN to itself; there is no admin input and no executor role.
-	if err := tlReader.Initialize(ctx, minDelaySec,
-		[]string{proposerKP.Address()},
-		[]string{},
-		[]string{},
-	); err != nil {
-		t.Fatalf("Timelock Initialize: %v", err)
-	}
 
 	reg := rampbindings.NewRampRegistryClient(deployer, registryID)
 
