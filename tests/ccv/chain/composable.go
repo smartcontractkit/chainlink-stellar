@@ -306,9 +306,9 @@ func (c *Chain) GetTokenReceiver(opts any) (cciptestinterfaces.MessageV3TokenRec
 	case nil:
 		return nil, nil
 	case string:
-		// Contract (C...) or account (G...) receivers: the dest OffRamp
-		// resolves raw 32-byte receivers by ledger existence (contract or
-		// wallet), so either strkey family is valid.
+		// Contract (C...) or account (G...) receivers: Option B — the wire form
+		// is the ASCII strkey string itself, whose version byte types the
+		// receiver on the destination OffRamp.
 		version := strkey.VersionByte(strkey.VersionByteContract)
 		if strings.HasPrefix(v, "G") {
 			version = strkey.VersionByteAccountID
@@ -320,7 +320,7 @@ func (c *Chain) GetTokenReceiver(opts any) (cciptestinterfaces.MessageV3TokenRec
 		if len(raw) != 32 {
 			return nil, fmt.Errorf("token receiver %q decodes to %d bytes, want 32", v, len(raw))
 		}
-		return cciptestinterfaces.MessageV3TokenReceiver(raw), nil
+		return cciptestinterfaces.MessageV3TokenReceiver([]byte(v)), nil
 	case []byte:
 		return cciptestinterfaces.MessageV3TokenReceiver(v), nil
 	default:

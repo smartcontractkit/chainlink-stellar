@@ -256,4 +256,12 @@ pub enum CCIPError {
     /// `apply_authorized_callers_updates` — matching EVM's revert. (The allowlist
     /// path still skips zero accounts, mirroring EVM `_applyAllowListUpdates`.)
     ZeroAddressNotAllowed = 808,
+    /// An account (`G…`) strkey where a contract is required: the routing
+    /// receiver of a payload-carrying message, or a `dest_token_address`.
+    /// Accounts cannot implement `ccip_receive` or a token
+    /// (docs/token-receiver-encoding-options.md, Option B).
+    ReceiverIsAccount = 809,
+    /// Receiver strkey is neither a contract (`C…`) nor an ed25519 account
+    /// (`G…`); muxed and other strkey families are not CCIP receivers.
+    UnsupportedReceiverStrkey = 810,
 }

@@ -169,8 +169,10 @@ func (c *Chain) ChainSelector() uint64 {
 func (c *Chain) GetConnectionProfile(_ *deployment.Environment, selector uint64) (lanes.ChainDefinition, lanes.CommitteeVerifierRemoteChainInput, error) {
 	feeQuoterOverride := stellarFeeQuoterDestChainConfigOverride(selector)
 	chainDef := lanes.ChainDefinition{
-		Selector:                          selector,
-		AddressBytesLength:                stellarccip.StellarAddressByteLen,
+		Selector: selector,
+		// Option B: destination-side Stellar addresses (receivers, token
+		// receivers, dest tokens, the offRamp config bytes) are ASCII strkeys.
+		AddressBytesLength:                stellarccip.StellarStrkeyAddressByteLen,
 		BaseExecutionGasCost:              100_000,
 		FeeQuoterDestChainConfigOverrides: &feeQuoterOverride,
 		DefaultInboundCCVs: []datastore.AddressRef{
@@ -887,19 +889,19 @@ func (c *Chain) ExposeMetrics(ctx context.Context, source, dest uint64) ([]strin
 }
 
 // GetEOAReceiverAddress implements cciptestinterfaces.CCIP17.
-// On Stellar, CCIP receivers must be deployed Wasm contracts (the OffRamp
-// checks executable() on the receiver address). This returns the address of
-// the ccip_receiver_example contract deployed during DeployContractsForSelector.
+// On Stellar, arbitrary-message receivers must be deployed Wasm contracts (the
+// OffRamp routes `ccip_receive` only to Wasm contracts). This returns the
+// ccip_receiver_example contract's address in the Option B wire form: its ASCII
+// strkey string bytes (destination-side encoding).
 // TODO: check if this assumption is always correct or if it only applies to arbitrary messages?
 func (c *Chain) GetEOAReceiverAddress() (protocol.UnknownAddress, error) {
 	if c.receiverContractID == "" {
 		return protocol.UnknownAddress{}, fmt.Errorf("ccip_receiver contract not deployed; run DeployContractsForSelector first")
 	}
-	rawBytes, err := strkey.Decode(strkey.VersionByteContract, c.receiverContractID)
-	if err != nil {
-		return protocol.UnknownAddress{}, fmt.Errorf("failed to decode receiver contract address: %w", err)
+	if len(c.receiverContractID) != stellarccip.StellarStrkeyAddressByteLen {
+		return protocol.UnknownAddress{}, fmt.Errorf("receiver contract id %q is not a strkey-length address", c.receiverContractID)
 	}
-	return protocol.UnknownAddress(rawBytes), nil
+	return protocol.UnknownAddress([]byte(c.receiverContractID)), nil
 }
 
 // GetExpectedNextSequenceNumber implements cciptestinterfaces.CCIP17.

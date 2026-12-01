@@ -84,7 +84,7 @@ func TestOffRampReceiverCcvConsultation(t *testing.T) {
 			Finality:            finality,
 			CcvExecutorHash:     ccvHashZero,
 			OnRampAddress:       stack.OnRampWire,
-			OffRampAddress:      stack.OffRampSuffix,
+			OffRampAddress:      stack.OffRampWire,
 			Sender:              sender,
 			Receiver:            stack.ReceiverRaw,
 			Data:                []byte("receiver-ccv-consultation"),

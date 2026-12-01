@@ -350,7 +350,7 @@ func TestBnmTokenPoolInbound(t *testing.T) {
 		Finality:            0,
 		CcvExecutorHash:     ccvZero,
 		OnRampAddress:       stack.OnRampWire,
-		OffRampAddress:      stack.OffRampSuffix,
+		OffRampAddress:      stack.OffRampWire,
 		Sender:              evmSender,
 		Receiver:            stack.ReceiverRaw,
 		DestBlob:            nil,

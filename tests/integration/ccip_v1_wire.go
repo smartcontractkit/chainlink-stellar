@@ -175,13 +175,13 @@ func EncodeCcipTokenTransferV1(
 }
 
 // EncodeCcipTokenTransferV1Inbound builds CcipTokenTransferV1::to_bytes for inbound OffRamp execute:
-// source pool/token are raw bytes (e.g. 20-byte remote addresses). Dest token and receiver must be Stellar
-// **contract** strkeys (C…): we encode the raw 32-byte contract identifiers (same as many cross-chain payloads;
-// OffRamp::address_from_token_bytes uses the last 32 bytes, so len==32 is ideal).
+// source pool/token are raw bytes (e.g. 20-byte remote addresses). Dest token and receiver are Stellar
+// destination-side addresses in the Option B wire form: their ASCII strkey strings (C… contract /
+// G… account; the strkey version byte types the receiver on the OffRamp).
 func EncodeCcipTokenTransferV1Inbound(
 	amount int64,
 	sourcePoolRaw, sourceTokenRaw []byte,
-	destTokenStrkey, receiverContractStrkey string,
+	destTokenStrkey, receiverStrkey string,
 	extraData []byte,
 ) ([]byte, error) {
 	if amount < 0 {
@@ -193,6 +193,7 @@ func EncodeCcipTokenTransferV1Inbound(
 	if len(extraData) > 65535 {
 		return nil, fmt.Errorf("extra_data length overflow")
 	}
+	// The dest token must be a contract strkey.
 	destRaw, err := strkey.Decode(strkey.VersionByteContract, destTokenStrkey)
 	if err != nil {
 		return nil, fmt.Errorf("dest token strkey: %w", err)
@@ -200,19 +201,21 @@ func EncodeCcipTokenTransferV1Inbound(
 	if len(destRaw) != 32 {
 		return nil, fmt.Errorf("dest token raw id len %d, want 32", len(destRaw))
 	}
-	// Contract (C...) or account (G...) receivers: the dest OffRamp resolves
-	// raw 32-byte receivers by ledger existence, so either family is valid.
+	// Contract (C...) or account (G...) receivers: either strkey family is a
+	// valid token receiver; the wire form is the strkey string itself.
 	recvVersion := strkey.VersionByte(strkey.VersionByteContract)
-	if strings.HasPrefix(receiverContractStrkey, "G") {
+	if strings.HasPrefix(receiverStrkey, "G") {
 		recvVersion = strkey.VersionByteAccountID
 	}
-	recvRaw, err := strkey.Decode(recvVersion, receiverContractStrkey)
+	recvRaw, err := strkey.Decode(recvVersion, receiverStrkey)
 	if err != nil {
 		return nil, fmt.Errorf("receiver strkey: %w", err)
 	}
 	if len(recvRaw) != 32 {
 		return nil, fmt.Errorf("receiver raw id len %d, want 32", len(recvRaw))
 	}
+	destWire := []byte(destTokenStrkey)
+	recvWire := []byte(receiverStrkey)
 	var amountBE [32]byte
 	binary.BigEndian.PutUint64(amountBE[16:24], 0)
 	binary.BigEndian.PutUint64(amountBE[24:], uint64(amount))
@@ -224,10 +227,10 @@ func EncodeCcipTokenTransferV1Inbound(
 	b = append(b, sourcePoolRaw...)
 	b = append(b, byte(len(sourceTokenRaw)))
 	b = append(b, sourceTokenRaw...)
-	b = append(b, byte(len(destRaw)))
-	b = append(b, destRaw...)
-	b = append(b, byte(len(recvRaw)))
-	b = append(b, recvRaw...)
+	b = append(b, byte(len(destWire)))
+	b = append(b, destWire...)
+	b = append(b, byte(len(recvWire)))
+	b = append(b, recvWire...)
 	b = binary.BigEndian.AppendUint16(b, uint16(len(extraData)))
 	b = append(b, extraData...)
 	return b, nil
