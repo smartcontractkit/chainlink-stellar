@@ -546,7 +546,10 @@ impl OffRampContract {
 
     /// Decode a destination address that must be a contract (`C…` strkey): the
     /// routing receiver of a payload-carrying message, or a `dest_token_address`.
-    fn contract_address_from_strkey_bytes(env: &Env, receiver: &Bytes) -> Result<Address, CCIPError> {
+    fn contract_address_from_strkey_bytes(
+        env: &Env,
+        receiver: &Bytes,
+    ) -> Result<Address, CCIPError> {
         match Self::receiver_from_strkey_bytes(env, receiver)? {
             ResolvedReceiver::Contract(address) => Ok(address),
             ResolvedReceiver::Account(_) => Err(CCIPError::ReceiverIsAccount),
@@ -589,7 +592,8 @@ impl OffRampContract {
 
         let token_transfer = CcipTokenTransferV1::from_bytes(env, token_transfer_bytes)?;
         let registry = TokenAdminRegistryClient::new(env, &static_config.token_admin_registry);
-        let dest_token = Self::contract_address_from_strkey_bytes(env, &token_transfer.dest_token_address)?;
+        let dest_token =
+            Self::contract_address_from_strkey_bytes(env, &token_transfer.dest_token_address)?;
         // `try_call` (`try_*`): registry/pool failures become per-message
         // `Failure`s instead of aborting the whole execute tx.
         let pool_address = try_call(
@@ -1224,7 +1228,8 @@ impl OffRampContract {
 
         let registry = TokenAdminRegistryClient::new(env, &static_config.token_admin_registry);
 
-        let dest_token = Self::contract_address_from_strkey_bytes(env, &token_transfer.dest_token_address)?;
+        let dest_token =
+            Self::contract_address_from_strkey_bytes(env, &token_transfer.dest_token_address)?;
 
         // `try_call` on the registry lookup; the pool call below deliberately
         // stays non-try (documented divergence).

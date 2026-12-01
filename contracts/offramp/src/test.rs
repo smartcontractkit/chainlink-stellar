@@ -1379,7 +1379,10 @@ fn test_execute_payload_to_undeployed_contract_receiver_fails_before_tokens() {
     // (`ReceiverDoesNotExist`) — the DON sees the same failure `execute` records.
     match client.try_get_ccvs_for_message(&encoded) {
         Err(Ok(e)) => assert_eq!(e, CCIPError::ReceiverDoesNotExist),
-        other => panic!("the view must fail on the undeployed receiver, got {:?}", other),
+        other => panic!(
+            "the view must fail on the undeployed receiver, got {:?}",
+            other
+        ),
     }
 
     let ccvs = vec![&env, vvr_id.clone()];
