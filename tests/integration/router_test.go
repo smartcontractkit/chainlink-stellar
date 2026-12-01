@@ -23,6 +23,7 @@ import (
 	routerbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/router"
 	vvrbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/versioned_verifier_resolver"
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
+	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/ccip/stellarutil"
 	helpers "github.com/smartcontractkit/chainlink-stellar/tests/testutils"
 	"github.com/stellar/go-stellar-sdk/strkey"
@@ -136,10 +137,12 @@ func TestRouter(t *testing.T) {
 		}
 
 		onRampWire := bytes.Repeat([]byte{0xab}, 32)
-		offRampSuffix, err := contractAddressScValSuffix32(offrampID)
-		if err != nil {
-			t.Fatalf("offramp scval suffix: %v", err)
+		// Option B: destination-side wire addresses (offRampAddress, receiver)
+		// are the ASCII strkey strings themselves.
+		if len(offrampID) != stellarccip.StellarStrkeyAddressByteLen {
+			t.Fatalf("offramp id %q is not a strkey-length address", offrampID)
 		}
+		offRampWire := []byte(offrampID)
 		receiverRaw, err := strkey.Decode(strkey.VersionByteContract, receiverID)
 		if err != nil {
 			t.Fatalf("decode receiver contract: %v", err)
@@ -147,6 +150,7 @@ func TestRouter(t *testing.T) {
 		if len(receiverRaw) != 32 {
 			t.Fatalf("receiver raw len %d, want 32", len(receiverRaw))
 		}
+		receiverWire := []byte(receiverID)
 
 		if err := offrampClient.ApplySourceChainCfgUpdates(ctx, []offrampbindings.SourceChainConfigArgs{
 			{
@@ -173,9 +177,9 @@ func TestRouter(t *testing.T) {
 			Finality:            0,
 			CcvExecutorHash:     ccvHashZero,
 			OnRampAddress:       onRampWire,
-			OffRampAddress:      offRampSuffix,
+			OffRampAddress:      offRampWire,
 			Sender:              sender,
-			Receiver:            receiverRaw,
+			Receiver:            receiverWire,
 			DestBlob:            nil,
 			TokenTransfer:       nil,
 			Data:                msgData,
