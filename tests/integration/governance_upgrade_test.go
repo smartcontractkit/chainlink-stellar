@@ -31,7 +31,7 @@ func uploadCREArtifact(ctx context.Context, t *testing.T, projectRoot string, up
 	return hash
 }
 
-func TestGovernanceUpgradeKeepsConstructorState(t *testing.T) {
+func TestGovernanceTimelockUpgradeKeepsConstructorState(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
