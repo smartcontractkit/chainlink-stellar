@@ -25,7 +25,8 @@ use encoding::{
 };
 use events::{ConfigSetEvent, NewRootEvent, OpExecutedEvent};
 use soroban_sdk::{
-    contract, contractimpl, symbol_short, Address, BytesN, Env, InvokeError, Map, Symbol, Val, Vec,
+    contract, contractimpl, symbol_short, Address, Bytes, BytesN, Env, InvokeError, Map, Symbol,
+    Val, Vec,
 };
 
 // --- Storage ---
@@ -569,8 +570,16 @@ fn apply_config(
         env.storage().persistent().set(&ROOT_META_STORE, &meta);
     }
 
+    let mut group_bytes = Bytes::new(env);
+    for grp in signer_groups.iter() {
+        // Validated above: every group is below NUM_GROUPS (32).
+        group_bytes.push_back(grp as u8);
+    }
     ConfigSetEvent {
-        config: cfg,
+        signer_addresses,
+        signer_groups: group_bytes,
+        group_quorums: cfg.group_quorums,
+        group_parents: cfg.group_parents,
         config_version,
         is_root_cleared: clear_root,
     }

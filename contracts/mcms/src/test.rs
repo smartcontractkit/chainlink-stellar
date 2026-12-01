@@ -23,6 +23,7 @@ use crate::encoding::{
     eth_signed_message_hash_32, hash_root_metadata, hash_set_root_inner, hash_stellar_op,
 };
 use crate::error::McmsError;
+use crate::events::ConfigSetEvent;
 use crate::types::{
     MerkleProof, Signature, SignatureVec, SignerAddresses, SignerGroups, StellarOp,
     StellarRootMetadata,
@@ -391,25 +392,86 @@ fn sequential_signers(env: &Env, n: u32) -> (SorobanVec<BytesN<32>>, SorobanVec<
     (addrs, groups)
 }
 
-// 143 is the largest signer set whose ConfigSetEvent fits the 16384-byte event limit.
+fn expected_config_set_event(
+    env: &Env,
+    addrs: &SorobanVec<BytesN<32>>,
+    groups: &SorobanVec<u32>,
+    config_version: u64,
+    is_root_cleared: bool,
+) -> ConfigSetEvent {
+    let mut signer_groups = Bytes::new(env);
+    for g in groups.iter() {
+        signer_groups.push_back(g as u8);
+    }
+    ConfigSetEvent {
+        signer_addresses: addrs.clone(),
+        signer_groups,
+        group_quorums: one_of_one_quorum(env),
+        group_parents: all_zero_parents(env),
+        config_version,
+        is_root_cleared,
+    }
+}
+
 #[test]
-fn test_constructor_accepts_largest_config_within_event_limit() {
+fn test_constructor_accepts_max_signers_and_emits_config() {
     let env = Env::default();
     let owner = Address::generate(&env);
-    let (addrs, groups) = sequential_signers(&env, 143);
+    let (addrs, groups) = sequential_signers(&env, crate::MAX_NUM_SIGNERS);
     let client = register_mcms(
         &env,
         &owner,
         &zero_chain_id(&env),
-        &SignerAddresses { inner: addrs },
-        &SignerGroups { inner: groups },
+        &SignerAddresses {
+            inner: addrs.clone(),
+        },
+        &SignerGroups {
+            inner: groups.clone(),
+        },
         &one_of_one_quorum(&env),
         &all_zero_parents(&env),
         &test_label(&env),
     );
 
-    assert_eq!(client.get_config().signers.len(), 143);
-    assert_eq!(client.owner(), Some(owner));
+    assert_eq!(
+        env.events().all().filter_by_contract(&client.address),
+        alloc::vec![soroban_sdk::Event::to_xdr(
+            &expected_config_set_event(&env, &addrs, &groups, 1, false),
+            &env,
+            &client.address,
+        )]
+    );
+    assert_eq!(client.get_config().signers.len(), crate::MAX_NUM_SIGNERS);
+}
+
+#[test]
+fn test_set_config_accepts_max_signers_and_emits_config() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = register_default(&env, &Address::generate(&env), &zero_chain_id(&env));
+    let (addrs, groups) = sequential_signers(&env, crate::MAX_NUM_SIGNERS);
+
+    client.set_config(
+        &SignerAddresses {
+            inner: addrs.clone(),
+        },
+        &SignerGroups {
+            inner: groups.clone(),
+        },
+        &one_of_one_quorum(&env),
+        &all_zero_parents(&env),
+        &true,
+    );
+
+    assert_eq!(
+        env.events().all().filter_by_contract(&client.address),
+        alloc::vec![soroban_sdk::Event::to_xdr(
+            &expected_config_set_event(&env, &addrs, &groups, 2, true),
+            &env,
+            &client.address,
+        )]
+    );
+    assert_eq!(client.get_config().signers.len(), crate::MAX_NUM_SIGNERS);
 }
 
 #[test]

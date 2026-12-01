@@ -316,7 +316,10 @@ pub struct NewRootEvent {
 #[soroban_sdk::contractevent(topics = ["mcms_ConfigSet"])]
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
 pub struct ConfigSetEvent {
-    pub config: Config,
+    pub signer_addresses: soroban_sdk::Vec<soroban_sdk::BytesN<32>>,
+    pub signer_groups: soroban_sdk::Bytes,
+    pub group_quorums: soroban_sdk::BytesN<32>,
+    pub group_parents: soroban_sdk::BytesN<32>,
     pub config_version: u64,
     pub is_root_cleared: bool,
 }
