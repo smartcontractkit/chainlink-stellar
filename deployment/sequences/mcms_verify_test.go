@@ -10,6 +10,7 @@ import (
 	"github.com/smartcontractkit/chainlink-deployments-framework/datastore"
 
 	"github.com/smartcontractkit/chainlink-stellar/deployment/mcmsutil"
+	timelockops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/timelock"
 )
 
 // fakeGovernanceReader returns injected values so verifyGovernance can be tested without a chain.
@@ -65,11 +66,11 @@ func goodReader(t governanceTopology) *fakeGovernanceReader {
 		owners: map[string]string{t.Proposer: t.Timelock, t.Canceller: t.Timelock, t.Bypasser: t.Timelock},
 		netIDs: map[string][32]byte{t.Proposer: net, t.Canceller: net, t.Bypasser: net},
 		roles: map[string]bool{
-			roleKey(t.Timelock, timelockRoleAdmin, t.Timelock):      true,
-			roleKey(t.Timelock, timelockRoleProposer, t.Proposer):   true,
-			roleKey(t.Timelock, timelockRoleCanceller, t.Proposer):  true,
-			roleKey(t.Timelock, timelockRoleCanceller, t.Canceller): true,
-			roleKey(t.Timelock, timelockRoleBypasser, t.Bypasser):   true,
+			roleKey(t.Timelock, timelockops.RoleAdmin, t.Timelock):      true,
+			roleKey(t.Timelock, timelockops.RoleProposer, t.Proposer):   true,
+			roleKey(t.Timelock, timelockops.RoleCanceller, t.Proposer):  true,
+			roleKey(t.Timelock, timelockops.RoleCanceller, t.Canceller): true,
+			roleKey(t.Timelock, timelockops.RoleBypasser, t.Bypasser):   true,
 		},
 	}
 }
@@ -113,21 +114,21 @@ func TestVerifyGovernance_failures(t *testing.T) {
 	t.Run("missing role in matrix", func(t *testing.T) {
 		topo := goodTopology()
 		r := goodReader(topo)
-		delete(r.roles, roleKey(topo.Timelock, timelockRoleCanceller, topo.Proposer))
+		delete(r.roles, roleKey(topo.Timelock, timelockops.RoleCanceller, topo.Proposer))
 		require.ErrorContains(t, verifyGovernance(context.Background(), r, topo, governanceExpectations{}), "CANCELLER")
 	})
 
 	t.Run("deployer retains a role", func(t *testing.T) {
 		topo := goodTopology()
 		r := goodReader(topo)
-		r.roles[roleKey(topo.Timelock, timelockRoleAdmin, topo.Deployer)] = true
+		r.roles[roleKey(topo.Timelock, timelockops.RoleAdmin, topo.Deployer)] = true
 		require.ErrorContains(t, verifyGovernance(context.Background(), r, topo, governanceExpectations{}), "ADMIN")
 	})
 
 	t.Run("admin is not the timelock itself", func(t *testing.T) {
 		topo := goodTopology()
 		r := goodReader(topo)
-		r.roles[roleKey(topo.Timelock, timelockRoleAdmin, topo.Timelock)] = false
+		r.roles[roleKey(topo.Timelock, timelockops.RoleAdmin, topo.Timelock)] = false
 		require.Error(t, verifyGovernance(context.Background(), r, topo, governanceExpectations{}))
 	})
 }

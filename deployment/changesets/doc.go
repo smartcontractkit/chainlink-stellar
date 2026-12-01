@@ -1,5 +1,5 @@
 // Package changesets exports one CLDF ChangeSetV2 per Stellar CCIP component
-// (deploy + initialize together), wrapping the per-component sequences in
+// (created through its constructor), wrapping the per-component sequences in
 // deployment/sequences. Each changeset resolves its dependency strkeys from
 // the environment datastore, so a chain is built by applying them in
 // dependency order:
@@ -47,8 +47,7 @@
 // records no new refs.
 //
 // Report size: each component changeset appends one sequence report plus one
-// deploy op report on a fresh deploy, and one more initialize op report for a
-// component without a constructor (zero op reports on a rerun). Op reports
+// deploy op report on a fresh deploy (zero op reports on a rerun). Op reports
 // embed the absolute WASM path and are deleted from durable pipeline storage
 // after 30 days, so they are a crash-resume aid. The skip layers are the
 // idempotency mechanism.

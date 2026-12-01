@@ -44,15 +44,14 @@ impl Initializable for TimelockContract {
 
 #[contractimpl]
 impl TimelockContract {
-    /// Initialize the role topology atomically. The contract grants ADMIN only to itself.
-    pub fn initialize(
+    /// Constructor. Sets the role topology; the contract grants ADMIN only to itself.
+    pub fn __constructor(
         env: Env,
         min_delay: u64,
         proposers: Vec<Address>,
         cancellers: Vec<Address>,
         bypassers: Vec<Address>,
     ) -> Result<(), TimelockError> {
-        <Self as Initializable>::require_not_initialized(&env).map_err(TimelockError::from)?;
         <Self as Initializable>::init(&env).map_err(TimelockError::from)?;
         let self_address = env.current_contract_address();
         grant_role_internal(&env, &ADMIN_ROLE, &self_address, &self_address)?;
@@ -286,7 +285,7 @@ impl TimelockContract {
     /// Admin-gated in-place self-upgrade — the role-based analogue of EVM
     /// `upgradeTo` for a contract that is not `Ownable`. Gated on `require_admin`
     /// (ADMIN_ROLE) rather than a single owner: the timelock grants ADMIN to
-    /// itself at `initialize`, so in production an upgrade is performed by
+    /// itself at construction, so in production an upgrade is performed by
     /// scheduling and executing an `upgrade` call through the timelock itself
     /// (the EVM governance pattern), or by an external ADMIN member (e.g.
     /// MCMS). The new Wasm must already be uploaded via
