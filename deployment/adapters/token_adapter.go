@@ -35,6 +35,7 @@ import (
 )
 
 var _ tokens.TokenAdapter = (*StellarTokenAdapter)(nil)
+var _ tokens.DestTokenBytesProvider = (*StellarTokenAdapter)(nil)
 
 // StellarTokenAdapter implements tokens.TokenAdapter for Stellar token pools.
 // Pool deployment is handled by the deploy sequences below (shared
@@ -48,6 +49,16 @@ type StellarTokenAdapter struct{}
 func (a *StellarTokenAdapter) AddressRefToBytes(ref datastore.AddressRef) ([]byte, error) {
 	addr := strings.TrimPrefix(ref.Address, "0x")
 	return hex.DecodeString(addr)
+}
+
+// DestTokenRefToBytes implements tokens.DestTokenBytesProvider: the bytes a
+// local (EVM) pool stores as its Stellar remote token — the destination-side
+// Option B form (the ASCII strkey), which the EVM OnRamp carries into
+// dest_token_address and the Stellar OffRamp strkey-decodes. Remote POOL
+// entries keep AddressRefToBytes (raw ids) — they authenticate incoming
+// messages, whose source_pool_address is the Stellar OnRamp's raw form.
+func (a *StellarTokenAdapter) DestTokenRefToBytes(ref datastore.AddressRef) ([]byte, error) {
+	return toStellarStrkeyWireBytes(ref)
 }
 
 // DeriveTokenAddress resolves the token a Stellar pool wraps for cross-family
