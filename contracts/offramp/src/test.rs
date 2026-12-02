@@ -30,7 +30,7 @@ use common_message::{
 use common_pool::{calculate_local_amount, encode_local_decimals, parse_remote_decimals};
 use rmn_proxy::{RmnProxyContract, RmnProxyContractClient};
 use rmn_remote::{RmnRemoteContract, RmnRemoteContractClient};
-use soroban_sdk::{
+use soroban_sdk::{String,
     contract, contractimpl, symbol_short, testutils::Address as _, testutils::Events as _, vec,
     xdr::ToXdr, Address, Bytes, BytesN, Env, IntoVal, InvokeError, Map, Symbol, TryFromVal,
     TryIntoVal, Val, Vec,
@@ -1780,6 +1780,171 @@ fn test_execute_data_message_with_malformed_zero_receiver_is_rejected() {
         "a payload to a G… account must fail before token movement, not deliver token-only"
     );
     assert_eq!(code, CCIPError::ReceiverIsAccount as u32);
+}
+
+// ============================================================
+// Account token receivers: wallet delivery (EVM EOA parity)
+// ============================================================
+
+/// Register a custom SEP-41 BnM token whose admin (primary minter) is the
+/// mock pool, returning its address and wire strkey. Storage-keyed balances:
+/// account holders need no trustline or ledger entry, unlike the SAC fixture.
+fn setup_dest_bnm_token(env: &Env, pool: &Address) -> (Address, Bytes) {
+    let token = env.register(
+        bnm_token::BnmTokenContract,
+        (
+            pool.clone(),
+            String::from_str(env, "Mock BnM"),
+            String::from_str(env, "MBNM"),
+            7u32,
+        ),
+    );
+    let wire = offramp_address_field_from_contract(env, &token);
+    (token, wire)
+}
+
+/// The `Address` an account-receiver wire field decodes to.
+fn account_address_from_pubkey(env: &Env, pubkey: [u8; 32]) -> Address {
+    let sk = stellar_strkey::ed25519::PublicKey(pubkey);
+    Address::from_str(env, sk.to_string().as_str())
+}
+
+/// A 100-unit token transfer onto the given dest token / token receiver.
+fn bnm_token_transfer_field(env: &Env, dest_token_wire: &Bytes, token_receiver: &Bytes) -> Bytes {
+    let mut amount_bytes = [0u8; 32];
+    amount_bytes[31] = 100;
+    CcipTokenTransferV1 {
+        version: MESSAGE_V1_VERSION,
+        amount: BytesN::from_array(env, &amount_bytes),
+        source_pool_address: Bytes::from_array(env, &[0x11u8; 20]),
+        source_token_address: Bytes::from_array(env, &[0x22u8; 20]),
+        dest_token_address: dest_token_wire.clone(),
+        token_receiver: token_receiver.clone(),
+        extra_data: Bytes::new(env),
+    }
+    .to_bytes(env)
+    .unwrap()
+}
+
+/// Token-only delivery to a FUNDED account token receiver: the wallet gets
+/// the tokens, no receiver call, `Success`.
+#[test]
+fn test_execute_delivers_tokens_to_funded_account_token_receiver() {
+    let (env, client, receiver_client, pool_client, vvr_id, receiver_contract) = setup_l10_lane();
+    let (token, token_wire) = setup_dest_bnm_token(&env, &pool_client.address);
+
+    let mut key = [0x5Au8; 32];
+    key[31] = 0x11;
+    let (account, account_field) = setup_account_receiver(&env, key);
+
+    let msg = l10_message(
+        &env,
+        &client.address,
+        &receiver_contract,
+        bnm_token_transfer_field(&env, &token_wire, &account_field),
+        Bytes::new(&env),
+    );
+    let encoded = msg.to_bytes(&env).unwrap();
+    let message_id = CcipMessageV1::compute_message_id_from_bytes(&env, &encoded);
+
+    let ccvs = vec![&env, vvr_id.clone()];
+    let verifier_results = vec![&env, Bytes::new(&env)];
+
+    let res = client.try_execute(&encoded, &ccvs, &verifier_results, &0u32);
+    assert!(res.is_ok(), "execute must not trap: {:?}", res.err());
+    assert_eq!(
+        client.get_execution_state(&message_id),
+        MessageExecutionState::Success,
+        "token-only delivery to a funded account wallet must succeed"
+    );
+    assert_eq!(pool_client.last_receiver(), account, "the wallet must receive");
+    assert_eq!(
+        soroban_sdk::token::Client::new(&env, &token).balance(&account),
+        100,
+        "the mint must be observable in the wallet's balance"
+    );
+    assert_eq!(receiver_client.receive_count(), 0, "token-only: no receiver call");
+}
+
+/// Token-only delivery to an account with NO ledger entry: still `Success` —
+/// account token receivers carry no existence check. SEP-41 balances live in
+/// the token contract keyed by `Address`; the wallet recovers them by
+/// creating the account later. (Contract receivers differ: undeployed `C…`
+/// fails retryably with `ReceiverDoesNotExist`.)
+#[test]
+fn test_execute_delivers_tokens_to_unfunded_account_token_receiver() {
+    let (env, client, _receiver_client, pool_client, vvr_id, receiver_contract) = setup_l10_lane();
+    let (token, token_wire) = setup_dest_bnm_token(&env, &pool_client.address);
+
+    // No setup_account_receiver: the pubkey has no ACCOUNT ledger entry.
+    let mut key = [0x5Bu8; 32];
+    key[31] = 0x22;
+    let account_field = account_receiver_field(&env, key);
+    let account = account_address_from_pubkey(&env, key);
+
+    let msg = l10_message(
+        &env,
+        &client.address,
+        &receiver_contract,
+        bnm_token_transfer_field(&env, &token_wire, &account_field),
+        Bytes::new(&env),
+    );
+    let encoded = msg.to_bytes(&env).unwrap();
+    let message_id = CcipMessageV1::compute_message_id_from_bytes(&env, &encoded);
+
+    let ccvs = vec![&env, vvr_id.clone()];
+    let verifier_results = vec![&env, Bytes::new(&env)];
+
+    let res = client.try_execute(&encoded, &ccvs, &verifier_results, &0u32);
+    assert!(res.is_ok(), "execute must not trap: {:?}", res.err());
+    assert_eq!(
+        client.get_execution_state(&message_id),
+        MessageExecutionState::Success,
+        "an unfunded wallet must still receive — no existence check on account receivers"
+    );
+    assert_eq!(pool_client.last_receiver(), account);
+    assert_eq!(soroban_sdk::token::Client::new(&env, &token).balance(&account), 100);
+}
+
+/// Data + tokens with split destinations: the payload routes to the `C…`
+/// contract receiver while the tokens go to the `G…` wallet token receiver —
+/// two independent destinations in one message.
+#[test]
+fn test_execute_data_to_contract_and_tokens_to_account() {
+    let (env, client, receiver_client, pool_client, vvr_id, receiver_contract) = setup_l10_lane();
+    let (token, token_wire) = setup_dest_bnm_token(&env, &pool_client.address);
+
+    let mut key = [0x5Cu8; 32];
+    key[31] = 0x33;
+    let account_field = account_receiver_field(&env, key);
+    let account = account_address_from_pubkey(&env, key);
+
+    let msg = l10_message(
+        &env,
+        &client.address,
+        &receiver_contract,
+        bnm_token_transfer_field(&env, &token_wire, &account_field),
+        Bytes::from_array(&env, b"split send"),
+    );
+    let encoded = msg.to_bytes(&env).unwrap();
+    let message_id = CcipMessageV1::compute_message_id_from_bytes(&env, &encoded);
+
+    let ccvs = vec![&env, vvr_id.clone()];
+    let verifier_results = vec![&env, Bytes::new(&env)];
+
+    let res = client.try_execute(&encoded, &ccvs, &verifier_results, &0u32);
+    assert!(res.is_ok(), "execute must not trap: {:?}", res.err());
+    assert_eq!(
+        client.get_execution_state(&message_id),
+        MessageExecutionState::Success,
+        "data→contract + tokens→wallet must both deliver"
+    );
+    // Tokens went to the wallet, not the contract receiver.
+    assert_eq!(pool_client.last_receiver(), account);
+    assert_eq!(soroban_sdk::token::Client::new(&env, &token).balance(&account), 100);
+    // The payload was routed to the contract receiver.
+    assert_eq!(receiver_client.receive_count(), 1, "the contract receiver must be called");
+    assert_eq!(receiver_client.last_received_message_id(), message_id);
 }
 
 // ============================================================
