@@ -30,9 +30,9 @@ use common_message::{
 use common_pool::{calculate_local_amount, encode_local_decimals, parse_remote_decimals};
 use rmn_proxy::{RmnProxyContract, RmnProxyContractClient};
 use rmn_remote::{RmnRemoteContract, RmnRemoteContractClient};
-use soroban_sdk::{String,
+use soroban_sdk::{
     contract, contractimpl, symbol_short, testutils::Address as _, testutils::Events as _, vec,
-    xdr::ToXdr, Address, Bytes, BytesN, Env, IntoVal, InvokeError, Map, Symbol, TryFromVal,
+    xdr::ToXdr, Address, Bytes, BytesN, Env, IntoVal, InvokeError, Map, String, Symbol, TryFromVal,
     TryIntoVal, Val, Vec,
 };
 
@@ -1857,13 +1857,21 @@ fn test_execute_delivers_tokens_to_funded_account_token_receiver() {
         MessageExecutionState::Success,
         "token-only delivery to a funded account wallet must succeed"
     );
-    assert_eq!(pool_client.last_receiver(), account, "the wallet must receive");
+    assert_eq!(
+        pool_client.last_receiver(),
+        account,
+        "the wallet must receive"
+    );
     assert_eq!(
         soroban_sdk::token::Client::new(&env, &token).balance(&account),
         100,
         "the mint must be observable in the wallet's balance"
     );
-    assert_eq!(receiver_client.receive_count(), 0, "token-only: no receiver call");
+    assert_eq!(
+        receiver_client.receive_count(),
+        0,
+        "token-only: no receiver call"
+    );
 }
 
 /// Token-only delivery to an account with NO ledger entry: still `Success` —
@@ -1903,7 +1911,10 @@ fn test_execute_delivers_tokens_to_unfunded_account_token_receiver() {
         "an unfunded wallet must still receive — no existence check on account receivers"
     );
     assert_eq!(pool_client.last_receiver(), account);
-    assert_eq!(soroban_sdk::token::Client::new(&env, &token).balance(&account), 100);
+    assert_eq!(
+        soroban_sdk::token::Client::new(&env, &token).balance(&account),
+        100
+    );
 }
 
 /// Data + tokens with split destinations: the payload routes to the `C…`
@@ -1941,9 +1952,16 @@ fn test_execute_data_to_contract_and_tokens_to_account() {
     );
     // Tokens went to the wallet, not the contract receiver.
     assert_eq!(pool_client.last_receiver(), account);
-    assert_eq!(soroban_sdk::token::Client::new(&env, &token).balance(&account), 100);
+    assert_eq!(
+        soroban_sdk::token::Client::new(&env, &token).balance(&account),
+        100
+    );
     // The payload was routed to the contract receiver.
-    assert_eq!(receiver_client.receive_count(), 1, "the contract receiver must be called");
+    assert_eq!(
+        receiver_client.receive_count(),
+        1,
+        "the contract receiver must be called"
+    );
     assert_eq!(receiver_client.last_received_message_id(), message_id);
 }
 
