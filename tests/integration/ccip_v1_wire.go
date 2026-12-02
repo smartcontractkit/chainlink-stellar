@@ -202,20 +202,24 @@ func EncodeCcipTokenTransferV1Inbound(
 		return nil, fmt.Errorf("dest token raw id len %d, want 32", len(destRaw))
 	}
 	// Contract (C...) or account (G...) receivers: either strkey family is a
-	// valid token receiver; the wire form is the strkey string itself.
-	recvVersion := strkey.VersionByte(strkey.VersionByteContract)
-	if strings.HasPrefix(receiverStrkey, "G") {
-		recvVersion = strkey.VersionByteAccountID
-	}
-	recvRaw, err := strkey.Decode(recvVersion, receiverStrkey)
-	if err != nil {
-		return nil, fmt.Errorf("receiver strkey: %w", err)
-	}
-	if len(recvRaw) != 32 {
-		return nil, fmt.Errorf("receiver raw id len %d, want 32", len(recvRaw))
+	// valid token receiver; the wire form is the strkey string itself. An
+	// EMPTY receiver is the default — emitted as empty bytes, the OffRamp
+	// falls back to the message receiver.
+	recvWire := []byte(receiverStrkey)
+	if receiverStrkey != "" {
+		recvVersion := strkey.VersionByte(strkey.VersionByteContract)
+		if strings.HasPrefix(receiverStrkey, "G") {
+			recvVersion = strkey.VersionByteAccountID
+		}
+		recvRaw, err := strkey.Decode(recvVersion, receiverStrkey)
+		if err != nil {
+			return nil, fmt.Errorf("receiver strkey: %w", err)
+		}
+		if len(recvRaw) != 32 {
+			return nil, fmt.Errorf("receiver raw id len %d, want 32", len(recvRaw))
+		}
 	}
 	destWire := []byte(destTokenStrkey)
-	recvWire := []byte(receiverStrkey)
 	var amountBE [32]byte
 	binary.BigEndian.PutUint64(amountBE[16:24], 0)
 	binary.BigEndian.PutUint64(amountBE[24:], uint64(amount))
