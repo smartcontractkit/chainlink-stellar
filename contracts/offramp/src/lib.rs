@@ -14,11 +14,10 @@ use common_interfaces::{
 // OffRamp reuses it for the receiver allowed-finality check (H-7) so the rule stays identical.
 use common_pool::{calculate_local_amount, finality_codec, parse_remote_decimals};
 use soroban_sdk::{
-    contract, contractimpl, symbol_short, xdr::ToXdr, Address, Bytes, BytesN, Env, Executable,
-    IntoVal, InvokeError, Map, Symbol, Vec,
+    contract, contractimpl, symbol_short, Address, Bytes, BytesN, Env, Executable, IntoVal,
+    InvokeError, Map, Symbol, Vec,
 };
-use stellar_strkey::ed25519::PublicKey as StrkeyEd25519;
-use stellar_strkey::Contract as StrkeyContract;
+use stellar_strkey::Strkey;
 
 use common_authorization::{Ownable, Upgradeable};
 use common_error::CCIPError;
@@ -53,10 +52,12 @@ const TTL_EXTEND_TO: u32 = 3_110_400;
 // Default max number of CCVs for verification
 const MAX_CCV_COUNT: u8 = 128;
 
-/// A receiver resolved from typeless 32-byte wire bytes
-/// ([`OffRampContract::resolve_receiver`]): a deployed Wasm contract at the
-/// contract-id interpretation, or an existing Stellar account at the
-/// account-pubkey interpretation (EVM EOA parity).
+/// A destination address decoded from its ASCII strkey wire encoding
+/// ([`OffRampContract::receiver_from_strkey_bytes`]): `C…` ⇒
+/// [`ResolvedReceiver::Contract`], `G…` ⇒ [`ResolvedReceiver::Account`]. The
+/// strkey version byte — inside the CCV-signed message — is the type
+/// discriminator (docs/token-receiver-encoding-options.md, Option B); ledger
+/// existence is never consulted for typing.
 enum ResolvedReceiver {
     Contract(Address),
     Account(Address),
@@ -189,14 +190,13 @@ impl OffRampContract {
             &source_config,
         )?;
 
-        // OffRamp address in the message must match this contract.
-        // We compare only the 32-byte hash of the contract address and leave
-        // out the discriminant bytes.
-        let self_xdr = env.current_contract_address().to_xdr(&env);
-        // TODO: is there a better way to do this rather than slicing bytes?
-        let self_hash = self_xdr.slice(self_xdr.len() - 32..);
-        if message.offramp_address != self_hash {
-            return Err(CCIPError::InvalidOffRampAddress);
+        // OffRamp address in the message must match this contract. Option B:
+        // every destination address on a Stellar lane — this field included —
+        // is the ASCII strkey, so decode and compare addresses.
+        match Self::receiver_from_strkey_bytes(&env, &message.offramp_address) {
+            Ok(ResolvedReceiver::Contract(address))
+                if address == env.current_contract_address() => {}
+            _ => return Err(CCIPError::InvalidOffRampAddress),
         }
 
         // Destination chain must match local chain selector
@@ -514,7 +514,7 @@ impl OffRampContract {
         dest_token_amounts: Vec<TokenAmount>,
         source_config: &SourceChainConfig,
     ) -> Result<(), CCIPError> {
-        let receiver_contract = Self::ccip_receiver_contract_address(env, &message.receiver)?;
+        let receiver_contract = Self::contract_address_from_strkey_bytes(env, &message.receiver)?;
 
         // Fail before touching the Router: receiver must exist on-ledger and be a Wasm contract
         // (plain accounts / Stellar asset contracts cannot implement `ccip_receive`).
@@ -544,33 +544,34 @@ impl OffRampContract {
         )
     }
 
-    /// Decode `CcipMessageV1.receiver` bytes as a Soroban **contract** [`Address`].
-    ///
-    /// Stellar CCIP payloads use the 32-byte contract identifier hash (same as EVM using 20-byte
-    /// `message.receiver` for `address`). Account-only receivers are not supported here.
-    fn ccip_receiver_contract_address(env: &Env, receiver: &Bytes) -> Result<Address, CCIPError> {
-        const STELLAR_CONTRACT_ID_LEN: u32 = 32;
-        if receiver.len() != STELLAR_CONTRACT_ID_LEN {
-            return Err(CCIPError::InvalidReceiverLength);
+    /// Decode a destination address that must be a contract (`C…` strkey): the
+    /// routing receiver of a payload-carrying message, or a `dest_token_address`.
+    fn contract_address_from_strkey_bytes(
+        env: &Env,
+        receiver: &Bytes,
+    ) -> Result<Address, CCIPError> {
+        match Self::receiver_from_strkey_bytes(env, receiver)? {
+            ResolvedReceiver::Contract(address) => Ok(address),
+            ResolvedReceiver::Account(_) => Err(CCIPError::ReceiverIsAccount),
         }
-        let mut hash = [0u8; 32];
-        for i in 0..STELLAR_CONTRACT_ID_LEN {
-            hash[i as usize] = receiver.get(i).ok_or(CCIPError::InvalidReceiverLength)?;
-        }
-        // `TryFromVal<Env, ScAddress>` for `Address` is not available on the Wasm target; build a
-        // contract strkey (C...) and parse it via the host, matching off-chain tooling.
-        let sk = StrkeyContract(hash);
-        let encoded = sk.to_string();
-        Ok(Address::from_str(env, encoded.as_str()))
     }
 
-    /// EVM `_isTokenOnlyTransfer` on Soroban: no payload, or a non-Wasm receiver. With no
-    /// `supportsInterface` probe, a Wasm receiver carrying a payload is never token-only:
-    /// a missing consult symbol fails quorum, and a missing `ccip_receive` fails delivery.
+    /// EVM `_isTokenOnlyTransfer` on Soroban, Option B: no payload, or an
+    /// account (`G…`) receiver — accounts have no code, so nothing is routed.
+    /// A payload-carrying message to an account instead fails with
+    /// [`CCIPError::ReceiverIsAccount`] here — before quorum and before token
+    /// movement — rather than silently dropping paid-for data. Divergence from
+    /// EVM (an EOA `ccip_receive` call succeeds trivially) documented in
+    /// docs/token-receiver-encoding-options.md. A payload-carrying message to
+    /// an undeployed `C…` contract fails the wasm gate in
+    /// `get_ccvs_for_message_internal`, also before token movement.
     fn is_token_only_transfer(env: &Env, message: &CcipMessageV1) -> Result<bool, CCIPError> {
         let no_payload = message.data.is_empty() && message.ccip_receive_gas_limit == 0;
-        let receiver = Self::ccip_receiver_contract_address(env, &message.receiver)?;
-        Ok(no_payload || !matches!(receiver.executable(), Some(Executable::Wasm(_))))
+        match Self::receiver_from_strkey_bytes(env, &message.receiver)? {
+            ResolvedReceiver::Account(_) if !no_payload => Err(CCIPError::ReceiverIsAccount),
+            ResolvedReceiver::Account(_) => Ok(true),
+            ResolvedReceiver::Contract(_) => Ok(no_payload),
+        }
     }
 
     /// Pool-required CCVs for an inbound token transfer (EVM `OffRamp._getCCVsFromPool`).
@@ -591,7 +592,8 @@ impl OffRampContract {
 
         let token_transfer = CcipTokenTransferV1::from_bytes(env, token_transfer_bytes)?;
         let registry = TokenAdminRegistryClient::new(env, &static_config.token_admin_registry);
-        let dest_token = Self::address_from_token_bytes(env, &token_transfer.dest_token_address)?;
+        let dest_token =
+            Self::contract_address_from_strkey_bytes(env, &token_transfer.dest_token_address)?;
         // `try_call` (`try_*`): registry/pool failures become per-message
         // `Failure`s instead of aborting the whole execute tx.
         let pool_address = try_call(
@@ -742,11 +744,14 @@ impl OffRampContract {
         source_config: &SourceChainConfig,
         static_config: &StaticConfig,
     ) -> Result<(Vec<Address>, Vec<Address>, u32, u32), CCIPError> {
-        let receiver = Self::ccip_receiver_contract_address(env, &message.receiver)?;
+        let receiver = Self::contract_address_from_strkey_bytes(env, &message.receiver)?;
 
         // Fail fast: a non-token-only message must be deliverable to a Wasm contract that can
         // implement `ccip_receive` (and, for CCV consultation, `get_ccvs_and_finality_config`).
         // Reject before the pool cross-contract call and before invoking the receiver.
+        // Option B: the strkey decode above already rejected accounts
+        // (`ReceiverIsAccount`); `executable()` on a contract address can only
+        // be Wasm / StellarAsset / none here.
         match receiver.executable() {
             Some(Executable::Wasm(_)) => {}
             None => return Err(CCIPError::ReceiverDoesNotExist),
@@ -1204,13 +1209,12 @@ impl OffRampContract {
     /// EVM chain, this may be non-zero (WAIT_FOR_SAFE, block depth, etc.),
     /// reflecting higher reorg risk that the pool's FTF inbound limits guard.
     ///
-    /// `message_receiver` is the message-level receiver (32 raw bytes: a Stellar
-    /// contract id hash or an account public key on this destination chain). When
-    /// the transfer's `token_receiver` is empty, tokens are released/minted to
-    /// `message_receiver` — EVM parity (INV-TR-3): EVM defaults an empty
-    /// `tokenReceiver` to `message.receiver` outbound (`OnRamp.sol:311`); this
-    /// defends inbound for sources that don't default. The fallback resolves
-    /// through the same existence-based classifier (`resolve_receiver`).
+    /// `message_receiver` is the message-level receiver (an ASCII `C…`/`G…`
+    /// strkey on this destination chain). When the transfer's `token_receiver`
+    /// is empty, tokens are released/minted to `message_receiver` — EVM parity
+    /// (INV-TR-3): EVM defaults an empty `tokenReceiver` to `message.receiver`
+    /// outbound (`OnRamp.sol:311`); this defends inbound for sources that
+    /// don't default. The fallback decodes through the same strkey typing.
     fn release_or_mint_single_token(
         env: &Env,
         token_transfer_bytes: &Bytes,
@@ -1224,7 +1228,8 @@ impl OffRampContract {
 
         let registry = TokenAdminRegistryClient::new(env, &static_config.token_admin_registry);
 
-        let dest_token = Self::address_from_token_bytes(env, &token_transfer.dest_token_address)?;
+        let dest_token =
+            Self::contract_address_from_strkey_bytes(env, &token_transfer.dest_token_address)?;
 
         // `try_call` on the registry lookup; the pool call below deliberately
         // stays non-try (documented divergence).
@@ -1244,12 +1249,25 @@ impl OffRampContract {
         } else {
             message_receiver
         };
-        // EVM parity (OffRamp.sol:324): any address can receive tokens — the wire
-        // tokenReceiver is only length-checked, never code-checked. The typeless
-        // 32 bytes resolve by ledger existence: Wasm contract or existing account.
-        let receiver_address = match Self::resolve_receiver(env, receiver_bytes)? {
-            ResolvedReceiver::Contract(address) => address,
+        // Option B: the strkey version byte types the token destination. A `G…`
+        // account receives tokens with NO existence check — SEP-41 balances
+        // live in the token contract keyed by `Address`, so the keyholder
+        // recovers them by creating the account (nothing is lost even if the
+        // account does not exist yet). A `C…` contract must be a deployed Wasm
+        // contract: undeployed receivers fail retryably
+        // (`ReceiverDoesNotExist`) so deterministic deploy-later flows still
+        // deliver on re-execution instead of minting into the void
+        // (docs/token-receiver-encoding-options.md).
+        let receiver_address = match Self::receiver_from_strkey_bytes(env, receiver_bytes)? {
             ResolvedReceiver::Account(address) => address,
+            ResolvedReceiver::Contract(address) => match address.executable() {
+                Some(Executable::Wasm(_)) => address,
+                None => return Err(CCIPError::ReceiverDoesNotExist),
+                // A SAC id is a contract, not an account; it stays a rejected receiver.
+                Some(Executable::StellarAsset) | Some(Executable::Account) => {
+                    return Err(CCIPError::ReceiverNotWasmContract);
+                }
+            },
         };
 
         // Deliberate divergence from EVM's letter, documented so a future parity
@@ -1314,62 +1332,35 @@ impl OffRampContract {
         Ok(amounts)
     }
 
-    /// Extract the raw 32-byte address payload from wire bytes: the last 32 bytes.
-    /// INV-MSG-8: any dropped prefix must be all-zero, matching EVM's ABI-padded
-    /// address check (OnRamp.sol:483). A non-zero prefix is rejected, not dropped.
-    fn receiver_hash32(bytes: &Bytes) -> Result<[u8; 32], CCIPError> {
-        if bytes.len() < 32 {
-            return Err(CCIPError::InvalidReceiverLength);
+    /// Decode a destination address from its wire bytes: the ASCII strkey
+    /// string (`C…` contract / `G…` account) — Option B,
+    /// docs/token-receiver-encoding-options.md. `Strkey::from_slice` validates
+    /// the base32 encoding and the CRC16 checksum, so a malformed address
+    /// fails here, before quorum, token movement, or routing. Other strkey
+    /// families (muxed, pre-auth, …) are not CCIP receivers.
+    fn receiver_from_strkey_bytes(env: &Env, bytes: &Bytes) -> Result<ResolvedReceiver, CCIPError> {
+        let len = bytes.len() as usize;
+        if len == 0 || len > Strkey::MAX_ENCODED_LEN {
+            return Err(CCIPError::InvalidReceiverAddress);
         }
-        let offset = bytes.len() - 32;
-        for i in 0..offset {
-            if bytes.get(i).ok_or(CCIPError::InvalidReceiverLength)? != 0 {
-                return Err(CCIPError::InvalidReceiverAddress);
-            }
+        let mut buf = [0u8; Strkey::MAX_ENCODED_LEN];
+        for i in 0..len {
+            buf[i] = bytes
+                .get(i as u32)
+                .ok_or(CCIPError::InvalidReceiverAddress)? as u8;
         }
-        let mut hash = [0u8; 32];
-        for i in 0..32u32 {
-            hash[i as usize] = bytes
-                .get(offset + i)
-                .ok_or(CCIPError::InvalidReceiverLength)?;
-        }
-        Ok(hash)
-    }
-
-    /// Convert raw bytes containing a 32-byte contract hash to a Soroban `Address`.
-    fn address_from_token_bytes(env: &Env, bytes: &Bytes) -> Result<Address, CCIPError> {
-        let sk = StrkeyContract(Self::receiver_hash32(bytes)?);
+        let sk = Strkey::from_slice(&buf[..len]).map_err(|_| CCIPError::InvalidReceiverAddress)?;
         let encoded = sk.to_string();
-        Ok(Address::from_str(env, encoded.as_str()))
-    }
-
-    /// Convert the same 32 bytes to the account-pubkey interpretation (`G...`).
-    fn account_address_from_token_bytes(env: &Env, bytes: &Bytes) -> Result<Address, CCIPError> {
-        let sk = StrkeyEd25519(Self::receiver_hash32(bytes)?);
-        let encoded = sk.to_string();
-        Ok(Address::from_str(env, encoded.as_str()))
-    }
-
-    /// Resolve typeless 32-byte receiver bytes by ledger existence. A Wasm contract
-    /// at the contract-id interpretation wins; otherwise an existing account (the
-    /// ed25519 interpretation) is a valid token receiver — EVM EOA parity
-    /// (OffRamp.sol:426 `receiver.code.length == 0`). The namespaces cannot collide
-    /// (contract-id hash vs ed25519 pubkey: each direction ≈2^256), so existence is
-    /// an unambiguous, ungameable classifier. Neither exists ⇒ `ReceiverDoesNotExist`
-    /// (retryable — create the account or deploy the contract, then re-execute).
-    fn resolve_receiver(env: &Env, bytes: &Bytes) -> Result<ResolvedReceiver, CCIPError> {
-        let contract = Self::address_from_token_bytes(env, bytes)?;
-        match contract.executable() {
-            Some(Executable::Wasm(_)) => Ok(ResolvedReceiver::Contract(contract)),
-            // A SAC id is a contract, not an account; it stays a rejected receiver.
-            Some(Executable::StellarAsset) => Err(CCIPError::ReceiverNotWasmContract),
-            _ => {
-                let account = Self::account_address_from_token_bytes(env, bytes)?;
-                match account.executable() {
-                    Some(Executable::Account) => Ok(ResolvedReceiver::Account(account)),
-                    _ => Err(CCIPError::ReceiverDoesNotExist),
-                }
-            }
+        match sk {
+            Strkey::Contract(_) => Ok(ResolvedReceiver::Contract(Address::from_str(
+                env,
+                encoded.as_str(),
+            ))),
+            Strkey::PublicKeyEd25519(_) => Ok(ResolvedReceiver::Account(Address::from_str(
+                env,
+                encoded.as_str(),
+            ))),
+            _ => Err(CCIPError::UnsupportedReceiverStrkey),
         }
     }
 

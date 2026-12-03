@@ -54,8 +54,10 @@ func TestStagingEVMToStellarMessage(t *testing.T) {
 	require.Equal(t, cfg.StellarChainSelector, ev.DestChainSelector)
 	require.Equal(t, env.sender, ev.Sender)
 	require.NotEmpty(t, ev.Receipts, "CCIPMessageSent carried no receipts")
-	// The Stellar OffRamp matches the message's offRamp field against its own raw
-	// 32-byte contract id; any envelope around it fails execution.
+	// The Stellar OffRamp matches the message's offRamp field against its own
+	// address. The field carries whichever wire form the lane is configured
+	// with (env.offRampRaw): the strkey after the Option B upgrade, the raw
+	// id before it.
 	_, offRamp, err := messageV1Addresses(ev.EncodedMessage)
 	require.NoError(t, err)
 	require.Truef(t, bytes.Equal(env.offRampRaw, offRamp),

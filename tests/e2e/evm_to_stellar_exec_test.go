@@ -2,6 +2,7 @@ package e2e_tests
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"testing"
@@ -14,6 +15,8 @@ import (
 	chainsel "github.com/smartcontractkit/chain-selectors"
 	offrampoperations "github.com/smartcontractkit/chainlink-ccip/chains/evm/deployment/v2_0_0/operations/offramp"
 	ccv "github.com/smartcontractkit/chainlink-ccv/build/devenv"
+	"github.com/stellar/go-stellar-sdk/strkey"
+
 	"github.com/smartcontractkit/chainlink-ccv/build/devenv/cciptestinterfaces"
 	"github.com/smartcontractkit/chainlink-ccv/build/devenv/chainreg"
 	devenvcommon "github.com/smartcontractkit/chainlink-ccv/build/devenv/common"
@@ -354,8 +357,9 @@ func TestEVMToStellarExecutionCursedSource(t *testing.T) {
 }
 
 // TestEVMToStellarExecutionNonWasmReceiver proves a payload to an undeployed
-// receiver is token-only: the payload is dropped and execution succeeds.
-// Needs `make build` and the devenv; run with -run TestEVMToStellarExecutionNonWasmReceiver.
+// C… receiver fails closed on the destination (retryable Failure — the
+// payload is never silently dropped; a later deployment plus re-execution
+// delivers it). Needs `make build` and the devenv; run with -run TestEVMToStellarExecutionNonWasmReceiver.
 func TestEVMToStellarExecutionNonWasmReceiver(t *testing.T) {
 	configOutputPath := "../env/env-stellar-evm-out.toml"
 
@@ -376,11 +380,13 @@ func TestEVMToStellarExecutionNonWasmReceiver(t *testing.T) {
 	require.NotNil(t, stellarChain, "Stellar chain not found in chains map")
 
 	t.Run("evm_to_stellar_non_wasm_receiver", func(t *testing.T) {
-		// Build a 32-byte receiver that is syntactically valid but does not
-		// correspond to any deployed contract on the Stellar localnet.
-		var fakeReceiver [32]byte
-		copy(fakeReceiver[:], []byte("INVALID_RECEIVER_NO_CONTRACT____"))
-		l.Info().Str("fakeReceiver", hex.EncodeToString(fakeReceiver[:])).Msg("Using undeployed Stellar receiver address")
+		// Option B wire form: a valid C… strkey of a contract id that was
+		// never deployed on the Stellar localnet. It passes the source
+		// OnRamp's 56-byte check; the destination fails closed on it.
+		undeployedSeed := sha256.Sum256([]byte("evm-to-stellar-non-wasm-receiver"))
+		fakeReceiver, err := strkey.Encode(strkey.VersionByteContract, undeployedSeed[:])
+		require.NoError(t, err, "encode undeployed receiver strkey")
+		l.Info().Str("fakeReceiver", fakeReceiver).Msg("Using undeployed Stellar receiver strkey")
 
 		seqNo, err := evmChain.GetExpectedNextSequenceNumber(ctx, stellarDetails.ChainSelector)
 		require.NoError(t, err)
@@ -388,7 +394,7 @@ func TestEVMToStellarExecutionNonWasmReceiver(t *testing.T) {
 
 		sendResult, err := evmChain.SendMessage(ctx, stellarDetails.ChainSelector,
 			cciptestinterfaces.MessageFields{
-				Receiver: fakeReceiver[:],
+				Receiver: []byte(fakeReceiver),
 				Data:     []byte("hello to nowhere"),
 			},
 			cciptestinterfaces.MessageOptions{
@@ -428,21 +434,23 @@ func TestEVMToStellarExecutionNonWasmReceiver(t *testing.T) {
 			Str("messageID", hex.EncodeToString(messageID[:])).
 			Msg("Message verified and aggregated successfully (receiver validity not checked here)")
 
-		// The undeployed receiver has no code, so the message is token-only.
+		// Option B: an undeployed C… receiver cannot take a payload — the
+		// execution fails closed (retryable; deploying the contract and
+		// re-executing delivers the payload). The payload is never dropped.
 		execEvent, err := stellarChain.ConfirmExecOnDest(t.Context(), evmDetails.ChainSelector, cciptestinterfaces.MessageEventKey{SeqNum: seqNo}, execTimeout)
 		require.NoError(t, err, "should receive an execution event")
 		require.Equalf(
 			t,
-			cciptestinterfaces.ExecutionStateSuccess,
+			cciptestinterfaces.ExecutionStateFailure,
 			execEvent.Event.State,
-			"execution should succeed for an undeployed receiver, return data: %x",
+			"execution should fail closed for an undeployed receiver, return data: %x",
 			execEvent.Event.ReturnData,
 		)
 
 		l.Info().
 			Str("messageID", hex.EncodeToString(messageID[:])).
 			Uint64("seqNo", seqNo).
-			Msg("Execution succeeded and the payload was dropped for an undeployed receiver")
+			Msg("Execution failed closed (retryable) for an undeployed receiver; payload not dropped")
 	})
 }
 

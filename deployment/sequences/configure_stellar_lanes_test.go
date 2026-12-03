@@ -86,6 +86,29 @@ func lanesHexID(t *testing.T, strkeyID string) string {
 	return "0x" + hex.EncodeToString(lanesRawID(t, strkeyID))
 }
 
+// The local OffRamp arrives from two producers: this repo's lane-config
+// adapter (raw 32-byte id) and the shared lanes framework calling the family
+// adapter's GetOffRampAddress (the Option B strkey form). Both must resolve to
+// the same strkey — the CI failure that motivated this ran the strkey form
+// into the raw-only parser.
+func TestOffRampStrkeyFromWireBytes(t *testing.T) {
+	id := contractStrkey(t, 0x03)
+
+	got, err := offRampStrkeyFromWireBytes(lanesRawID(t, id))
+	require.NoError(t, err)
+	require.Equal(t, id, got, "raw 32-byte form must resolve to the strkey")
+
+	got, err = offRampStrkeyFromWireBytes([]byte(id))
+	require.NoError(t, err)
+	require.Equal(t, id, got, "strkey form must pass through as-is")
+
+	_, err = offRampStrkeyFromWireBytes(bytes.Repeat([]byte{0x03}, 56))
+	require.Error(t, err, "56 bytes that are not a strkey must be rejected")
+
+	_, err = offRampStrkeyFromWireBytes(make([]byte, 40))
+	require.Error(t, err, "other lengths must be rejected")
+}
+
 func lanesBoolPtr(v bool) *bool    { return &v }
 func lanesU32Ptr(v uint32) *uint32 { return &v }
 func lanesU16Ptr(v uint16) *uint16 { return &v }

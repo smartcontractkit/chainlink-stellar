@@ -27,6 +27,7 @@ import (
 	routerbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/router"
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
 	stellardeployment "github.com/smartcontractkit/chainlink-stellar/deployment"
+	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/ccip/stellarutil"
 	cvops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/committee_verifier"
 	executorops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/executor"
@@ -129,7 +130,7 @@ func runStellarConfigureChainForLanes(b cldf_ops.Bundle, deps stellardeps.Stella
 	if err != nil {
 		return seq_core.OnChainOutput{}, fmt.Errorf("onramp address: %w", err)
 	}
-	offRampID, err := scval.BytesToContractStrkey(input.OffRamp)
+	offRampID, err := offRampStrkeyFromWireBytes(input.OffRamp)
 	if err != nil {
 		return seq_core.OnChainOutput{}, fmt.Errorf("offramp address: %w", err)
 	}
@@ -818,6 +819,21 @@ func onRampStrkeyFromWireBytes(b []byte) (string, error) {
 			return "", err
 		}
 		return scval.BytesToContractStrkey(raw)
+	}
+	return scval.BytesToContractStrkey(b)
+}
+
+// offRampStrkeyFromWireBytes accepts the local OffRamp in either the raw
+// 32-byte contract ID (historical form) or its ASCII strkey (the Option B
+// destination-side form the family adapter's GetOffRampAddress now delivers),
+// and returns the strkey the operations take.
+func offRampStrkeyFromWireBytes(b []byte) (string, error) {
+	if len(b) == stellarccip.StellarStrkeyAddressByteLen {
+		raw, err := strkey.Decode(strkey.VersionByteContract, string(b))
+		if err != nil || len(raw) != 32 {
+			return "", fmt.Errorf("%d bytes but not a contract strkey", len(b))
+		}
+		return string(b), nil
 	}
 	return scval.BytesToContractStrkey(b)
 }
