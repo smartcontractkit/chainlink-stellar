@@ -213,11 +213,12 @@ func (d *DestinationReader) CheckHealth(chain protocol.ChainSelector) error {
 	return nil
 }
 
-// HasHonestAttempt implements chainaccess.DestinationReader. Currently always returns false. Returning false
-// means that the offchain will attempt to submit an execution attempt for this message.
+// HasHonestAttempt implements chainaccess.DestinationReader. Currently always returns the zero
+// check: no honest attempt observed, so the offchain will attempt to submit an execution
+// attempt for this message.
 // TODO: Implement this.
-func (d *DestinationReader) HasHonestAttempt(ctx context.Context, message protocol.Message, verifierResults []protocol.VerifierResult, ccvAddressInfo protocol.CCVAddressInfo) (bool, error) {
-	return false, nil
+func (d *DestinationReader) HasHonestAttempt(ctx context.Context, message protocol.Message, verifierResults []protocol.VerifierResult, ccvAddressInfo protocol.CCVAddressInfo) (chainaccess.HonestAttemptCheck, error) {
+	return chainaccess.HonestAttemptCheck{}, nil
 }
 
 // IsReady implements chainaccess.DestinationReader. Currently always returns true.

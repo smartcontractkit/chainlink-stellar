@@ -123,9 +123,12 @@ func tokenFeeConfigToArgs(cfg fqbindings.TokenTransferFeeConfig) fees.TokenTrans
 
 func (a *StellarFeeAdapter) GetDefaultTokenTransferFeeConfig(_, _ uint64) fees.TokenTransferFeeArgs {
 	return fees.TokenTransferFeeArgs{
-		MinFeeUSDCents:    50,
-		MaxFeeUSDCents:    500,
-		DestBytesOverhead: 0,
+		MinFeeUSDCents: 50,
+		MaxFeeUSDCents: 500,
+		// Floor: the FeeQuoter rejects per-token configs below
+		// CCIP_LOCK_OR_BURN_V1_RET_BYTES = 32 (EVM parity; matches the
+		// chain-agnostic default in chainlink-ccip).
+		DestBytesOverhead: 32,
 		DestGasOverhead:   50_000,
 		DeciBps:           0,
 		IsEnabled:         true,
