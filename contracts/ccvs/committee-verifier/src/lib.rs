@@ -149,6 +149,16 @@ impl SignatureConfigManager for CommitteeVerifierContract {
             return Err(CCIPError::InvalidSignatureThreshold);
         }
 
+        for s in config.signers.iter() {
+            let bytes = s.to_array();
+            if bytes[..12].iter().any(|b| *b != 0) {
+                return Err(CCIPError::InvalidSignaturePubkey);
+            }
+            if bytes[12..].iter().all(|b| *b == 0) {
+                return Err(CCIPError::ZeroAddressNotAllowed);
+            }
+        }
+
         // Signers must be strictly ascending: rejects duplicates and makes the
         // set deterministic (mirrors the ordering enforced in verification).
         let signers = &config.signers;

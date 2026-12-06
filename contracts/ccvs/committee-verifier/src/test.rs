@@ -1480,7 +1480,9 @@ fn test_apply_signature_configs_rejects_threshold_exceeding_signers() {
 fn test_apply_signature_configs_rejects_duplicate_signers() {
     let (env, client, _owner, ..) = setup();
 
-    let pk = BytesN::from_array(&env, &[7u8; 32]);
+    let mut addr = [0u8; 32];
+    addr[12..].fill(7);
+    let pk = BytesN::from_array(&env, &addr);
     let mut signers = SorobanVec::new(&env);
     signers.push_back(pk.clone());
     signers.push_back(pk);
@@ -1499,14 +1501,59 @@ fn test_apply_signature_configs_rejects_duplicate_signers() {
 fn test_apply_signature_configs_rejects_unordered_signers() {
     let (env, client, _owner, ..) = setup();
 
-    let hi = BytesN::from_array(&env, &[0xFFu8; 32]);
-    let lo = BytesN::from_array(&env, &[0x00u8; 32]);
+    let mut hi_addr = [0u8; 32];
+    hi_addr[12..].fill(0xFF);
+    let mut lo_addr = [0u8; 32];
+    lo_addr[31] = 1;
+    let hi = BytesN::from_array(&env, &hi_addr);
+    let lo = BytesN::from_array(&env, &lo_addr);
     let mut signers = SorobanVec::new(&env);
     signers.push_back(hi);
     signers.push_back(lo);
 
     let cfg = SignatureQuorumConfig {
         source_chain_selector: 303,
+        threshold: 1,
+        signers,
+    };
+
+    client.apply_signature_configs(&vec![&env], &vec![&env, cfg]);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #18)")] // InvalidSignaturePubkey
+fn test_apply_signature_configs_rejects_unpadded_signer() {
+    let (env, client, _owner, ..) = setup();
+
+    let mut signers = signers_to_soroban_vec(&env, &sorted_signers_from_seeds(&[131]));
+    let mut unpadded = [0u8; 32];
+    unpadded[0] = 1;
+    unpadded[31] = 1;
+    signers.push_back(BytesN::from_array(&env, &unpadded));
+
+    let cfg = SignatureQuorumConfig {
+        source_chain_selector: 304,
+        threshold: 1,
+        signers,
+    };
+
+    client.apply_signature_configs(&vec![&env], &vec![&env, cfg]);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #808)")] // ZeroAddressNotAllowed
+fn test_apply_signature_configs_rejects_zero_signer() {
+    let (env, client, _owner, ..) = setup();
+
+    let mut signers = SorobanVec::new(&env);
+    signers.push_back(BytesN::from_array(&env, &[0u8; 32]));
+    signers.append(&signers_to_soroban_vec(
+        &env,
+        &sorted_signers_from_seeds(&[137]),
+    ));
+
+    let cfg = SignatureQuorumConfig {
+        source_chain_selector: 305,
         threshold: 1,
         signers,
     };
