@@ -11,6 +11,7 @@ import (
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
 
 	"github.com/smartcontractkit/chainlink-stellar/deployment"
+	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 )
 
 // DeployForwarder uploads + instantiates the Forwarder.
@@ -21,13 +22,20 @@ func DeployForwarder(ctx context.Context, deployer *deployment.Deployer, owner s
 	if len(wasm) == 0 {
 		return "", fmt.Errorf("forwarder wasm is empty")
 	}
-	contractID, err := deployer.DeployContractBytes(ctx, wasm, salt)
+	ctorArgs, err := crebindings.ConstructorArgs(owner)
+	if err != nil {
+		return "", fmt.Errorf("forwarder constructor args: %w", err)
+	}
+	contractID, err := deployer.DeployContractBytesWithArgs(ctx, wasm, salt, ctorArgs)
 	if err != nil {
 		return "", fmt.Errorf("deploy forwarder wasm: %w", err)
 	}
-	client := crebindings.NewForwarderClient(deployer, contractID)
-	if err := client.Initialize(ctx, owner); err != nil {
-		return "", fmt.Errorf("initialize forwarder %s (owner %s): %w", contractID, owner, err)
+	got, err := crebindings.NewForwarderClient(deployer, contractID).Owner(ctx)
+	if err != nil {
+		return contractID, fmt.Errorf("read owner of forwarder %s: %w", contractID, err)
+	}
+	if err := stellarops.RequireOwner(got, owner); err != nil {
+		return contractID, fmt.Errorf("forwarder %s: %w", contractID, err)
 	}
 	return contractID, nil
 }

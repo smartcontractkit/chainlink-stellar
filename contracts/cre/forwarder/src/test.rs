@@ -3,9 +3,10 @@
 extern crate alloc;
 extern crate std;
 
+use common_error::CCIPError;
 use soroban_sdk::testutils::Address as _;
 use soroban_sdk::testutils::Events as _;
-use soroban_sdk::{Address, Env};
+use soroban_sdk::{Address, Env, IntoVal, Symbol};
 
 use crate::require_valid_forwarder;
 use crate::types::{Ed25519Signature, TransmissionState};
@@ -332,9 +333,6 @@ pub(crate) fn ordered_sigs(
     v
 }
 
-/// Deploy a fresh `Forwarder`, call `initialize`, and return a fixture
-/// with 31 deterministic signing keys ready for config registration.
-///
 /// Caller owns the `Env` and passes it in by reference so the returned
 /// fixture (which borrows from env via the client) is not self-referential.
 ///
@@ -343,13 +341,11 @@ pub(crate) fn ordered_sigs(
 pub(crate) fn setup<'a>(env: &'a Env) -> Fixture<'a> {
     env.mock_all_auths();
 
-    let contract_addr = env.register(Forwarder, ());
-    let client = ForwarderClient::new(env, &contract_addr);
-
     let owner = Address::generate(env);
     let transmitter = Address::generate(env);
 
-    client.initialize(&owner);
+    let contract_addr = env.register(Forwarder, (owner.clone(),));
+    let client = ForwarderClient::new(env, &contract_addr);
 
     // 31 deterministic signers (seeds 1..=31).
     let signers: alloc::vec::Vec<_> = (1u8..=31).map(crypto::signing_key).collect();
@@ -516,7 +512,6 @@ fn infrastructure_setup_works() {
     let env = Env::default();
     let fx = setup(&env);
     assert_eq!(fx.signers.len(), 31);
-    // Owner was set during initialize.
     let _ = fx.owner;
     let _ = fx.transmitter;
 }
@@ -615,36 +610,40 @@ fn infrastructure_mock_receivers_register_successfully() {
 // everything else assumes a successfully initialized contract.
 
 #[test]
-fn test_initialize_succeeds() {
-    // fresh deploy, call initialize(owner), owner set, self in registry.
+fn test_constructor_sets_owner() {
     let env = Env::default();
-    let _ = setup(&env);
+    let fx = setup(&env);
+    assert_eq!(fx.client.owner(), Some(fx.owner.clone()));
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #1)")]
-fn test_double_initialize_fails() {
-    // second initialize returns Err(Error::AlreadyInitialized) code 1.
-    // Soroban surfaces Result::Err from contract calls as a host abort with
-    // the contracterror discriminant — same shape as panic_with_error!.
+fn test_init_owner_after_constructor_fails() {
     let env = Env::default();
     let fx = setup(&env);
     let owner2 = Address::generate(&env);
-    fx.client.initialize(&owner2);
+    assert_eq!(
+        fx.client.try_init_owner(&owner2),
+        Err(Ok(CCIPError::AlreadyInitialized))
+    );
+    assert_eq!(fx.client.owner(), Some(fx.owner.clone()));
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #16)")]
-fn test_call_setters_before_init_fails() {
-    // add_forwarder before initialize → Uninitialized code 16
-    // (via assert_owner → ensure_initialized).
+fn test_initialize_is_not_exported() {
     let env = Env::default();
-    env.mock_all_auths();
-    let contract_addr = env.register(Forwarder, ());
-    let client = ForwarderClient::new(&env, &contract_addr);
-    // Skip initialize().
-    let new_forwarder = Address::generate(&env);
-    client.add_forwarder(&new_forwarder);
+    let fx = setup(&env);
+    let args = soroban_sdk::vec![&env, Address::generate(&env).into_val(&env)];
+    let res = env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &fx.contract_addr,
+        &Symbol::new(&env, "initialize"),
+        args.clone(),
+    );
+    let missing = env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &fx.contract_addr,
+        &Symbol::new(&env, "no_such_function"),
+        args,
+    );
+    assert_eq!(res, missing, "initialize must fail as a missing function");
 }
 
 // ============================================================================
@@ -930,9 +929,6 @@ fn test_accept_ownership_wrong_caller_fails() {
 fn test_accept_ownership_no_pending_owner_fails() {
     // T-OWN-05: accept_ownership with no pending transfer.
     // Expects raw CCIPError::NoPendingOwner = 5, NOT cre's Error::NotProposedOwner = 15.
-    // The Ownable trait's auto-exported methods surface CCIPError discriminants
-    // directly — the From<CCIPError> for Error mapping only applies inside cre's
-    // own methods that call the trait (e.g., initialize's `?` propagation).
     let env = Env::default();
     let fx = setup(&env);
     fx.client.accept_ownership();
@@ -945,7 +941,7 @@ fn test_accept_ownership_no_pending_owner_fails() {
 // registry after signature verification and before dispatching to the
 // receiver, so an address must be added via add_forwarder() before it can
 // submit reports (the contract's own address is auto-registered in
-// initialize()). Registry membership grants nothing beyond the right to
+// __constructor()). Registry membership grants nothing beyond the right to
 // submit a *quorum-signed* report: there is no unverified delivery path.
 // ============================================================================
 
@@ -1017,8 +1013,8 @@ fn test_cannot_remove_self_panics() {
 }
 
 #[test]
-fn test_self_is_in_registry_after_initialize() {
-    // initialize() auto-registers the contract's own address. Matches EVM's
+fn test_self_is_in_registry_after_constructor() {
+    // __constructor() auto-registers the contract's own address. Matches EVM's
     // constructor at Forwarder.sol:90 (`s_forwarders[address(this)] = true`).
     let env = Env::default();
     let fx = setup(&env);
@@ -2021,27 +2017,6 @@ fn test_report_failed_state_allows_retry_succeeded_does_not() {
 // ============================================================================
 //  report — auth
 // ============================================================================
-
-#[test]
-#[should_panic(expected = "Error(Contract, #16)")]
-fn test_report_uninitialized_panics() {
-    // call report() on an un-initialized contract → Uninitialized code 16
-    // (via the ensure_initialized check in report()).
-    let env = Env::default();
-    env.mock_all_auths();
-    let contract_addr = env.register(Forwarder, ());
-    let client = ForwarderClient::new(&env, &contract_addr);
-
-    // Skip initialize(); call report directly.
-    let transmitter = Address::generate(&env);
-    let receiver = env.register(mocks::CooperativeReceiver, ());
-    let raw = ReportBuilder::default().build(&env);
-    let ctx = report_context_zeroes(&env);
-    let mut sigs = soroban_sdk::Vec::new(&env);
-    sigs.push_back(dummy_sig(&env));
-
-    client.report(&transmitter, &receiver, &raw, &ctx, &sigs);
-}
 
 // (no transmitter auth) is covered indirectly: setup() calls
 // mock_all_auths so transmitter.require_auth() always passes during tests.

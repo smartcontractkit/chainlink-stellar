@@ -12,6 +12,7 @@ import (
 
 	seqcore "github.com/smartcontractkit/chainlink-ccip/deployment/utils/sequences"
 
+	crebindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/cre"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/mcmsutil"
 	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	creforwarderops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/cre_forwarder"
@@ -122,21 +123,27 @@ var DeployStellarCREForwarder = cldfops.NewSequence(
 		if err != nil {
 			return seqcore.OnChainOutput{}, err
 		}
+		owner := dep.SignerAddress()
+		ctorArgs, err := crebindings.ConstructorArgs(owner)
+		if err != nil {
+			return seqcore.OnChainOutput{}, fmt.Errorf("encode cre forwarder constructor args: %w", err)
+		}
 		depOut, err := cldfops.ExecuteOperation(b, creforwarderops.Deploy, deps, stellarops.DeployInput{
-			WasmPath: wasm,
-			Salt:     CREForwarderDeploySalt(in.ChainSelector, qual),
+			WasmPath:        wasm,
+			Salt:            CREForwarderDeploySalt(in.ChainSelector, qual),
+			ConstructorArgs: ctorArgs,
 		})
 		if err != nil {
 			return seqcore.OnChainOutput{}, fmt.Errorf("cre forwarder deploy: %w", err)
 		}
 		cid := depOut.Output.ContractID
 
-		_, err = cldfops.ExecuteOperation(b, creforwarderops.Initialize, deps, creforwarderops.InitializeInput{
-			ContractID: cid,
-			Owner:      dep.SignerAddress(),
-		})
+		gotOwner, err := crebindings.NewForwarderClient(deps.Invoker, cid).Owner(b.GetContext())
 		if err != nil {
-			return seqcore.OnChainOutput{}, fmt.Errorf("cre forwarder initialize: %w", err)
+			return seqcore.OnChainOutput{}, fmt.Errorf("read cre forwarder owner: %w", err)
+		}
+		if err := stellarops.RequireOwner(gotOwner, owner); err != nil {
+			return seqcore.OnChainOutput{}, fmt.Errorf("cre forwarder %s: %w", cid, err)
 		}
 
 		if cfg := in.InitialDONConfig; cfg != nil {

@@ -97,8 +97,7 @@ impl SignatureConfigManager for Forwarder {
 
 #[contractimpl]
 impl Forwarder {
-    pub fn initialize(env: Env, owner: Address) -> Result<(), ForwarderError> {
-        <Self as Initializable>::require_not_initialized(&env)?;
+    pub fn __constructor(env: Env, owner: Address) -> Result<(), ForwarderError> {
         <Self as Initializable>::init(&env)?;
         <Self as Ownable>::init_owner(&env, &owner)?;
 
@@ -111,8 +110,6 @@ impl Forwarder {
         }
         .publish(&env);
 
-        // Mark as initialized
-        env.storage().instance().set(&INITIALIZED, &true);
         env.storage()
             .instance()
             .extend_ttl(TTL_THRESHOLD, TTL_EXTENSION);

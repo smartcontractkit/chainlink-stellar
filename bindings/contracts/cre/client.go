@@ -31,6 +31,17 @@ func (c *ForwarderClient) ContractID() string {
 	return c.contractID
 }
 
+// ConstructorArgs encodes the Forwarder __constructor arguments in spec order.
+func ConstructorArgs(owner string) ([]xdr.ScVal, error) {
+	ownerVal, err := scval.CheckedAddressToScVal(owner)
+	if err != nil {
+		return nil, fmt.Errorf("encode constructor arg owner: %w", err)
+	}
+	return []xdr.ScVal{
+		ownerVal,
+	}, nil
+}
+
 // Owner calls the owner function on the contract.
 func (c *ForwarderClient) Owner(ctx context.Context) (*string, error) {
 	args := []xdr.ScVal{}
@@ -126,21 +137,6 @@ func (c *ForwarderClient) InitOwner(ctx context.Context, owner string) error {
 	result, err := c.invoker.InvokeContract(ctx, c.contractID, "init_owner", args)
 	if err != nil {
 		return fmt.Errorf("failed to call init_owner: %w", err)
-	}
-
-	_ = result // void return
-	return nil
-}
-
-// Initialize calls the initialize function on the contract.
-func (c *ForwarderClient) Initialize(ctx context.Context, owner string) error {
-	args := []xdr.ScVal{
-		scval.AddressToScVal(owner),
-	}
-
-	result, err := c.invoker.InvokeContract(ctx, c.contractID, "initialize", args)
-	if err != nil {
-		return fmt.Errorf("failed to call initialize: %w", err)
 	}
 
 	_ = result // void return

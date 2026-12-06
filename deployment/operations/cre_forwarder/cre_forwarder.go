@@ -13,26 +13,6 @@ const ContractType = "CREForwarder"
 // Deploy uploads forwarder.wasm.
 var Deploy = stellarops.NewDeployOperation("cre-forwarder:deploy", "Deploys the CRE forwarder Soroban contract from WASM")
 
-// InitializeInput wires the forwarder owner.
-type InitializeInput struct {
-	ContractID string `json:"contract_id"`
-	Owner      string `json:"owner"`
-}
-
-// Initialize calls forwarder `initialize`.
-var Initialize = cldfops.NewOperation(
-	"cre-forwarder:initialize",
-	stellarops.ContractDeploymentVersion,
-	"Initializes the CRE forwarder with an owner",
-	func(b cldfops.Bundle, d stellardeps.StellarDeps, in InitializeInput) (stellarops.Void, error) {
-		c := crebindings.NewForwarderClient(d.Invoker, in.ContractID)
-		if err := c.Initialize(b.GetContext(), in.Owner); err != nil {
-			return stellarops.Void{}, err
-		}
-		return stellarops.Void{}, nil
-	},
-)
-
 // SetConfigInput configures the DON signer set for a (don_id, config_version) pair.
 type SetConfigInput struct {
 	ContractID    string     `json:"contract_id"`

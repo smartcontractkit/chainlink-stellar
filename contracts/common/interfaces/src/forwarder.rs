@@ -19,8 +19,6 @@ pub trait creInterface {
     ) -> Result<(), ForwarderError>;
     fn is_owner(env: soroban_sdk::Env, addr: soroban_sdk::Address) -> bool;
     fn init_owner(env: soroban_sdk::Env, owner: soroban_sdk::Address) -> Result<(), CCIPError>;
-    fn initialize(env: soroban_sdk::Env, owner: soroban_sdk::Address)
-        -> Result<(), ForwarderError>;
     fn set_config(
         env: soroban_sdk::Env,
         don_id: u32,
@@ -36,6 +34,10 @@ pub trait creInterface {
         env: soroban_sdk::Env,
         don_id: u32,
         config_version: u32,
+    ) -> Result<(), ForwarderError>;
+    fn __constructor(
+        env: soroban_sdk::Env,
+        owner: soroban_sdk::Address,
     ) -> Result<(), ForwarderError>;
     fn add_forwarder(
         env: soroban_sdk::Env,

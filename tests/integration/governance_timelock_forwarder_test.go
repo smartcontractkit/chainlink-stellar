@@ -5,7 +5,6 @@ package integration
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -167,20 +166,10 @@ func TestGovernanceTimelockForwarder(t *testing.T) {
 	anyoneDep := deployment.NewDeployer(rpcClient, passphrase, anyoneKP)
 	strangerDep := deployment.NewDeployer(rpcClient, passphrase, strangerKP)
 
-	deploy := func(name, wasm string) string {
-		t.Helper()
-		salt := deployment.GenerateDeterministicSalt(deployerKP.Address(), name)
-		p := filepath.Join(projectRoot, "target", "wasm32v1-none", "release", wasm)
-		id, err := deployer.DeployContract(ctx, p, salt)
-		if err != nil {
-			t.Fatalf("deploy %s: %v", name, err)
-		}
-		return id
-	}
-
 	const minDelaySec uint64 = 3
 
-	forwarderID := deploy("gov-tl-cre-forwarder", "forwarder.wasm")
+	forwarderID := deployConstructed(ctx, t, projectRoot, deployer, deployerKP.Address(), "forwarder.wasm",
+		"gov-tl-cre-forwarder", mustCtor(t)(crebindings.ConstructorArgs(deployerKP.Address())))
 	// The v2 timelock grants ADMIN to itself; there is no admin input and no executor role.
 	timelockID := deployConstructed(ctx, t, projectRoot, deployer, deployerKP.Address(), "timelock.wasm",
 		"gov-tl-fwd-timelock", mustCtor(t)(timelockbindings.ConstructorArgs(minDelaySec, []string{proposerKP.Address()}, []string{}, []string{})))
@@ -193,9 +182,6 @@ func TestGovernanceTimelockForwarder(t *testing.T) {
 	fwd := crebindings.NewForwarderClient(deployer, forwarderID)
 
 	// Deployer-owned forwarder with a baseline DON config (deployer is still owner here).
-	if err := fwd.Initialize(ctx, deployerKP.Address()); err != nil {
-		t.Fatalf("Forwarder Initialize: %v", err)
-	}
 	const (
 		donID         uint32 = 1
 		configVersion uint32 = 1
