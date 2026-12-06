@@ -1059,7 +1059,7 @@ fn test_apply_chain_updates_remove_unlists_chain() {
 }
 
 #[test]
-fn test_apply_chain_updates_duplicate_selector_overwrites_remote_token() {
+fn test_apply_chain_updates_rejects_duplicate_selector() {
     let (
         env,
         pool_client,
@@ -1077,22 +1077,19 @@ fn test_apply_chain_updates_duplicate_selector_overwrites_remote_token() {
         &Vec::from_array(&env, [chain_update(&env, remote_chain, 1, 2)]),
         &Vec::new(&env),
     );
+
+    let result = pool_client.try_apply_chain_updates(
+        &Vec::from_array(&env, [chain_update(&env, remote_chain, 3, 4)]),
+        &Vec::new(&env),
+    );
+    assert_eq!(result, Err(Ok(CCIPError::InvalidRemoteChainConfig)));
     assert_eq!(
         pool_client.get_remote_token(&remote_chain),
         Bytes::from_slice(&env, &[2u8; 20])
     );
-
-    pool_client.apply_chain_updates(
-        &Vec::from_array(&env, [chain_update(&env, remote_chain, 3, 4)]),
-        &Vec::new(&env),
-    );
-    assert_eq!(
-        pool_client.get_remote_token(&remote_chain),
-        Bytes::from_slice(&env, &[4u8; 20])
-    );
     assert_eq!(
         pool_client.get_remote_pools(&remote_chain),
-        vec![&env, Bytes::from_slice(&env, &[3u8; 20])]
+        vec![&env, Bytes::from_slice(&env, &[1u8; 20])]
     );
 
     let _lockbox_client = wire_lockbox(&env, &pool_client);

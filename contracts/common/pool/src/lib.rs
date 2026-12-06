@@ -451,6 +451,17 @@ pub trait BaseTokenPool {
 
             rate_limit::remove_buckets(env, selector);
 
+            // A same-call re-add is the deployment adapter's atomic lane replacement and keeps the fee config.
+            let readded = adds.iter().any(|u| u.remote_chain_selector == selector);
+            let fee_key = PoolDataKey::TokenTransferFeeConfig(selector);
+            if !readded && env.storage().persistent().has(&fee_key) {
+                env.storage().persistent().remove(&fee_key);
+                TokenFeeCfgDeletedEvent {
+                    remote_chain_selector: selector,
+                }
+                .publish(env);
+            }
+
             let mut new_chains: Vec<u64> = Vec::new(env);
             for c in chains.iter() {
                 if c != selector {
@@ -487,6 +498,9 @@ pub trait BaseTokenPool {
                     return Err(CCIPError::InvalidConfig);
                 }
             }
+            if chains.contains(update.remote_chain_selector) {
+                return Err(CCIPError::InvalidRemoteChainConfig);
+            }
 
             let config = RemoteChainConfig {
                 remote_pool_addresses: update.remote_pool_addresses.clone(),
@@ -508,16 +522,7 @@ pub trait BaseTokenPool {
                 &update.inbound_rate_limiter_config,
             )?;
 
-            let mut already_listed = false;
-            for c in chains.iter() {
-                if c == update.remote_chain_selector {
-                    already_listed = true;
-                    break;
-                }
-            }
-            if !already_listed {
-                chains.push_back(update.remote_chain_selector);
-            }
+            chains.push_back(update.remote_chain_selector);
 
             ChainConfiguredEvent {
                 remote_chain_selector: update.remote_chain_selector,
