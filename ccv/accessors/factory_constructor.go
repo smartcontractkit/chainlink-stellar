@@ -42,7 +42,7 @@ func stellarConfigPath() string {
 	return common.DefaultStellarConfigPath
 }
 
-// applyOnRampRMNHexOverrides fills empty OnRampContractID / RMNRemoteContractID from
+// applyOnRampRMNHexOverrides overrides OnRampContractID / RMNRemoteContractID with
 // committee-style hex maps (job spec), converting to Stellar contract strkeys.
 func applyOnRampRMNHexOverrides(
 	readerConfigs map[string]sourcereader.ReaderConfig,
@@ -50,23 +50,19 @@ func applyOnRampRMNHexOverrides(
 	rmnRemoteHexBySelector map[string]string,
 ) error {
 	for sel, rc := range readerConfigs {
-		if rc.OnRampContractID == "" {
-			if onrampHex, ok := onRampHexBySelector[sel]; ok && onrampHex != "" {
-				addr, err := scval.HexToContractStrkey(onrampHex)
-				if err != nil {
-					return fmt.Errorf("convert OnRamp hex to strkey for chain %s: %w", sel, err)
-				}
-				rc.OnRampContractID = addr
+		if onrampHex, ok := onRampHexBySelector[sel]; ok && onrampHex != "" {
+			addr, err := scval.HexToContractStrkey(onrampHex)
+			if err != nil {
+				return fmt.Errorf("convert OnRamp hex to strkey for chain %s: %w", sel, err)
 			}
+			rc.OnRampContractID = addr
 		}
-		if rc.RMNRemoteContractID == "" {
-			if rmnHex, ok := rmnRemoteHexBySelector[sel]; ok && rmnHex != "" {
-				addr, err := scval.HexToContractStrkey(rmnHex)
-				if err != nil {
-					return fmt.Errorf("convert RMN Remote hex to strkey for chain %s: %w", sel, err)
-				}
-				rc.RMNRemoteContractID = addr
+		if rmnHex, ok := rmnRemoteHexBySelector[sel]; ok && rmnHex != "" {
+			addr, err := scval.HexToContractStrkey(rmnHex)
+			if err != nil {
+				return fmt.Errorf("convert RMN Remote hex to strkey for chain %s: %w", sel, err)
 			}
+			rc.RMNRemoteContractID = addr
 		}
 		readerConfigs[sel] = rc
 	}
@@ -75,7 +71,7 @@ func applyOnRampRMNHexOverrides(
 
 // buildStellarDestConfigs builds the per-chain destinationConfig map used by
 // the executor path. It draws OffRamp and RMN remote contract IDs from (in
-// order of preference):
+// increasing order of preference):
 //
 //  1. The Stellar TOML file's destination_reader_configs / transmitter_configs
 //     entries (existing semantics from cmd/executor/bootstrap.go).
@@ -123,14 +119,14 @@ func buildStellarDestConfigs(
 	// (assembled post-deployment) carries them as hex strings.
 	for sel, chainCfg := range genericConfig.ChainConfiguration {
 		dc := out[sel]
-		if dc.offRampContractID == "" && chainCfg.OffRampAddress != "" {
+		if chainCfg.OffRampAddress != "" {
 			addr, err := scval.HexToContractStrkey(chainCfg.OffRampAddress)
 			if err != nil {
 				return nil, fmt.Errorf("convert OffRamp hex to strkey for chain %s: %w", sel, err)
 			}
 			dc.offRampContractID = addr
 		}
-		if dc.rmnRemoteContractID == "" && chainCfg.RmnAddress != "" {
+		if chainCfg.RmnAddress != "" {
 			addr, err := scval.HexToContractStrkey(chainCfg.RmnAddress)
 			if err != nil {
 				return nil, fmt.Errorf("convert RMN Remote hex to strkey for chain %s: %w", sel, err)

@@ -48,13 +48,25 @@ func TestApplyOnRampRMNHexOverrides(t *testing.T) {
 		assert.Equal(t, wantStrkey, rc[sel].RMNRemoteContractID)
 	})
 
-	t.Run("skips when strkey already set", func(t *testing.T) {
+	t.Run("hex map overrides existing strkey", func(t *testing.T) {
 		rc := map[string]sourcereader.ReaderConfig{
-			sel: {OnRampContractID: "already-set", SorobanRPCURL: "http://x"},
+			sel: {OnRampContractID: "onramp-file", RMNRemoteContractID: "rmn-file", SorobanRPCURL: "http://x"},
 		}
 		onRamp := map[string]string{sel: validContractHex}
+		rmn := map[string]string{sel: validContractHex}
+		require.NoError(t, applyOnRampRMNHexOverrides(rc, onRamp, rmn))
+		assert.Equal(t, wantStrkey, rc[sel].OnRampContractID)
+		assert.Equal(t, wantStrkey, rc[sel].RMNRemoteContractID)
+	})
+
+	t.Run("empty or missing hex entry keeps existing strkey", func(t *testing.T) {
+		rc := map[string]sourcereader.ReaderConfig{
+			sel: {OnRampContractID: "onramp-file", RMNRemoteContractID: "rmn-file", SorobanRPCURL: "http://x"},
+		}
+		onRamp := map[string]string{sel: ""}
 		require.NoError(t, applyOnRampRMNHexOverrides(rc, onRamp, nil))
-		assert.Equal(t, "already-set", rc[sel].OnRampContractID)
+		assert.Equal(t, "onramp-file", rc[sel].OnRampContractID)
+		assert.Equal(t, "rmn-file", rc[sel].RMNRemoteContractID)
 	})
 
 	t.Run("invalid onramp hex returns error", func(t *testing.T) {
@@ -101,6 +113,27 @@ func TestBuildStellarDestConfigs(t *testing.T) {
 		fileCfg := &common.Config{
 			TransmitterConfigs: map[string]contracttransmitter.ContractTransmitterConfig{
 				sel: {CCIPStateChangedTopic: "topic"},
+			},
+		}
+		var gc chainaccess.GenericConfig
+		gc.ChainConfiguration = map[string]chainaccess.DestinationChainConfig{
+			sel: {OffRampAddress: validContractHex, RmnAddress: validContractHex},
+		}
+		out, err := buildStellarDestConfigs(fileCfg, gc)
+		require.NoError(t, err)
+		require.Contains(t, out, sel)
+		assert.Equal(t, wantStrkey, out[sel].offRampContractID)
+		assert.Equal(t, wantStrkey, out[sel].rmnRemoteContractID)
+	})
+
+	t.Run("ChainConfiguration overrides file addresses", func(t *testing.T) {
+		fileCfg := &common.Config{
+			TransmitterConfigs: map[string]contracttransmitter.ContractTransmitterConfig{
+				sel: {
+					OffRampContractID:     "offramp-file",
+					RMNRemoteAddress:      "rmn-file",
+					CCIPStateChangedTopic: "topic",
+				},
 			},
 		}
 		var gc chainaccess.GenericConfig
