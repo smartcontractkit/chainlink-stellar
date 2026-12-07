@@ -1,6 +1,8 @@
 cl_nodes_funding_eth = 50
 cl_nodes_funding_link = 50
 
+app_config_source = "local"
+
 ## Environment configuration define the topology
 [environment_topology]
 indexer_address = ["http://indexer-1:8100"]
@@ -213,11 +215,6 @@ nop_aliases = ["stellar-executor-2"]
 execution_interval = 15_000_000_000
 
 [cldf]
-
-[jd]
-  csa_encryption_key = "d1093c0060d50a3c89c189b2e485da5a3ce57f3dcb38ab7e2c0d5f0bb2314a44"
-  image = "job-distributor:local"
-  node_connect_timeout = "3m"
 
 # EVM blockchains (Anvil)
 [[blockchains]]
