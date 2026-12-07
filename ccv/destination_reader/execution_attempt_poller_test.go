@@ -417,6 +417,7 @@ func TestStellarExecutionAttemptPoller_StartLedger(t *testing.T) {
 		start, err := p.getStartLedger(context.Background())
 		require.NoError(t, err)
 		assert.Equal(t, uint32(9000), start)
+		assert.NoError(t, p.HealthReport()[p.Name()])
 	})
 
 	t.Run("clamped to RPC retention", func(t *testing.T) {
@@ -425,6 +426,7 @@ func TestStellarExecutionAttemptPoller_StartLedger(t *testing.T) {
 		start, err := p.getStartLedger(context.Background())
 		require.NoError(t, err)
 		assert.Equal(t, 8500+retentionMargin, start)
+		assert.Error(t, p.HealthReport()[p.Name()], "ledgers skipped at startup are reported unhealthy")
 	})
 
 	t.Run("huge lookback does not overflow", func(t *testing.T) {
@@ -510,6 +512,27 @@ func TestStellarExecutionAttemptPoller_StartToleratesRPCOutage(t *testing.T) {
 	rpc.setLatestErr(nil)
 	require.Eventually(t, func() bool { return p.Ready() == nil }, 5*time.Second, 10*time.Millisecond)
 	assert.Len(t, attemptsFor(t, p, msg), 1)
+}
+
+// The DestinationReader must not report ready while its poller is still
+// waiting to backfill (e.g. during a startup RPC outage), since an empty
+// GetExecutionAttempts result would then be mistaken for complete history.
+func TestDestinationReader_ReadyFollowsPollerBackfill(t *testing.T) {
+	rpc := newFakePollerRPC(1, 20)
+	rpc.setLatestErr(errors.New("rpc down"))
+
+	p := newTestPoller(t, rpc, time.Minute)
+	d := &DestinationReader{lggr: testLogger(t), executionAttemptPoller: p}
+	require.NoError(t, d.Start(context.Background()))
+	t.Cleanup(func() { _ = d.Close() })
+
+	time.Sleep(5 * p.startupRetryInterval)
+	assert.Error(t, d.Ready(), "not ready before the backfill")
+	assert.False(t, d.IsReady(0))
+
+	rpc.setLatestErr(nil)
+	require.Eventually(t, func() bool { return d.Ready() == nil }, 5*time.Second, 10*time.Millisecond)
+	assert.True(t, d.IsReady(0))
 }
 
 func TestStellarExecutionAttemptPoller_StartCloseOnce(t *testing.T) {

@@ -267,12 +267,20 @@ func (p *StellarExecutionAttemptPoller) getStartLedger(ctx context.Context) (uin
 	} else if floor := health.OldestLedger + retentionMargin; health.OldestLedger > minStellarLedger && start < floor {
 		// The node has trimmed history (it no longer retains from genesis),
 		// so its oldest ledger keeps advancing: start clear of it.
+		// The skipped ledgers' attempts are missing, so report unhealthy for
+		// as long as they would still be in the lookback window, as
+		// skipPastRetention does for gaps found while polling.
 		clamped := min(floor, latest.Sequence)
+		skipped := fmt.Errorf("ledgers %d-%d of the lookback window are outside RPC retention; their execution attempts are missing", start, clamped-1)
 		p.lggr.Warn().
+			Err(skipped).
 			Uint32("lookbackStartLedger", start).
 			Uint32("oldestLedger", health.OldestLedger).
 			Uint32("startLedger", clamped).
 			Msg("Lookback window exceeds RPC retention; execution attempts before the start ledger are unavailable")
+		if clamped > start {
+			p.setHealthError(skipped, time.Now().Add(p.lookbackWindow))
+		}
 		start = clamped
 	}
 
@@ -439,19 +447,17 @@ func (p *StellarExecutionAttemptPoller) healthError() error {
 
 // enqueueRetry adds a task to the retry queue. When the queue is full the
 // oldest task is evicted; the failed fetch is then unrecoverable until
-// process restart.
+// process restart. Eviction is left to the LRU's Add, which checks capacity
+// and evicts under one lock: enqueueRetry runs on both the polling and retry
+// goroutines, so a separate Len/RemoveOldest pre-check could act on a stale
+// length and evict a task needlessly.
 func (p *StellarExecutionAttemptPoller) enqueueRetry(task retryTask) {
-	key := task.event.TxHash
-	if !p.retryQueue.Contains(key) && p.retryQueue.Len() >= defaultRetryQueueLimit {
-		if evictedKey, _, ok := p.retryQueue.RemoveOldest(); ok {
-			p.lggr.Error().
-				Str("evictedTxHash", evictedKey).
-				Str("txHash", key).
-				Int("queueLimit", defaultRetryQueueLimit).
-				Msg("Retry queue full, evicted oldest ExecutionStateChanged event")
-		}
+	if evicted := p.retryQueue.Add(task.event.TxHash, task); evicted {
+		p.lggr.Error().
+			Str("txHash", task.event.TxHash).
+			Int("queueLimit", defaultRetryQueueLimit).
+			Msg("Retry queue full, evicted oldest ExecutionStateChanged event")
 	}
-	p.retryQueue.Add(key, task)
 }
 
 // runRetryLoop runs the ticker-based retry loop. It is separate from the
