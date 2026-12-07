@@ -3,6 +3,7 @@ package destinationreader
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"sync"
@@ -34,6 +35,8 @@ const (
 	// specifies the cap of how many attempts to hold for a given message ID
 	defaultLastNAttemptsCache = 10
 )
+
+var errNotOffRampExecute = errors.New("transaction has no execute call to OffRamp")
 
 // retryTask is a queue entry used for refetching an event's transaction
 // details necessary for handling intermittent RPC failures
@@ -374,7 +377,14 @@ func (p *StellarExecutionAttemptPoller) processExecutionStateChanged(ctx context
 		return fmt.Errorf("transaction %s has non-success status: %s", event.TxHash, txResp.Status)
 	}
 
-	executeArgs, err := extractInvokeContractArgs(txResp.EnvelopeXDR)
+	executeArgs, err := extractInvokeContractArgs(txResp.EnvelopeXDR, p.offrampContractID, event.MessageId)
+	if errors.Is(err, errNotOffRampExecute) {
+		p.lggr.Warn().
+			Str("txHash", event.TxHash).
+			Err(err).
+			Msg("ExecutionStateChanged event not emitted by an OffRamp execute call, dropping")
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("failed to extract execute args from transaction %s: %w", event.TxHash, err)
 	}
@@ -410,8 +420,8 @@ func (p *StellarExecutionAttemptPoller) processExecutionStateChanged(ctx context
 }
 
 // extractInvokeContractArgs parses the transaction envelope XDR and returns
-// the ScVal arguments passed to the InvokeHostFunction operation.
-func extractInvokeContractArgs(envelopeXDR string) ([]xdr.ScVal, error) {
+// the args of the one OffRamp execute() call whose encoded_message hashes to messageID.
+func extractInvokeContractArgs(envelopeXDR, offrampContractID string, messageID [32]byte) ([]xdr.ScVal, error) {
 	var envelope xdr.TransactionEnvelope
 	if err := xdr.SafeUnmarshalBase64(envelopeXDR, &envelope); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal transaction envelope: %w", err)
@@ -433,22 +443,47 @@ func extractInvokeContractArgs(envelopeXDR string) ([]xdr.ScVal, error) {
 		return nil, fmt.Errorf("transaction has no operations")
 	}
 
-	op := ops[0]
-	if op.Body.Type != xdr.OperationTypeInvokeHostFunction {
-		return nil, fmt.Errorf("first operation is not InvokeHostFunction (type=%v)", op.Body.Type)
+	var found []string
+	var executeCalls, matches int
+	var matched []xdr.ScVal
+	for i, op := range ops {
+		if op.Body.Type != xdr.OperationTypeInvokeHostFunction {
+			found = append(found, fmt.Sprintf("op %d: %v", i, op.Body.Type))
+			continue
+		}
+		hostFn := op.Body.InvokeHostFunctionOp.HostFunction
+		if hostFn.Type != xdr.HostFunctionTypeHostFunctionTypeInvokeContract || hostFn.InvokeContract == nil {
+			found = append(found, fmt.Sprintf("op %d: %v", i, hostFn.Type))
+			continue
+		}
+		invokeArgs := hostFn.InvokeContract
+		contractID, err := invokeArgs.ContractAddress.String()
+		if err != nil {
+			return nil, fmt.Errorf("failed to encode contract address of op %d: %w", i, err)
+		}
+		if contractID != offrampContractID || string(invokeArgs.FunctionName) != "execute" {
+			found = append(found, fmt.Sprintf("op %d: %s.%s", i, contractID, invokeArgs.FunctionName))
+			continue
+		}
+		executeCalls++
+		if len(invokeArgs.Args) == 0 {
+			continue
+		}
+		encodedMsg, err := scval.BytesFromScVal(invokeArgs.Args[0])
+		if err != nil || protocol.Keccak256(encodedMsg) != messageID {
+			continue
+		}
+		matches++
+		matched = invokeArgs.Args
 	}
 
-	hostFn := op.Body.InvokeHostFunctionOp.HostFunction
-	if hostFn.Type != xdr.HostFunctionTypeHostFunctionTypeInvokeContract {
-		return nil, fmt.Errorf("host function is not InvokeContract (type=%v)", hostFn.Type)
+	if executeCalls == 0 {
+		return nil, fmt.Errorf("%w %s, found %v", errNotOffRampExecute, offrampContractID, found)
 	}
-
-	invokeArgs := hostFn.InvokeContract
-	if invokeArgs == nil {
-		return nil, fmt.Errorf("InvokeContract args are nil")
+	if matches != 1 {
+		return nil, fmt.Errorf("expected 1 OffRamp execute call for message id %x, found %d", messageID, matches)
 	}
-
-	return invokeArgs.Args, nil
+	return matched, nil
 }
 
 // decodeExecuteArgsToAttempt converts the ScVal arguments of the offramp execute()

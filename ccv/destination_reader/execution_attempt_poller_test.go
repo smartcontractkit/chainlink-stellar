@@ -351,3 +351,125 @@ func mustMessageID(t *testing.T, msg protocol.Message) protocol.Bytes32 {
 	require.NoError(t, err)
 	return id
 }
+
+func testInvokeOp(t *testing.T, contractID, function string, args []xdr.ScVal) xdr.Operation {
+	t.Helper()
+	contractAddr := scval.ParseAddress(contractID)
+	require.NotNil(t, contractAddr)
+	return xdr.Operation{Body: xdr.OperationBody{
+		Type: xdr.OperationTypeInvokeHostFunction,
+		InvokeHostFunctionOp: &xdr.InvokeHostFunctionOp{HostFunction: xdr.HostFunction{
+			Type:           xdr.HostFunctionTypeHostFunctionTypeInvokeContract,
+			InvokeContract: &xdr.InvokeContractArgs{ContractAddress: *contractAddr, FunctionName: xdr.ScSymbol(function), Args: args},
+		}},
+	}}
+}
+
+func testEnvelopeXDR(t *testing.T, ops ...xdr.Operation) string {
+	t.Helper()
+	src, err := xdr.AddressToMuxedAccount(keypair.MustRandom().Address())
+	require.NoError(t, err)
+	envelopeB64, err := xdr.MarshalBase64(xdr.TransactionEnvelope{
+		Type: xdr.EnvelopeTypeEnvelopeTypeTx,
+		V1: &xdr.TransactionV1Envelope{Tx: xdr.Transaction{
+			SourceAccount: src,
+			Fee:           100,
+			SeqNum:        1,
+			Cond:          xdr.Preconditions{Type: xdr.PreconditionTypePrecondNone},
+			Memo:          xdr.Memo{Type: xdr.MemoTypeMemoNone},
+			Operations:    ops,
+		}},
+	})
+	require.NoError(t, err)
+	return envelopeB64
+}
+
+func TestExtractInvokeContractArgs(t *testing.T) {
+	msg := mustTestMessage(t)
+	encoded, err := msg.Encode()
+	require.NoError(t, err)
+	msgID := mustMessageID(t, msg)
+
+	executeArgs := []xdr.ScVal{scval.BytesToScVal(encoded), scval.Uint32ToScVal(4242)}
+	otherMsgArgs := []xdr.ScVal{scval.BytesToScVal([]byte{0xde, 0xad}), scval.Uint32ToScVal(1)}
+	bumpSeq := xdr.Operation{Body: xdr.OperationBody{Type: xdr.OperationTypeBumpSequence, BumpSequenceOp: &xdr.BumpSequenceOp{BumpTo: 2}}}
+
+	tests := []struct {
+		name     string
+		ops      []xdr.Operation
+		wantArgs []xdr.ScVal
+		wantErr  error
+	}{
+		{
+			name:     "OffRamp execute returns its args",
+			ops:      []xdr.Operation{testInvokeOp(t, testStellarContractID, "execute", executeArgs)},
+			wantArgs: executeArgs,
+		},
+		{
+			name:    "other contract",
+			ops:     []xdr.Operation{testInvokeOp(t, testStellarContractID2, "execute", executeArgs)},
+			wantErr: errNotOffRampExecute,
+		},
+		{
+			name:    "OffRamp with other function",
+			ops:     []xdr.Operation{testInvokeOp(t, testStellarContractID, "ccip_receive", executeArgs)},
+			wantErr: errNotOffRampExecute,
+		},
+		{
+			name:    "first operation is not InvokeHostFunction",
+			ops:     []xdr.Operation{bumpSeq},
+			wantErr: errNotOffRampExecute,
+		},
+		{
+			name:     "matching execute after another operation",
+			ops:      []xdr.Operation{bumpSeq, testInvokeOp(t, testStellarContractID, "execute", otherMsgArgs), testInvokeOp(t, testStellarContractID, "execute", executeArgs)},
+			wantArgs: executeArgs,
+		},
+		{
+			name:    "OffRamp execute for another message",
+			ops:     []xdr.Operation{testInvokeOp(t, testStellarContractID, "execute", otherMsgArgs)},
+			wantErr: assert.AnError,
+		},
+		{
+			name:    "two matching execute calls",
+			ops:     []xdr.Operation{testInvokeOp(t, testStellarContractID, "execute", executeArgs), testInvokeOp(t, testStellarContractID, "execute", executeArgs)},
+			wantErr: assert.AnError,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args, err := extractInvokeContractArgs(testEnvelopeXDR(t, tt.ops...), testStellarContractID, msgID)
+			switch tt.wantErr {
+			case nil:
+				require.NoError(t, err)
+				assert.Equal(t, tt.wantArgs, args)
+			case assert.AnError:
+				require.Error(t, err)
+				assert.NotErrorIs(t, err, errNotOffRampExecute)
+			default:
+				require.ErrorIs(t, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestStellarExecutionAttemptPoller_DropsEventNotFromOffRampExecute(t *testing.T) {
+	msg := mustTestMessage(t)
+	encoded, err := msg.Encode()
+	require.NoError(t, err)
+	fake := newFakeStellarRPC(t, msg)
+	fake.envelopeXDR = testEnvelopeXDR(t, testInvokeOp(t, testStellarContractID2, "execute", []xdr.ScVal{scval.BytesToScVal(encoded)}))
+
+	server := httptest.NewServer(http.HandlerFunc(fake.handler))
+	t.Cleanup(server.Close)
+
+	p, err := NewStellarExecutionAttemptPoller(rpcclient.NewClient(server.URL, nil), testStellarContractID, testLogger(t), time.Minute)
+	require.NoError(t, err)
+
+	require.NoError(t, p.pollForEvents(context.Background()))
+	assert.Equal(t, 1, fake.transactionCalls())
+	assert.Equal(t, 0, p.retryQueue.Len())
+	attempts, err := p.GetExecutionAttempts(context.Background(), msg)
+	require.NoError(t, err)
+	assert.Nil(t, attempts)
+}

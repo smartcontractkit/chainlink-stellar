@@ -399,7 +399,7 @@ func TestDecodeExecuteArgsToAttempt(t *testing.T) {
 }
 
 func TestExtractInvokeContractArgs_invalidEnvelope(t *testing.T) {
-	_, err := extractInvokeContractArgs("not-valid-base64-!!!")
+	_, err := extractInvokeContractArgs("not-valid-base64-!!!", testStellarContractID, [32]byte{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to unmarshal transaction envelope")
 }
