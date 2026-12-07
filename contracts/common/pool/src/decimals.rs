@@ -65,6 +65,10 @@ fn pow10_u128(exp: u32) -> Result<u128, CCIPError> {
 /// Convert `source_denominated_amount` (remote decimals) into local minimal units (EVM `_calculateLocalAmount`).
 ///
 /// Requires a non-negative `source_denominated_amount` (bridge amounts are unsigned).
+///
+/// When remote decimals exceed local decimals the result rounds down, so a nonzero input
+/// can return `Ok(0)`. This is intended and matches EVM. Rejecting 0 would not return the
+/// dust, since the source already burned or locked it, and would block the whole message.
 pub fn calculate_local_amount(
     source_denominated_amount: i128,
     remote_decimals: u32,

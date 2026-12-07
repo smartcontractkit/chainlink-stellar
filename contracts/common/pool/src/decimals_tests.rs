@@ -49,6 +49,12 @@ fn scale_down_remote_gt_local() {
 }
 
 #[test]
+fn scale_down_sub_unit_amount_floors_to_zero() {
+    assert_eq!(calculate_local_amount(99_999_999_999, 18, 7), Ok(0));
+    assert_eq!(calculate_local_amount(100_000_000_000, 18, 7), Ok(1));
+}
+
+#[test]
 fn scale_up_remote_lt_local() {
     // 6 remote, 9 local: 1_000_000 → 1_000_000_000
     assert_eq!(

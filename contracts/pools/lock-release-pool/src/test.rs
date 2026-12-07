@@ -1221,6 +1221,73 @@ fn test_release_or_mint_scales_down_remote_more_decimals() {
 }
 
 #[test]
+fn test_release_or_mint_dust_truncating_to_zero_succeeds() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let owner = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin.clone());
+    let token_address = token_contract.address();
+    let token_client = token::Client::new(&env, &token_address);
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+
+    let registry_id = env.register(RampRegistryContract, (&owner,));
+    let registry_client = RampRegistryContractClient::new(&env, &registry_id);
+    let auth_onramp = Address::generate(&env);
+    register_onramp_for_chain(&env, &registry_client, DEFAULT_REMOTE_CHAIN, &auth_onramp);
+
+    let stub_id = env.register(inbound_release_stub::PoolInboundReleaseStub, ());
+    let stub_client = inbound_release_stub::PoolInboundReleaseStubClient::new(&env, &stub_id);
+
+    let local_decimals: u32 = 6;
+    let (router, rmn_proxy) = setup_router_with_rmn(&env, &owner);
+    let lockbox_id = env.register(TokenLockBox, (&owner, &token_address));
+    let lockbox_client = TokenLockBoxClient::new(&env, &lockbox_id);
+    let pool_id = env.register(
+        LockReleaseTokenPoolContract,
+        (
+            &owner,
+            &token_address,
+            &local_decimals,
+            &router,
+            &registry_client.address,
+            &rmn_proxy,
+            &lockbox_id,
+        ),
+    );
+    let pool_client = LockReleaseTokenPoolContractClient::new(&env, &pool_id);
+    lockbox_client.add_allowed_callers(&Vec::from_array(&env, [pool_client.address.clone()]));
+
+    let remote_chain: u64 = DEFAULT_REMOTE_CHAIN;
+    pool_client.apply_chain_updates(
+        &Vec::from_array(&env, [chain_update(&env, remote_chain, 1, 2)]),
+        &Vec::new(&env),
+    );
+
+    let lockbox_client = wire_lockbox(&env, &pool_client);
+    token_admin_client.mint(&lockbox_client.address, &2_000);
+
+    let remote_decimals: u32 = 18;
+    let receiver = Address::generate(&env);
+    let release_input = ReleaseOrMintIn {
+        original_sender: Bytes::from_slice(&env, &[4u8; 20]),
+        remote_chain_selector: remote_chain,
+        receiver: receiver.clone(),
+        amount: 10_000_000_000,
+        local_token: token_address.clone(),
+        source_pool_address: Bytes::from_slice(&env, &[1u8; 20]),
+        source_pool_data: encode_local_decimals(&env, remote_decimals).unwrap(),
+    };
+
+    register_offramp_for_chain(&env, &registry_client, &stub_client, remote_chain);
+    let out = stub_client.release(&pool_client.address, &release_input, &0u32);
+    assert_eq!(out.destination_amount, 0);
+    assert_eq!(token_client.balance(&receiver), 0);
+    assert_eq!(token_client.balance(&lockbox_client.address), 2_000);
+}
+
+#[test]
 #[should_panic(expected = "Error(Contract, #309)")] // InvalidPoolTokenDecimals
 fn test_constructor_rejects_decimals_above_uint8() {
     let env = Env::default();

@@ -1137,6 +1137,62 @@ fn test_release_or_mint_scales_down_remote_more_decimals() {
 }
 
 #[test]
+fn test_release_or_mint_dust_truncating_to_zero_succeeds() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let owner = Address::generate(&env);
+    let registry_id = env.register(RampRegistryContract, (&owner,));
+    let registry_client = RampRegistryContractClient::new(&env, &registry_id);
+    let auth_onramp = Address::generate(&env);
+    register_onramp_for_chain(&env, &registry_client, DEFAULT_REMOTE_CHAIN, &auth_onramp);
+
+    let stub_id = env.register(inbound_release_stub::PoolInboundReleaseStub, ());
+    let stub_client = inbound_release_stub::PoolInboundReleaseStubClient::new(&env, &stub_id);
+
+    let (token_address, token_client) = register_bnm_token(&env);
+
+    let local_decimals: u32 = 6;
+    let (router, rmn_proxy, _rmn_remote) = setup_router_with_rmn(&env, &owner);
+    let pool_id = env.register(
+        BurnMintTokenPoolContract,
+        (
+            &owner,
+            &token_address,
+            &local_decimals,
+            &router,
+            &registry_client.address,
+            &rmn_proxy,
+        ),
+    );
+    let pool_client = BurnMintTokenPoolContractClient::new(&env, &pool_id);
+    hand_mint_to_pool(&token_client, &pool_id);
+
+    let remote_chain: u64 = DEFAULT_REMOTE_CHAIN;
+    pool_client.apply_chain_updates(
+        &Vec::from_array(&env, [chain_update(&env, remote_chain, 1, 2)]),
+        &Vec::new(&env),
+    );
+    register_offramp_for_chain(&env, &registry_client, &stub_client, remote_chain);
+
+    let remote_decimals: u32 = 18;
+    let receiver = Address::generate(&env);
+    let release_input = ReleaseOrMintIn {
+        original_sender: Bytes::from_slice(&env, &[4u8; 20]),
+        remote_chain_selector: remote_chain,
+        receiver: receiver.clone(),
+        amount: 10_000_000_000,
+        local_token: token_address.clone(),
+        source_pool_address: Bytes::from_slice(&env, &[1u8; 20]),
+        source_pool_data: encode_local_decimals(&env, remote_decimals).unwrap(),
+    };
+
+    let out = stub_client.release(&pool_client.address, &release_input, &0u32);
+    assert_eq!(out.destination_amount, 0);
+    assert_eq!(token_client.balance(&receiver), 0);
+}
+
+#[test]
 fn test_release_or_mint_scales_up_remote_fewer_decimals() {
     let env = Env::default();
     env.mock_all_auths_allowing_non_root_auth();
