@@ -1095,6 +1095,27 @@ func (s *StellarTxm) checkUnconfirmed(ctx context.Context) {
 				continue
 			}
 
+			// The RPC has pruned the envelope's ledgers, so NOT_FOUND does not prove it never landed.
+			if resp.OldestLedger > 0 && resp.OldestLedger > utx.MaxLedger {
+				if resyncErr := s.resyncSequence(ctx, client, utx.Tx); resyncErr != nil {
+					ctxLogger.Warnw("couldn't resync sequence after pruned NOT_FOUND", "hash", hash,
+						"oldestLedger", resp.OldestLedger, "maxLedger", utx.MaxLedger, "error", resyncErr)
+					totalPending++
+					continue
+				}
+				if txStore.GetLastResyncedNonce()-1 >= utx.Sequence {
+					ctxLogger.Errorw("tx outside the RPC's history and its sequence is used on chain, failing it without a retry",
+						"hash", hash, "sequence", utx.Sequence, "oldestLedger", resp.OldestLedger, "maxLedger", utx.MaxLedger)
+					if confirmErr := txStore.Confirm(utx.Sequence, hash, false); confirmErr != nil {
+						ctxLogger.Errorw("couldn't confirm tx with unknown status", "error", confirmErr)
+					}
+					s.updateTransactionResultCode(utx.Tx, string(ErrorReasonStatusUnknown))
+					s.metrics.IncrementErrorTxs(ctx, ErrorReasonStatusUnknown)
+					s.updateTransactionStatus(utx.Tx, commontypes.Failed)
+					continue
+				}
+			}
+
 			// Expired: confirm as failed, recycle the sequence.
 			if confirmErr := txStore.Confirm(utx.Sequence, hash, true); confirmErr != nil {
 				ctxLogger.Errorw("couldn't confirm expired tx", "error", confirmErr)

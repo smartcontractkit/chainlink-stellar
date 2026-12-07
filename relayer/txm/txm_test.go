@@ -74,12 +74,13 @@ type mockRPCClient struct {
 
 	// getLatestLedgerHook, when set, is used instead of getLatestLedgerResp (avoids
 	// racy test updates to getLatestLedgerResp after Start).
-	getLatestLedgerHook func() (protocolrpc.GetLatestLedgerResponse, error)
-	simulateHook        func(protocolrpc.SimulateTransactionRequest) (protocolrpc.SimulateTransactionResponse, error)
-	sendHook            func(protocolrpc.SendTransactionRequest) (protocolrpc.SendTransactionResponse, error)
-	getTransactionHook  func(protocolrpc.GetTransactionRequest) (protocolrpc.GetTransactionResponse, error)
-	getEventsHook       func(protocolrpc.GetEventsRequest) (protocolrpc.GetEventsResponse, error)
-	getFeeStatsHook     func() (protocolrpc.GetFeeStatsResponse, error)
+	getLatestLedgerHook  func() (protocolrpc.GetLatestLedgerResponse, error)
+	simulateHook         func(protocolrpc.SimulateTransactionRequest) (protocolrpc.SimulateTransactionResponse, error)
+	sendHook             func(protocolrpc.SendTransactionRequest) (protocolrpc.SendTransactionResponse, error)
+	getTransactionHook   func(protocolrpc.GetTransactionRequest) (protocolrpc.GetTransactionResponse, error)
+	getEventsHook        func(protocolrpc.GetEventsRequest) (protocolrpc.GetEventsResponse, error)
+	getFeeStatsHook      func() (protocolrpc.GetFeeStatsResponse, error)
+	getLedgerEntriesHook func() (protocolrpc.GetLedgerEntriesResponse, error)
 }
 
 func (m *mockRPCClient) SimulateTransaction(_ context.Context, req protocolrpc.SimulateTransactionRequest) (protocolrpc.SimulateTransactionResponse, error) {
@@ -103,6 +104,9 @@ func (m *mockRPCClient) GetTransaction(_ context.Context, req protocolrpc.GetTra
 	return m.getTransactionResp, m.getTransactionErr
 }
 func (m *mockRPCClient) GetLedgerEntries(_ context.Context, _ protocolrpc.GetLedgerEntriesRequest) (protocolrpc.GetLedgerEntriesResponse, error) {
+	if m.getLedgerEntriesHook != nil {
+		return m.getLedgerEntriesHook()
+	}
 	return m.getLedgerEntriesResp, m.getLedgerEntriesErr
 }
 func (m *mockRPCClient) GetEvents(_ context.Context, req protocolrpc.GetEventsRequest) (protocolrpc.GetEventsResponse, error) {
@@ -919,6 +923,92 @@ func TestStellarTxm_ConfirmLoop_ExpiredTxRetries(t *testing.T) {
 		status, _ := txm.GetStatus(txID)
 		return status == commontypes.Failed
 	}, 5*time.Second, 50*time.Millisecond, "expired tx with 0 retries should be Failed")
+}
+
+func TestStellarTxm_ConfirmLoop_PrunedNotFoundDoesNotRebroadcast(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		onchainSeq int64
+		wantRetry  bool
+	}{
+		{name: "sequence used on chain", onchainSeq: 101},
+		{name: "sequence still free on chain", onchainSeq: 100, wantRetry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var latestLedgerSeq atomic.Uint32
+			latestLedgerSeq.Store(1000)
+			var accountXDR atomic.Pointer[string]
+			accountXDR.Store(ptr(buildAccountEntryXDR(t, testAddress, 100)))
+			var sends atomic.Int32
+
+			mock := &mockRPCClient{
+				getLedgerEntriesHook: func() (protocolrpc.GetLedgerEntriesResponse, error) {
+					return protocolrpc.GetLedgerEntriesResponse{
+						Entries: []protocolrpc.LedgerEntryResult{{DataXDR: *accountXDR.Load()}},
+					}, nil
+				},
+				sendHook: func(protocolrpc.SendTransactionRequest) (protocolrpc.SendTransactionResponse, error) {
+					sends.Add(1)
+					return protocolrpc.SendTransactionResponse{Status: stellarcore.TXStatusPending, Hash: "test-hash"}, nil
+				},
+				getTransactionHook: func(protocolrpc.GetTransactionRequest) (protocolrpc.GetTransactionResponse, error) {
+					return protocolrpc.GetTransactionResponse{
+						LatestLedger:       latestLedgerSeq.Load(),
+						OldestLedger:       1500,
+						TransactionDetails: protocolrpc.TransactionDetails{Status: protocolrpc.TransactionStatusNotFound},
+					}, nil
+				},
+				getLatestLedgerHook: func() (protocolrpc.GetLatestLedgerResponse, error) {
+					return protocolrpc.GetLatestLedgerResponse{Sequence: latestLedgerSeq.Load()}, nil
+				},
+			}
+
+			cfg := config.TxManagerConfig{
+				ConfirmPollInterval: clconfig.MustNewDuration(20 * time.Millisecond),
+				MaxTxRetryAttempts:  ptr(uint64(2)),
+			}
+			txm, err := New(logger.Test(t), &mockKeystore{}, cfg, newTestGetClient(mock), chainsel.STELLAR_TESTNET.ChainID)
+			require.NoError(t, err)
+			require.NoError(t, txm.Start(t.Context()))
+			t.Cleanup(func() { require.NoError(t, txm.Close()) })
+
+			txID, err := txm.Enqueue(t.Context(), TxRequest{FromAddress: testAddress, Operations: []txnbuild.Operation{testInvokeNoopOp()}})
+			require.NoError(t, err)
+			require.Eventually(t, func() bool {
+				status, _ := txm.GetStatus(txID)
+				return status == commontypes.Unconfirmed
+			}, 5*time.Second, 20*time.Millisecond)
+
+			// Sequence 101 went out with MaxLedger 1050, below the RPC's oldest ledger 1500.
+			accountXDR.Store(ptr(buildAccountEntryXDR(t, testAddress, tc.onchainSeq)))
+			latestLedgerSeq.Store(2000)
+
+			if tc.wantRetry {
+				require.Eventually(t, func() bool { return sends.Load() == 2 }, 5*time.Second, 20*time.Millisecond,
+					"a free sequence must take the expire-and-retry path")
+				return
+			}
+
+			require.Eventually(t, func() bool {
+				status, _ := txm.GetStatus(txID)
+				return status == commontypes.Failed
+			}, 5*time.Second, 20*time.Millisecond)
+
+			txm.transactionsMapLock.RLock()
+			tracked := txm.transactions[txID]
+			txm.transactionsMapLock.RUnlock()
+			require.NotNil(t, tracked)
+			tracked.mu.RLock()
+			assert.Equal(t, string(ErrorReasonStatusUnknown), tracked.ResultCode)
+			tracked.mu.RUnlock()
+			assert.Equal(t, int32(1), sends.Load(), "no new envelope may be sent")
+			assert.Equal(t, int64(102), txm.accountStore.GetTxStore(testAddress).GetNextSequence(), "sequence 101 must not be recycled")
+		})
+	}
 }
 
 // --- EnqueueAndWait test ---
