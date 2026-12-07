@@ -1096,7 +1096,7 @@ func (s *StellarTxm) checkUnconfirmed(ctx context.Context) {
 			}
 
 			// The RPC has pruned the envelope's ledgers, so NOT_FOUND does not prove it never landed.
-			if resp.OldestLedger > 0 && resp.OldestLedger > utx.MaxLedger {
+			if resp.OldestLedger > utx.MaxLedger {
 				if resyncErr := s.resyncSequence(ctx, client, utx.Tx); resyncErr != nil {
 					ctxLogger.Warnw("couldn't resync sequence after pruned NOT_FOUND", "hash", hash,
 						"oldestLedger", resp.OldestLedger, "maxLedger", utx.MaxLedger, "error", resyncErr)
