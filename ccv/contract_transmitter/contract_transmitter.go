@@ -164,6 +164,14 @@ func (ct *ContractTransmitter) ConvertAndWriteMessageToChain(ctx context.Context
 			fmt.Errorf("unable to submit txn: invalid message encoding: %w", err))
 	}
 
+	if len(report.CCVS) != len(report.CCVData) {
+		mismatchErr := fmt.Errorf("ccvs (%d) and ccv_data (%d) length mismatch", len(report.CCVS), len(report.CCVData))
+		ct.lggr.Error().Err(mismatchErr).
+			Str("messageID", messageID.String()).
+			Msg("Unable to submit txn: ccvs and ccv_data length mismatch")
+		return errors.Join(executor.ErrMessageRejectedByTransmitter, mismatchErr)
+	}
+
 	ccvScVals := make([]string, len(report.CCVS))
 	for i, ccv := range report.CCVS {
 		// CCV addresses from EVM are 32-byte hex values. The OffRamp expects Stellar Address (Vec<Address>),

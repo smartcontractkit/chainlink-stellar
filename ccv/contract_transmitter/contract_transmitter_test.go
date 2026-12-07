@@ -173,6 +173,24 @@ func TestConvertAndWriteMessageToChain(t *testing.T) {
 			"should wrap executor.ErrMessageEncoding so the executor skips retries")
 	})
 
+	t.Run("ccvs and ccv_data length mismatch returns ErrMessageRejectedByTransmitter", func(t *testing.T) {
+		mockInvoker := mocks.NewMockInvoker(t)
+
+		ct, err := NewContractTransmitterWithClient(mockInvoker, offRampID, "statechanged", "RMNREMOTE", lggr)
+		require.NoError(t, err)
+
+		report := protocol.AbstractAggregatedReport{
+			CCVS:    []protocol.UnknownAddress{ccv1, ccv2},
+			CCVData: [][]byte{{0x01}},
+			Message: mustCreateMessage(t, 1, 2, 103, 300000),
+		}
+
+		err = ct.ConvertAndWriteMessageToChain(context.Background(), report)
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, executor.ErrMessageRejectedByTransmitter))
+		mockInvoker.AssertNotCalled(t, "InvokeContract", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	})
+
 	t.Run("invoker error is propagated", func(t *testing.T) {
 		mockInvoker := mocks.NewMockInvoker(t)
 
