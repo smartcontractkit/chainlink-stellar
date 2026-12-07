@@ -12,8 +12,8 @@ require (
 	github.com/smartcontractkit/chain-selectors v1.0.113
 	github.com/smartcontractkit/chainlink-ccip/chains/evm v0.0.0-20261118202929-c7b9800ee1e6
 	github.com/smartcontractkit/chainlink-ccip/deployment v0.0.0-20261202185810-e22d18a80377
-	github.com/smartcontractkit/chainlink-ccv v0.24.0
-	github.com/smartcontractkit/chainlink-ccv/build/devenv v0.8.1-0.20261204150320-8bc8b6e8d176
+	github.com/smartcontractkit/chainlink-ccv v0.24.1-0.20261207163649-c345eb0dad7a
+	github.com/smartcontractkit/chainlink-ccv/build/devenv v0.8.1-0.20261207163649-c345eb0dad7a
 	github.com/smartcontractkit/chainlink-ccv/deployment v0.2.0
 	github.com/smartcontractkit/chainlink-common v0.11.2-0.20260917115705-1d3a14a9b049
 	github.com/smartcontractkit/chainlink-common/keystore v1.3.1-0.20260903141829-ef07b52a737d
