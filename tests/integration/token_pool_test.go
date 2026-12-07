@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"math/big"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -24,24 +23,14 @@ import (
 	"github.com/stellar/go-stellar-sdk/xdr"
 )
 
-// deployTestLockBox deploys and initializes a real TokenLockBox for tokenID. The
-// pool's initialize fixes its lockbox (EVM `i_lockBox` constructor parity) and
-// cross-calls the lockbox's is_token_supported, so the canonical-pool subtests
-// need a real lockbox; the lockbox never calls the token (it only compares its
-// stored address), so a mock tokenID suffices.
+// deployTestLockBox creates a real TokenLockBox for tokenID. The pool constructor
+// fixes its lockbox (EVM `i_lockBox` parity) and cross-calls is_token_supported, so the
+// canonical-pool subtests need a real lockbox; it never calls the token (it only compares
+// its stored address), so a mock tokenID suffices.
 func deployTestLockBox(ctx context.Context, t *testing.T, deployer *deployment.Deployer, projectRoot, deployerAddr, saltName, tokenID string) string {
 	t.Helper()
-	wasmPath := filepath.Join(projectRoot, "target", "wasm32v1-none", "release", "pools_token_lock_box.wasm")
-	salt := deployment.GenerateDeterministicSalt(deployerAddr, saltName)
-	contractID, err := deployer.DeployContract(ctx, wasmPath, salt)
-	if err != nil {
-		t.Fatalf("Deploy TokenLockBox (%s): %v", saltName, err)
-	}
-	lockBoxClient := tokenlockboxbindings.NewTokenLockBoxClient(deployer, contractID)
-	if err := lockBoxClient.Initialize(ctx, deployerAddr, tokenID); err != nil {
-		t.Fatalf("Initialize TokenLockBox (%s): %v", saltName, err)
-	}
-	return contractID
+	return deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "pools_token_lock_box.wasm",
+		saltName, mustCtor(t)(tokenlockboxbindings.ConstructorArgs(deployerAddr, tokenID)))
 }
 
 func TestTokenPool(t *testing.T) {
@@ -55,30 +44,23 @@ func TestTokenPool(t *testing.T) {
 	projectRoot, deployerKP, deployer, rpcClient, networkPassphrase, friendbotURL := GetIsolatedTestEnv(ctx, t)
 	deployerAddr := deployerKP.Address()
 
-	t.Run("deploy and initialize lock-release pool", func(t *testing.T) {
-		wasmPath := filepath.Join(projectRoot, "target", "wasm32v1-none", "release", "pools_lock_release_pool.wasm")
-		salt := deployment.GenerateDeterministicSalt(deployerAddr, "test-lock-release-pool")
-		contractID, err := deployer.DeployContract(ctx, wasmPath, salt)
-		if err != nil {
-			t.Fatalf("Deploy LockRelease pool: %v", err)
-		}
-		t.Logf("Pool deployed at: %s", contractID)
-
+	t.Run("deploy lock-release pool and verify no initialize export", func(t *testing.T) {
 		mockToken := helpers.GenerateMockContractID(t, deployerAddr, "pool-test-token")
 		mockRouter := helpers.GenerateMockContractID(t, deployerAddr, "pool-test-router")
 		mockRampRegistry := helpers.GenerateMockContractID(t, deployerAddr, "pool-test-ramp-registry")
 		mockRmnProxy := helpers.GenerateMockContractID(t, deployerAddr, "pool-test-rmn-proxy")
+
+		// The pool constructor fixes its lockbox (EVM `i_lockBox` parity) and checks it
+		// supports the token, so the lockbox is created first.
+		lockBoxID := deployTestLockBox(ctx, t, deployer, projectRoot, deployerAddr, "test-lock-release-pool-lockbox", mockToken)
+		contractID := deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "pools_lock_release_pool.wasm",
+			"test-lock-release-pool", mustCtor(t)(lockreleasepoolbindings.ConstructorArgs(
+				deployerAddr, mockToken, 7, mockRouter, mockRampRegistry, mockRmnProxy, lockBoxID)))
+		t.Logf("Pool deployed at: %s", contractID)
 		client := tokenpoolbindings.NewTokenPoolClient(deployer, contractID)
 
-		// The pool's initialize fixes its lockbox (EVM `i_lockBox` constructor
-		// parity): deploy a real lockbox for the token first — the lockbox never
-		// calls the token (it just compares its stored address, so the mock token
-		// suffices) — and pass its address into the pool's initialize.
-		lockBoxID := deployTestLockBox(ctx, t, deployer, projectRoot, deployerAddr, "test-lock-release-pool-lockbox", mockToken)
-		lrClient := lockreleasepoolbindings.NewLockReleasePoolClient(deployer, contractID)
-		if err := lrClient.Initialize(ctx, deployerAddr, mockToken, 7, mockRouter, mockRampRegistry, mockRmnProxy, lockBoxID); err != nil {
-			t.Fatalf("Initialize pool: %v", err)
-		}
+		requireNoInitializeExport(ctx, t, deployer, contractID)
+		requireNoInitializeExport(ctx, t, deployer, lockBoxID)
 
 		gotToken, err := client.GetToken(ctx)
 		if err != nil {
@@ -95,36 +77,25 @@ func TestTokenPool(t *testing.T) {
 		if !supported {
 			t.Fatal("expected token to be supported")
 		}
-		t.Log("Pool deployed, initialized, and token verified")
+		t.Log("Pool constructed and token verified")
 	})
 
 	t.Run("apply chain updates", func(t *testing.T) {
-		wasmPath := filepath.Join(projectRoot, "target", "wasm32v1-none", "release", "pools_lock_release_pool.wasm")
-		salt := deployment.GenerateDeterministicSalt(deployerAddr, "test-pool-chain-updates")
-		contractID, err := deployer.DeployContract(ctx, wasmPath, salt)
-		if err != nil {
-			t.Fatalf("Deploy pool: %v", err)
-		}
-
 		mockToken := helpers.GenerateMockContractID(t, deployerAddr, "pool-chain-test-token")
 		mockRouter := helpers.GenerateMockContractID(t, deployerAddr, "pool-chain-test-router")
 		mockRampRegistry := helpers.GenerateMockContractID(t, deployerAddr, "pool-chain-test-ramp-registry")
 		mockRmnProxy := helpers.GenerateMockContractID(t, deployerAddr, "pool-chain-test-rmn-proxy")
-		client := tokenpoolbindings.NewTokenPoolClient(deployer, contractID)
 
-		// Same lockbox-first flow as the deploy subtest above (EVM `i_lockBox`
-		// constructor parity): a real lockbox initialized for the mock token,
-		// passed into the pool's initialize.
 		lockBoxID := deployTestLockBox(ctx, t, deployer, projectRoot, deployerAddr, "test-pool-chain-updates-lockbox", mockToken)
-		lrClient := lockreleasepoolbindings.NewLockReleasePoolClient(deployer, contractID)
-		if err := lrClient.Initialize(ctx, deployerAddr, mockToken, 7, mockRouter, mockRampRegistry, mockRmnProxy, lockBoxID); err != nil {
-			t.Fatalf("Initialize pool: %v", err)
-		}
+		contractID := deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "pools_lock_release_pool.wasm",
+			"test-pool-chain-updates", mustCtor(t)(lockreleasepoolbindings.ConstructorArgs(
+				deployerAddr, mockToken, 7, mockRouter, mockRampRegistry, mockRmnProxy, lockBoxID)))
+		client := tokenpoolbindings.NewTokenPoolClient(deployer, contractID)
 
 		remoteChain := uint64(54321)
 		remotePool := make([]byte, 20)
 		remoteToken := make([]byte, 20)
-		err = client.ApplyChainUpdates(ctx, []tokenpoolbindings.ChainUpdate{
+		err := client.ApplyChainUpdates(ctx, []tokenpoolbindings.ChainUpdate{
 			{
 				RemoteChainSelector:       remoteChain,
 				RemotePoolAddresses:       [][]byte{remotePool},
@@ -732,7 +703,7 @@ func TestTokenPoolMultipleRemotePoolsCoexistence(t *testing.T) {
 	stack := deployFullStack(ctx, t, projectRoot, deployer, deployerAddr, localSourceChain, saltPrefix, false)
 
 	// A real 7-dec SAC is kept (parity with the E2E lanes): deployTokenPool stands up the
-	// pool's lockbox for the token and the pool's initialize cross-calls the lockbox's
+	// pool's lockbox for the token and the pool constructor cross-calls the lockbox's
 	// is_token_supported to validate it holds the pool's token (neither call reaches the
 	// token itself), so this lane mirrors production wiring end to end.
 	sacToken := deployIntegrationTestSAC(ctx, t, rpcClient, deployer, deployerAddr, networkPassphrase, friendbotURL, saltPrefix+"-token")

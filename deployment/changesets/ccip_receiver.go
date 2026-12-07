@@ -1,10 +1,20 @@
 package changesets
 
 import (
+	"cmp"
+	"encoding/hex"
+	"errors"
+	"fmt"
+
+	"github.com/smartcontractkit/chainlink-ccip/deployment/finality"
+	cciputils "github.com/smartcontractkit/chainlink-ccip/deployment/utils"
+	"github.com/smartcontractkit/chainlink-ccip/deployment/utils/changesets"
 	"github.com/smartcontractkit/chainlink-deployments-framework/datastore"
 	cldf "github.com/smartcontractkit/chainlink-deployments-framework/deployment"
+	cldf_ops "github.com/smartcontractkit/chainlink-deployments-framework/operations"
 
 	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
+	"github.com/smartcontractkit/chainlink-stellar/deployment/mcmsutil"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/sequences"
 )
 
@@ -43,4 +53,103 @@ func (DeployCCIPReceiver) Apply(e cldf.Environment, cfg DeployCCIPReceiverConfig
 				ExistingAddresses: existing,
 			}
 		})
+}
+
+const defaultEnableCCIPReceiverRemoteChainDescription = "Enable a remote chain on the Stellar CCIP receiver"
+
+// EnableCCIPReceiverRemoteChainConfig is the input of the EnableCCIPReceiverRemoteChain
+// changeset.
+type EnableCCIPReceiverRemoteChainConfig struct {
+	ChainSelector uint64 `json:"chainSelector" yaml:"chainSelector"`
+	// Qualifier selects the receiver; empty keeps the default instance.
+	Qualifier string `json:"qualifier,omitempty" yaml:"qualifier,omitempty"`
+	// RemoteChainSelector is the source chain the receiver admits messages from.
+	RemoteChainSelector uint64 `json:"remoteChainSelector" yaml:"remoteChainSelector"`
+	// ExtraArgs is the receiver's outbound extra args in hex. enable_remote_chain overwrites
+	// the stored RemoteChainConfig, so it must restate the current value.
+	ExtraArgs       string          `json:"extraArgs" yaml:"extraArgs"`
+	AllowedFinality finality.Config `json:"allowedFinality" yaml:"allowedFinality"`
+}
+
+// EnableCCIPReceiverRemoteChain re-enables one remote chain on a ccip_receiver_example
+// instance. A deployer-owned receiver is updated directly; a timelock-owned one gets a
+// proposal on the MCMS stack named by the MCMS qualifier (default CLLCCIP), with the
+// requested timelock action (default schedule).
+func EnableCCIPReceiverRemoteChain(mcmsRegistry *changesets.MCMSReaderRegistry) cldf.ChangeSetV2[changesets.WithMCMS[EnableCCIPReceiverRemoteChainConfig]] {
+	return cldf.CreateChangeSet(
+		func(e cldf.Environment, input changesets.WithMCMS[EnableCCIPReceiverRemoteChainConfig]) (cldf.ChangesetOutput, error) {
+			return applyEnableCCIPReceiverRemoteChain(e, mcmsRegistry, input)
+		},
+		verifyEnableCCIPReceiverRemoteChain,
+	)
+}
+
+func verifyEnableCCIPReceiverRemoteChain(e cldf.Environment, input changesets.WithMCMS[EnableCCIPReceiverRemoteChainConfig]) error {
+	cfg := input.Cfg
+	recvDep := []componentDep{{name: "CCIP Receiver", ref: stellarccip.CCIPReceiverDatastoreRefWithQualifier(cfg.Qualifier)}}
+	return verifyComponent(e, cfg.ChainSelector, recvDep, func() error {
+		if err := cfg.AllowedFinality.Validate(); err != nil {
+			return err
+		}
+		extraArgs, err := hex.DecodeString(cfg.ExtraArgs)
+		if err != nil {
+			return fmt.Errorf("extraArgs %q is not valid hex: %w", cfg.ExtraArgs, err)
+		}
+		if len(extraArgs) == 0 {
+			return errors.New("extraArgs must restate the receiver's stored outbound config")
+		}
+		refs, err := e.DataStore.Addresses().Fetch()
+		if err != nil {
+			return fmt.Errorf("fetch existing address refs: %w", err)
+		}
+		qual := cmp.Or(input.MCMS.Qualifier, cciputils.CLLQualifier)
+		if _, ok := mcmsutil.FindExistingStellarTimelock(refs, cfg.ChainSelector, qual); !ok {
+			return fmt.Errorf("deploy the %s MCMS stack (RBACTimelock) on chain %d first", qual, cfg.ChainSelector)
+		}
+		return nil
+	})
+}
+
+func applyEnableCCIPReceiverRemoteChain(
+	e cldf.Environment,
+	mcmsRegistry *changesets.MCMSReaderRegistry,
+	input changesets.WithMCMS[EnableCCIPReceiverRemoteChainConfig],
+) (cldf.ChangesetOutput, error) {
+	cfg := input.Cfg
+	recvRef := stellarccip.CCIPReceiverDatastoreRefWithQualifier(cfg.Qualifier)
+	recvID, err := recvRef.LookupStrkey(e.DataStore, cfg.ChainSelector)
+	if err != nil {
+		return cldf.ChangesetOutput{}, fmt.Errorf("resolve ccip receiver: %w", err)
+	}
+	extraArgs, err := hex.DecodeString(cfg.ExtraArgs)
+	if err != nil {
+		return cldf.ChangesetOutput{}, fmt.Errorf("decode extraArgs %q: %w", cfg.ExtraArgs, err)
+	}
+	refs, err := e.DataStore.Addresses().Fetch()
+	if err != nil {
+		return cldf.ChangesetOutput{}, fmt.Errorf("fetch existing address refs: %w", err)
+	}
+	mcmsInput := input.MCMS
+	mcmsInput.Qualifier = cmp.Or(mcmsInput.Qualifier, cciputils.CLLQualifier)
+	mcmsInput.Description = cmp.Or(mcmsInput.Description, defaultEnableCCIPReceiverRemoteChainDescription)
+	timelock, ok := mcmsutil.FindExistingStellarTimelock(refs, cfg.ChainSelector, mcmsInput.Qualifier)
+	if !ok {
+		return cldf.ChangesetOutput{}, fmt.Errorf("no RBACTimelock for qualifier %q on chain %d", mcmsInput.Qualifier, cfg.ChainSelector)
+	}
+
+	report, err := cldf_ops.ExecuteSequence(e.OperationsBundle, sequences.StellarEnableCCIPReceiverRemoteChain, e.BlockChains, sequences.StellarEnableCCIPReceiverRemoteChainInput{
+		ChainSelector:       cfg.ChainSelector,
+		CCIPReceiver:        recvRef.FullAddressRef(cfg.ChainSelector, recvID),
+		Timelock:            timelock,
+		RemoteChainSelector: cfg.RemoteChainSelector,
+		ExtraArgs:           extraArgs,
+		AllowedFinality:     cfg.AllowedFinality,
+	})
+	if err != nil {
+		return cldf.ChangesetOutput{}, fmt.Errorf("enable remote chain on ccip receiver on chain %d: %w", cfg.ChainSelector, err)
+	}
+	return changesets.NewOutputBuilder(e, mcmsRegistry).
+		WithReports(report.ExecutionReports).
+		WithBatchOps(report.Output.BatchOps).
+		Build(mcmsInput)
 }

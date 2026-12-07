@@ -84,7 +84,7 @@ impl SiloedLockReleaseTokenPoolContract {
     // Initialization
     // ------------------------------------------------------------------
 
-    pub fn initialize(
+    pub fn __constructor(
         env: Env,
         owner: Address,
         token: Address,
@@ -93,7 +93,6 @@ impl SiloedLockReleaseTokenPoolContract {
         ramp_registry: Address,
         rmn_proxy: Address,
     ) -> Result<(), CCIPError> {
-        <Self as Initializable>::require_not_initialized(&env)?;
         <Self as Initializable>::init(&env)?;
         <Self as Ownable>::init_owner(&env, &owner)?;
         <Self as BaseTokenPool>::init_pool(&env, &token, token_decimals)?;
@@ -104,9 +103,8 @@ impl SiloedLockReleaseTokenPoolContract {
         // setter). The pool consults it directly for curse checks in
         // `lock_or_burn` / `release_or_mint` (NOT via `Router.get_config()`, which
         // would re-enter the Router during `ccip_send`). Soroban has no
-        // `immutable` keyword, so immutability is enforced by `initialize` being
-        // one-shot (`require_not_initialized`) and there being no `set_rmn_proxy`
-        // entrypoint.
+        // `immutable` keyword, so immutability is enforced by setting it only in
+        // the constructor and there being no `set_rmn_proxy` entrypoint.
         <Self as BaseTokenPool>::set_rmn_proxy(&env, &rmn_proxy);
         Ok(())
     }
@@ -452,7 +450,7 @@ impl SiloedLockReleaseTokenPoolContract {
     }
 
     /// Get the RMN proxy address the pool consults for curse checks (EVM
-    /// `TokenPool.getRmnProxy`). Set once at `initialize` and immutable thereafter
+    /// `TokenPool.getRmnProxy`). Set once in the constructor and immutable thereafter
     /// (mirrors EVM `immutable i_rmnProxy`).
     pub fn get_rmn_proxy(env: Env) -> Option<Address> {
         <Self as BaseTokenPool>::get_rmn_proxy(&env)

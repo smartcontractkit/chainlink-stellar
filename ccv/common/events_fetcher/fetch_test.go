@@ -18,7 +18,13 @@ import (
 
 const testContractID = "CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526"
 
-var testFilters = []protocolrpc.EventFilter{eventsfetcher.ContractTopicFilter(testContractID, "topic")}
+var testFilters = func() []protocolrpc.EventFilter {
+	f, err := eventsfetcher.ContractTopicFilter(testContractID, "topic")
+	if err != nil {
+		panic(err)
+	}
+	return []protocolrpc.EventFilter{f}
+}()
 
 func fetch(t *testing.T, f *eventsfetchertest.FakeRPC, from, to uint32, o eventsfetcher.Options) (eventsfetcher.Result, error) {
 	t.Helper()

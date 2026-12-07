@@ -2,6 +2,7 @@ package sequences
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 
 	cldfchain "github.com/smartcontractkit/chainlink-deployments-framework/chain"
@@ -12,6 +13,7 @@ import (
 	mcmstypes "github.com/smartcontractkit/mcms/types"
 
 	"github.com/smartcontractkit/chainlink-ccip/deployment/deploy"
+	"github.com/smartcontractkit/chainlink-ccip/deployment/utils"
 	seqcore "github.com/smartcontractkit/chainlink-ccip/deployment/utils/sequences"
 
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
@@ -39,140 +41,216 @@ func timelockMinDelay(in deploy.MCMSDeploymentConfigPerChainWithAddress) (uint64
 	return in.TimelockMinDelay.Uint64(), nil
 }
 
-// DeployStellarMCMS deploys three role-specific Soroban MCMS instances (proposer, canceller,
-// bypasser) plus one self-administered RBACTimelock. Each MCMS gets an independent signer config,
-// its own deterministic salt/address, an immutable instance label, and is owned by the timelock
-// from initialization (no deployer ownership ever exists). Timelock roles follow the matrix:
-// proposer MCMS holds PROPOSER and CANCELLER, canceller MCMS holds CANCELLER
-// bypasser MCMS holds BYPASSER; execution is permissionless. Reruns are idempotent:
-// an already-deployed role instance is left untouched (config changes go through governance).
+// DeployStellarMCMS creates three role-specific Soroban MCMS instances (proposer, canceller,
+// bypasser) plus one self-administered RBACTimelock, each through its constructor. Each MCMS gets
+// an independent signer config, its own deterministic salt/address, an immutable instance label,
+// and the timelock as owner from creation (no deployer ownership ever exists). Timelock roles
+// follow the matrix: proposer MCMS holds PROPOSER and CANCELLER, canceller MCMS holds CANCELLER,
+// bypasser MCMS holds BYPASSER; execution is permissionless. Reruns are idempotent: a live
+// ref-backed instance is left untouched (config changes go through governance).
 var DeployStellarMCMS = cldfops.NewSequence(
 	"stellar-deploy-mcms",
-	deploy.MCMSVersion,
+	SequenceVersion,
 	"Deploy three role-specific Soroban MCMS instances and a self-administered RBACTimelock",
 	func(b cldfops.Bundle, chains cldfchain.BlockChains, in deploy.MCMSDeploymentConfigPerChainWithAddress) (seqcore.OnChainOutput, error) {
 		ch, ok := chains.StellarChains()[in.ChainSelector]
 		if !ok {
 			return seqcore.OnChainOutput{}, fmt.Errorf("stellar chain %d not found in environment", in.ChainSelector)
 		}
-		qual := mcmsutil.QualifierStr(in.Qualifier)
-		label := mcmsutil.QualifierStr(in.Label)
-
 		dep, err := stellarDeployerFromChain(ch, stellardeployment.WithLogger(b.Logger))
 		if err != nil {
 			return seqcore.OnChainOutput{}, err
 		}
-		deps := stellardeps.FromDeployer(dep)
-
-		roleConfig := map[mcmsutil.MCMSRole]mcmstypes.Config{
-			mcmsutil.RoleProposer:  in.Proposer,
-			mcmsutil.RoleCanceller: in.Canceller,
-			mcmsutil.RoleBypasser:  in.Bypasser,
+		deps := ComponentDeps{
+			StellarDeps:       stellardeps.FromDeployer(dep),
+			NetworkPassphrase: ch.NetworkPassphrase,
+			DeployerAddress:   dep.SignerAddress(),
+			Ledger:            dep,
 		}
-
-		// Resolve or deploy each role instance. `fresh` marks the ones that still need initialize.
-		addrs := map[mcmsutil.MCMSRole]string{}
-		fresh := map[mcmsutil.MCMSRole]bool{}
-		var mcmsWasm string
-		for _, role := range mcmsutil.AllMCMSRoles {
-			existing, found, err := mcmsutil.FindExistingStellarMCMSByRole(in.ExistingAddresses, in.ChainSelector, qual, role)
-			if err != nil {
-				return seqcore.OnChainOutput{}, err
-			}
-			if found {
-				addrs[role] = existing
-				continue
-			}
-			if mcmsWasm == "" {
-				if mcmsWasm, err = mcmsutil.ResolveMCMSWasmPath(); err != nil {
-					return seqcore.OnChainOutput{}, err
-				}
-			}
-			salt := mcmsutil.MCMSRoleDeploySalt(in.ChainSelector, qual, label, role)
-			depOut, err := cldfops.ExecuteOperation(b, mcmsops.Deploy, deps, stellarops.DeployInput{WasmPath: mcmsWasm, Salt: salt})
-			if err != nil {
-				return seqcore.OnChainOutput{}, fmt.Errorf("mcms deploy (%s): %w", role, err)
-			}
-			addrs[role] = depOut.Output.ContractID
-			fresh[role] = true
-		}
-
-		// Resolve or deploy the timelock.
-		tlID, haveTL := mcmsutil.FindExistingStellarTimelock(in.ExistingAddresses, in.ChainSelector, qual)
-		if !haveTL {
-			tlWasm, err := mcmsutil.ResolveTimelockWasmPath()
-			if err != nil {
-				return seqcore.OnChainOutput{}, err
-			}
-			tlSalt := mcmsutil.TimelockDeploySalt(in.ChainSelector, qual, label)
-			tlOut, err := cldfops.ExecuteOperation(b, timelockops.Deploy, deps, stellarops.DeployInput{WasmPath: tlWasm, Salt: tlSalt})
-			if err != nil {
-				return seqcore.OnChainOutput{}, fmt.Errorf("timelock deploy: %w", err)
-			}
-			tlID = tlOut.Output.ContractID
-
-			minDelay, err := timelockMinDelay(in)
-			if err != nil {
-				return seqcore.OnChainOutput{}, err
-			}
-			// proposer also holds CANCELLER, same as EVM; execution is permissionless.
-			_, err = cldfops.ExecuteOperation(b, timelockops.Initialize, deps, timelockops.InitializeInput{
-				ContractID: tlID,
-				MinDelay:   minDelay,
-				Proposers:  []string{addrs[mcmsutil.RoleProposer]},
-				Cancellers: []string{addrs[mcmsutil.RoleProposer], addrs[mcmsutil.RoleCanceller]},
-				Bypassers:  []string{addrs[mcmsutil.RoleBypasser]},
-			})
-			if err != nil {
-				return seqcore.OnChainOutput{}, fmt.Errorf("timelock initialize: %w", err)
-			}
-		}
-
-		// Initialize freshly deployed instances: owner is the timelock, so no deployer ownership
-		// ever exists and config changes must go through governance thereafter.
-		chainNetID := mcmsutil.ChainNetworkID(ch.NetworkPassphrase)
-		for _, role := range mcmsutil.AllMCMSRoles {
-			if !fresh[role] {
-				continue
-			}
-			cfg := roleConfig[role]
-			signerAddrs, signerGroups, gq, gp, _, err := mcmsutil.ConfigToStellarSetConfig(&cfg, true)
-			if err != nil {
-				return seqcore.OnChainOutput{}, fmt.Errorf("mcms config (%s): %w", role, err)
-			}
-			_, err = cldfops.ExecuteOperation(b, mcmsops.Initialize, deps, mcmsops.InitializeInput{
-				ContractID:      addrs[role],
-				Owner:           tlID,
-				ChainNetworkID:  chainNetID,
-				SignerAddresses: signerAddrs,
-				SignerGroups:    signerGroups,
-				GroupQuorums:    gq,
-				GroupParents:    gp,
-				InstanceLabel:   role.InstanceLabel(),
-			})
-			if err != nil {
-				return seqcore.OnChainOutput{}, fmt.Errorf("mcms initialize (%s): %w", role, err)
-			}
-		}
-
-		refs := make([]datastore.AddressRef, 0, len(mcmsutil.AllMCMSRoles)+1)
-		for _, role := range mcmsutil.AllMCMSRoles {
-			ref, err := mcmsutil.StellarMCMSRoleDatastoreRef(in.ChainSelector, qual, role, addrs[role])
-			if err != nil {
-				return seqcore.OnChainOutput{}, err
-			}
-			refs = append(refs, ref)
-		}
-		refs = append(refs, mcmsutil.StellarTimelockDatastoreRef(in.ChainSelector, qual, tlID))
-		return seqcore.OnChainOutput{Addresses: refs}, nil
+		return deployStellarMCMS(b, deps, in, governanceWasm{
+			mcms:     mcmsutil.ResolveMCMSWasmPath,
+			timelock: mcmsutil.ResolveTimelockWasmPath,
+		})
 	},
 )
+
+// governanceWasm locates the MCMS and Timelock release Wasm; tests swap it.
+type governanceWasm struct {
+	mcms, timelock func() (string, error)
+}
+
+// governanceContract is one of the four governance contracts: its address
+// (a live ref or the salt's prediction) and the salt that creates it.
+type governanceContract struct {
+	id      string
+	salt    [32]byte
+	fromRef bool
+}
+
+// deployStellarMCMS resolves the MCMS and Timelock address cycle: each
+// contract is a live datastore ref or the ID its salt predicts, so every MCMS
+// is created owned by the Timelock and the Timelock with the MCMS roles,
+// neither waiting for the other. Created and adopted contracts are read back;
+// ref-backed ones only have to be live.
+func deployStellarMCMS(b cldfops.Bundle, deps ComponentDeps, in deploy.MCMSDeploymentConfigPerChainWithAddress, wasm governanceWasm) (seqcore.OnChainOutput, error) {
+	ctx := b.GetContext()
+	qual := mcmsutil.QualifierStr(in.Qualifier)
+	label := mcmsutil.QualifierStr(in.Label)
+
+	resolve := func(typ datastore.ContractType, existing string, found bool, salt [32]byte) (governanceContract, error) {
+		if found {
+			id, err := RequireLiveContractRef(ctx, deps.Ledger, datastore.AddressRef{Address: existing, Type: typ})
+			return governanceContract{id: id, fromRef: true}, err
+		}
+		id, err := stellardeployment.ComputeContractID(deps.NetworkPassphrase, deps.DeployerAddress, salt)
+		if err != nil {
+			return governanceContract{}, fmt.Errorf("predict %s contract ID: %w", typ, err)
+		}
+		return governanceContract{id: id, salt: salt}, nil
+	}
+
+	roles := map[mcmsutil.MCMSRole]governanceContract{}
+	for _, role := range mcmsutil.AllMCMSRoles {
+		typ, err := role.DatastoreType()
+		if err != nil {
+			return seqcore.OnChainOutput{}, err
+		}
+		existing, found, err := mcmsutil.FindExistingStellarMCMSByRole(in.ExistingAddresses, in.ChainSelector, qual, role)
+		if err != nil {
+			return seqcore.OnChainOutput{}, err
+		}
+		if roles[role], err = resolve(typ, existing, found, mcmsutil.MCMSRoleDeploySalt(in.ChainSelector, qual, label, role)); err != nil {
+			return seqcore.OnChainOutput{}, err
+		}
+	}
+	existingTL, foundTL := mcmsutil.FindExistingStellarTimelock(in.ExistingAddresses, in.ChainSelector, qual)
+	tl, err := resolve(datastore.ContractType(utils.RBACTimelock), existingTL, foundTL, mcmsutil.TimelockDeploySalt(in.ChainSelector, qual, label))
+	if err != nil {
+		return seqcore.OnChainOutput{}, err
+	}
+
+	// Encode every constructor before creating anything, so a bad signer config fails with no transaction.
+	chainNetID := mcmsutil.ChainNetworkID(deps.NetworkPassphrase)
+	wants := map[mcmsutil.MCMSRole]mcmsops.ConstructorInput{}
+	for _, role := range mcmsutil.AllMCMSRoles {
+		if roles[role].fromRef {
+			continue
+		}
+		cfg := mcmsRoleConfig(in, role)
+		if err := cfg.Validate(); err != nil {
+			return seqcore.OnChainOutput{}, fmt.Errorf("mcms config (%s): %w", role, err)
+		}
+		signerAddrs, signerGroups, gq, gp, _, err := mcmsutil.ConfigToStellarSetConfig(&cfg, true)
+		if err != nil {
+			return seqcore.OnChainOutput{}, fmt.Errorf("mcms config (%s): %w", role, err)
+		}
+		wants[role] = mcmsops.ConstructorInput{
+			Owner:           tl.id,
+			ChainNetworkID:  chainNetID,
+			SignerAddresses: signerAddrs,
+			SignerGroups:    signerGroups,
+			GroupQuorums:    gq,
+			GroupParents:    gp,
+			InstanceLabel:   role.InstanceLabel(),
+		}
+	}
+	for _, role := range mcmsutil.AllMCMSRoles {
+		want, ok := wants[role]
+		if !ok {
+			continue
+		}
+		ctorArgs, err := mcmsops.ConstructorArgs(want)
+		if err != nil {
+			return seqcore.OnChainOutput{}, fmt.Errorf("encode mcms constructor args (%s): %w", role, err)
+		}
+		if err := createGovernanceContract(b, deps, mcmsops.Deploy, mcmsops.ContractType, roles[role], wasm.mcms, ctorArgs, in.ChainSelector,
+			func(id string) error { return mcmsops.VerifyConstructed(ctx, deps.Invoker, id, want) }); err != nil {
+			return seqcore.OnChainOutput{}, fmt.Errorf("mcms (%s): %w", role, err)
+		}
+	}
+
+	if !tl.fromRef {
+		minDelay, err := timelockMinDelay(in)
+		if err != nil {
+			return seqcore.OnChainOutput{}, err
+		}
+		proposer, canceller, bypasser := roles[mcmsutil.RoleProposer].id, roles[mcmsutil.RoleCanceller].id, roles[mcmsutil.RoleBypasser].id
+		// proposer also holds CANCELLER, same as EVM; execution is permissionless.
+		want := timelockops.ConstructorInput{
+			MinDelay:   minDelay,
+			Proposers:  []string{proposer},
+			Cancellers: []string{proposer, canceller},
+			Bypassers:  []string{bypasser},
+		}
+		ctorArgs, err := timelockops.ConstructorArgs(want)
+		if err != nil {
+			return seqcore.OnChainOutput{}, fmt.Errorf("encode timelock constructor args: %w", err)
+		}
+		if err := createGovernanceContract(b, deps, timelockops.Deploy, timelockops.ContractType, tl, wasm.timelock, ctorArgs, in.ChainSelector,
+			func(id string) error { return timelockops.VerifyConstructed(ctx, deps.Invoker, id, want) }); err != nil {
+			return seqcore.OnChainOutput{}, fmt.Errorf("timelock: %w", err)
+		}
+	}
+
+	refs := make([]datastore.AddressRef, 0, len(mcmsutil.AllMCMSRoles)+1)
+	for _, role := range mcmsutil.AllMCMSRoles {
+		ref, err := mcmsutil.StellarMCMSRoleDatastoreRef(in.ChainSelector, qual, role, roles[role].id)
+		if err != nil {
+			return seqcore.OnChainOutput{}, err
+		}
+		refs = append(refs, ref)
+	}
+	refs = append(refs, mcmsutil.StellarTimelockDatastoreRef(in.ChainSelector, qual, tl.id))
+	return seqcore.OnChainOutput{Addresses: refs}, nil
+}
+
+func mcmsRoleConfig(in deploy.MCMSDeploymentConfigPerChainWithAddress, role mcmsutil.MCMSRole) mcmstypes.Config {
+	switch role {
+	case mcmsutil.RoleCanceller:
+		return in.Canceller
+	case mcmsutil.RoleBypasser:
+		return in.Bypasser
+	default:
+		return in.Proposer
+	}
+}
+
+// createGovernanceContract creates or adopts c at its predicted ID and reads
+// back its constructor state.
+func createGovernanceContract(
+	b cldfops.Bundle,
+	deps ComponentDeps,
+	deployOp *cldfops.Operation[stellarops.DeployInput, stellarops.DeployOutput, stellardeps.StellarDeps],
+	typeName string,
+	c governanceContract,
+	resolveWasm func() (string, error),
+	ctorArgs []xdr.ScVal,
+	chainSelector uint64,
+	verify func(contractID string) error,
+) error {
+	wasmPath, err := resolveWasm()
+	if err != nil {
+		return err
+	}
+	got, err := createOrAdoptAtSalt(b.GetContext(), b, deps, deployOp, typeName, c.salt, wasmPath, ctorArgs,
+		componentIdempotencyKey(chainSelector, hex.EncodeToString(c.salt[:])))
+	if err != nil {
+		return err
+	}
+	if got.ID != c.id {
+		return fmt.Errorf("%s landed at %s, but the address cycle used %s", typeName, got.ID, c.id)
+	}
+	if err := verify(got.ID); err != nil {
+		return fmt.Errorf("%s contract %s constructor state: %w", typeName, got.ID, err)
+	}
+	return nil
+}
 
 // FinalizeStellarDeployMCMS verifies the post-deployment authority invariants and fails the
 // deployment if any residual deployer authority remains or the timelock does not own each MCMS.
 var FinalizeStellarDeployMCMS = cldfops.NewSequence(
 	"stellar-finalize-deploy-mcms",
-	deploy.MCMSVersion,
+	SequenceVersion,
 	"Verify no residual deployer authority and timelock ownership of each MCMS after deploy",
 	func(b cldfops.Bundle, chains cldfchain.BlockChains, in deploy.MCMSDeploymentConfigPerChainWithAddress) (seqcore.OnChainOutput, error) {
 		ch, ok := chains.StellarChains()[in.ChainSelector]

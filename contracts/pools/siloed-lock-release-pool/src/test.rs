@@ -4,7 +4,7 @@ extern crate std;
 
 use soroban_sdk::{
     symbol_short, testutils::Address as _, testutils::Events as _, token, vec, Address, Bytes,
-    BytesN, Env, Map, Symbol, TryFromVal, TryIntoVal, Val, Vec,
+    BytesN, Env, IntoVal, Map, Symbol, TryFromVal, TryIntoVal, Val, Vec,
 };
 
 use crate::{
@@ -26,9 +26,9 @@ use pools_advanced_pool_hooks::{
     AdvancedPoolHooksContract, AdvancedPoolHooksContractClient, CCVConfigArg,
 };
 use pools_token_lock_box::{TokenLockBox, TokenLockBoxClient};
-use rmn_proxy::{RmnProxyContract, RmnProxyContractClient};
-use rmn_remote::{RmnRemoteContract, RmnRemoteContractClient};
-use router::{RouterContract, RouterContractClient};
+use rmn_proxy::RmnProxyContract;
+use rmn_remote::RmnRemoteContract;
+use router::RouterContract;
 
 /// Invokes `release_or_mint` with `caller = self` so `caller.require_auth()` succeeds.
 mod inbound_release_stub {
@@ -253,23 +253,17 @@ struct TestEnv<'a> {
 }
 
 /// Register real Router + RMN proxy + RMN remote contracts and wire them, returning
-/// the Router address (to pass to the pool's `initialize`). Mirrors the onramp test
+/// the Router address (to pass to the pool constructor). Mirrors the onramp test
 /// wiring; the RMN starts uncursed so happy-path pool operations are unaffected.
 /// (M-6: the pool resolves the RMN via `Router.get_config()` at lock_or_burn /
 /// release_or_mint time, so tests must stand up a real Router + RMN behind the
-/// address passed to `initialize`.)
+/// address passed to the constructor.)
 fn setup_router_with_rmn(env: &Env, owner: &Address) -> (Address, Address) {
-    let rmn_remote_id = env.register(RmnRemoteContract, ());
-    let rmn_remote_client = RmnRemoteContractClient::new(env, &rmn_remote_id);
-    rmn_remote_client.initialize(owner, &Vec::new(env));
+    let rmn_remote_id = env.register(RmnRemoteContract, (owner, &Vec::<Address>::new(env)));
 
-    let rmn_proxy_id = env.register(RmnProxyContract, ());
-    let rmn_proxy_client = RmnProxyContractClient::new(env, &rmn_proxy_id);
-    rmn_proxy_client.initialize(owner, &rmn_remote_id);
+    let rmn_proxy_id = env.register(RmnProxyContract, (owner, &rmn_remote_id));
 
-    let router_id = env.register(RouterContract, ());
-    let router_client = RouterContractClient::new(env, &router_id);
-    router_client.initialize(owner, &rmn_proxy_id);
+    let router_id = env.register(RouterContract, (owner, &rmn_proxy_id));
 
     (router_id, rmn_proxy_id)
 }
@@ -285,30 +279,30 @@ fn setup() -> TestEnv<'static> {
     let sac = token::StellarAssetClient::new(&env, &token_addr);
     let tc = token::Client::new(&env, &token_addr);
 
-    let lockbox_id = env.register(TokenLockBox, ());
+    let lockbox_id = env.register(TokenLockBox, (&owner, &token_addr));
     let lockbox_client = TokenLockBoxClient::new(&env, &lockbox_id);
-    lockbox_client.initialize(&owner, &token_addr);
 
-    let registry_id = env.register(RampRegistryContract, ());
+    let registry_id = env.register(RampRegistryContract, (&owner,));
     let registry_client = RampRegistryContractClient::new(&env, &registry_id);
-    registry_client.initialize(&owner);
     let auth_onramp = Address::generate(&env);
     register_onramp_for_chain(&env, &registry_client, REMOTE_CHAIN, &auth_onramp);
 
     let stub_id = env.register(inbound_release_stub::PoolInboundReleaseStub, ());
     let stub_client = inbound_release_stub::PoolInboundReleaseStubClient::new(&env, &stub_id);
 
-    let pool_id = env.register(SiloedLockReleaseTokenPoolContract, ());
-    let pool_client = SiloedLockReleaseTokenPoolContractClient::new(&env, &pool_id);
     let (router, rmn_proxy) = setup_router_with_rmn(&env, &owner);
-    pool_client.initialize(
-        &owner,
-        &token_addr,
-        &7,
-        &router,
-        &registry_client.address,
-        &rmn_proxy,
+    let pool_id = env.register(
+        SiloedLockReleaseTokenPoolContract,
+        (
+            &owner,
+            &token_addr,
+            &7u32,
+            &router,
+            &registry_client.address,
+            &rmn_proxy,
+        ),
     );
+    let pool_client = SiloedLockReleaseTokenPoolContractClient::new(&env, &pool_id);
 
     lockbox_client.add_allowed_callers(&vec![&env, pool_client.address.clone()]);
     add_chain(&env, &pool_client, REMOTE_CHAIN);
@@ -361,17 +355,14 @@ fn setup_multi_lockbox() -> MultiLockboxEnv<'static> {
     let sac = token::StellarAssetClient::new(&env, &token_addr);
     let tc = token::Client::new(&env, &token_addr);
 
-    let shared_id = env.register(TokenLockBox, ());
+    let shared_id = env.register(TokenLockBox, (&owner, &token_addr));
     let shared_lockbox = TokenLockBoxClient::new(&env, &shared_id);
-    shared_lockbox.initialize(&owner, &token_addr);
 
-    let siloed_id = env.register(TokenLockBox, ());
+    let siloed_id = env.register(TokenLockBox, (&owner, &token_addr));
     let siloed_lockbox = TokenLockBoxClient::new(&env, &siloed_id);
-    siloed_lockbox.initialize(&owner, &token_addr);
 
-    let registry_id = env.register(RampRegistryContract, ());
+    let registry_id = env.register(RampRegistryContract, (&owner,));
     let registry_client = RampRegistryContractClient::new(&env, &registry_id);
-    registry_client.initialize(&owner);
     let auth_onramp = Address::generate(&env);
     register_onramp_for_chain(&env, &registry_client, REMOTE_CHAIN, &auth_onramp);
     register_onramp_for_chain(&env, &registry_client, SILOED_CHAIN, &auth_onramp);
@@ -379,17 +370,19 @@ fn setup_multi_lockbox() -> MultiLockboxEnv<'static> {
     let stub_id = env.register(inbound_release_stub::PoolInboundReleaseStub, ());
     let stub_client = inbound_release_stub::PoolInboundReleaseStubClient::new(&env, &stub_id);
 
-    let pool_id = env.register(SiloedLockReleaseTokenPoolContract, ());
-    let pool_client = SiloedLockReleaseTokenPoolContractClient::new(&env, &pool_id);
     let (router, rmn_proxy) = setup_router_with_rmn(&env, &owner);
-    pool_client.initialize(
-        &owner,
-        &token_addr,
-        &7,
-        &router,
-        &registry_client.address,
-        &rmn_proxy,
+    let pool_id = env.register(
+        SiloedLockReleaseTokenPoolContract,
+        (
+            &owner,
+            &token_addr,
+            &7u32,
+            &router,
+            &registry_client.address,
+            &rmn_proxy,
+        ),
     );
+    let pool_client = SiloedLockReleaseTokenPoolContractClient::new(&env, &pool_id);
 
     shared_lockbox.add_allowed_callers(&vec![&env, pool_client.address.clone()]);
     siloed_lockbox.add_allowed_callers(&vec![&env, pool_client.address.clone()]);
@@ -581,23 +574,24 @@ fn unconfigured_lockbox_rejects_lock() {
     let token_contract = env.register_stellar_asset_contract_v2(token_admin.clone());
     let token_addr = token_contract.address();
 
-    let registry_id = env.register(RampRegistryContract, ());
+    let registry_id = env.register(RampRegistryContract, (&owner,));
     let registry_client = RampRegistryContractClient::new(&env, &registry_id);
-    registry_client.initialize(&owner);
     let auth_onramp = Address::generate(&env);
     register_onramp_for_chain(&env, &registry_client, REMOTE_CHAIN, &auth_onramp);
 
-    let pool_id = env.register(SiloedLockReleaseTokenPoolContract, ());
-    let pool_client = SiloedLockReleaseTokenPoolContractClient::new(&env, &pool_id);
     let (router, rmn_proxy) = setup_router_with_rmn(&env, &owner);
-    pool_client.initialize(
-        &owner,
-        &token_addr,
-        &7,
-        &router,
-        &registry_client.address,
-        &rmn_proxy,
+    let pool_id = env.register(
+        SiloedLockReleaseTokenPoolContract,
+        (
+            &owner,
+            &token_addr,
+            &7u32,
+            &router,
+            &registry_client.address,
+            &rmn_proxy,
+        ),
     );
+    let pool_client = SiloedLockReleaseTokenPoolContractClient::new(&env, &pool_id);
 
     let remote_pool = Bytes::from_slice(&env, &[0xaa; 32]);
     let remote_token = Bytes::from_slice(&env, &[0xbb; 32]);
@@ -685,6 +679,86 @@ fn constructor_sets_token_and_version() {
     assert_eq!(version, expected);
 }
 
+#[test]
+fn test_constructor_sets_every_field() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let owner = Address::generate(&env);
+    let token_addr = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    let registry_id = env.register(RampRegistryContract, (&owner,));
+    let (router, rmn_proxy) = setup_router_with_rmn(&env, &owner);
+    let pool_id = env.register(
+        SiloedLockReleaseTokenPoolContract,
+        (
+            &owner,
+            &token_addr,
+            &7u32,
+            &router,
+            &registry_id,
+            &rmn_proxy,
+        ),
+    );
+    let pool_client = SiloedLockReleaseTokenPoolContractClient::new(&env, &pool_id);
+
+    assert_eq!(pool_client.owner(), Some(owner));
+    assert_eq!(pool_client.get_token(), token_addr);
+    assert_eq!(pool_client.get_token_decimals(), 7);
+    assert_eq!(pool_client.get_router(), Some(router));
+    assert_eq!(pool_client.get_ramp_registry(), Some(registry_id));
+    assert_eq!(pool_client.get_rmn_proxy(), Some(rmn_proxy));
+}
+
+#[test]
+fn test_initialize_is_not_exported() {
+    let t = setup();
+    let args = vec![
+        &t.env,
+        t.owner.to_val(),
+        t.token_addr.to_val(),
+        7u32.into_val(&t.env),
+        Address::generate(&t.env).to_val(),
+        t.registry_client.address.to_val(),
+        Address::generate(&t.env).to_val(),
+    ];
+    let res = t.env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &t.pool_client.address,
+        &Symbol::new(&t.env, "initialize"),
+        args.clone(),
+    );
+    let missing = t.env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &t.pool_client.address,
+        &Symbol::new(&t.env, "no_such_function"),
+        args,
+    );
+    assert_eq!(res, missing, "initialize must fail as a missing function");
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #309)")] // InvalidPoolTokenDecimals
+fn test_constructor_rejects_decimals_above_uint8() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let owner = Address::generate(&env);
+    let token_addr = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    env.register(
+        SiloedLockReleaseTokenPoolContract,
+        (
+            &owner,
+            &token_addr,
+            &256u32,
+            &Address::generate(&env),
+            &Address::generate(&env),
+            &Address::generate(&env),
+        ),
+    );
+}
+
 // ================================================================
 // configureLockBoxes error paths
 // ================================================================
@@ -704,16 +778,24 @@ fn configure_lockboxes_rejects_wrong_token() {
     let other_contract = env.register_stellar_asset_contract_v2(other_admin.clone());
     let other_token = other_contract.address();
 
-    let lockbox_id = env.register(TokenLockBox, ());
+    let lockbox_id = env.register(TokenLockBox, (&owner, &other_token));
     let lockbox_client = TokenLockBoxClient::new(&env, &lockbox_id);
-    lockbox_client.initialize(&owner, &other_token);
 
     let router = Address::generate(&env);
     let ramp_registry = Address::generate(&env);
     let rmn_proxy = Address::generate(&env);
-    let pool_id = env.register(SiloedLockReleaseTokenPoolContract, ());
+    let pool_id = env.register(
+        SiloedLockReleaseTokenPoolContract,
+        (
+            &owner,
+            &pool_token,
+            &7u32,
+            &router,
+            &ramp_registry,
+            &rmn_proxy,
+        ),
+    );
     let pool_client = SiloedLockReleaseTokenPoolContractClient::new(&env, &pool_id);
-    pool_client.initialize(&owner, &pool_token, &7, &router, &ramp_registry, &rmn_proxy);
     add_chain(&env, &pool_client, REMOTE_CHAIN);
 
     let r = pool_client.try_configure_lock_boxes(&vec![
@@ -1549,16 +1631,18 @@ fn get_required_ccvs_real_advanced_pool_hooks() {
     // exactly the issuer's CCV set and the `include_defaults = false` flag.
     let t = setup();
 
-    let hooks_id = t.env.register(AdvancedPoolHooksContract, ());
-    let hooks_client = AdvancedPoolHooksContractClient::new(&t.env, &hooks_id);
     let hooks_owner = Address::generate(&t.env);
-    hooks_client.initialize(
-        &hooks_owner,
-        &Vec::new(&t.env),
-        &0i128,
-        &Vec::new(&t.env),
-        &None,
+    let hooks_id = t.env.register(
+        AdvancedPoolHooksContract,
+        (
+            &hooks_owner,
+            &Vec::<Address>::new(&t.env),
+            &0i128,
+            &Vec::<Address>::new(&t.env),
+            &None::<Address>,
+        ),
     );
+    let hooks_client = AdvancedPoolHooksContractClient::new(&t.env, &hooks_id);
 
     t.pool_client.set_advanced_pool_hooks(&hooks_id.clone());
 
@@ -1743,22 +1827,23 @@ fn upgraded_event_hash(env: &Env, contract: &Address) -> BytesN<32> {
     panic!("expected Upgraded event with new_wasm_hash from contract");
 }
 
-/// Minimal initialized pool: `initialize` only stores its address args (it does
-/// not call into the token/router/ramp/registry/rmn at init), so dummy
+/// Minimal constructed pool: the constructor only stores its address args (it
+/// does not call into the token/router/ramp/registry/rmn), so dummy
 /// `Address::generate` values suffice for an upgrade test.
 fn setup_pool_for_upgrade(env: &Env) -> SiloedLockReleaseTokenPoolContractClient<'static> {
-    let contract_id = env.register(SiloedLockReleaseTokenPoolContract, ());
-    let client = SiloedLockReleaseTokenPoolContractClient::new(env, &contract_id);
     let owner = Address::generate(env);
-    client.initialize(
-        &owner,
-        &Address::generate(env),
-        &18,
-        &Address::generate(env),
-        &Address::generate(env),
-        &Address::generate(env),
+    let contract_id = env.register(
+        SiloedLockReleaseTokenPoolContract,
+        (
+            &owner,
+            &Address::generate(env),
+            &18u32,
+            &Address::generate(env),
+            &Address::generate(env),
+            &Address::generate(env),
+        ),
     );
-    client
+    SiloedLockReleaseTokenPoolContractClient::new(env, &contract_id)
 }
 
 #[test]
@@ -1796,9 +1881,8 @@ fn test_upgrade_by_owner_swaps_executable_and_emits_event() {
 fn test_upgrade_by_non_owner_rejected() {
     let env = Env::default();
     // No `mock_all_auths`: nobody is authorized, so `require_owner` ->
-    // `owner.require_auth()` fails. `initialize` needs no auth (it only stores
-    // its args + guards against double-init), so the contract is set up with
-    // the owner stored.
+    // `owner.require_auth()` fails. The constructor needs no auth, so the
+    // contract is still created with the owner stored.
     let client = setup_pool_for_upgrade(&env);
 
     let hash = env.deployer().upload_contract_wasm(UPGRADE_TARGET_WASM);

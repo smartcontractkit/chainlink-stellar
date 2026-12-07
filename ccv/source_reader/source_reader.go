@@ -142,8 +142,11 @@ func (s *SourceReader) FetchMessageSentEvents(ctx context.Context, fromBlock, to
 		return []protocol.MessageSentEvent{}, nil
 	}
 
-	filters := []protocolrpc.EventFilter{eventsfetcher.ContractTopicFilter(s.ccipOnrampAddress, s.ccipMessageSentTopic)}
-	res, err := eventsfetcher.FetchRange(ctx, s.client, filters, fromLedger, toLedger, eventsfetcher.Options{})
+	filter, err := eventsfetcher.ContractTopicFilter(s.ccipOnrampAddress, s.ccipMessageSentTopic)
+	if err != nil {
+		return nil, fmt.Errorf("build CCIPMessageSent filter: %w", err)
+	}
+	res, err := eventsfetcher.FetchRange(ctx, s.client, []protocolrpc.EventFilter{filter}, fromLedger, toLedger, eventsfetcher.Options{})
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch CCIPMessageSent events: %w", err)
 	}

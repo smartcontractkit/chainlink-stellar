@@ -62,10 +62,9 @@ impl TokenLockBox {
         <Self as Ownable>::accept_ownership(&env)
     }
 
-    /// One-time setup. `owner` governs the allowlist; `token` is the single
+    /// Constructor. `owner` governs the allowlist; `token` is the single
     /// asset this lockbox holds (EVM `i_token`).
-    pub fn initialize(env: Env, owner: Address, token: Address) -> Result<(), CCIPError> {
-        <Self as Initializable>::require_not_initialized(&env)?;
+    pub fn __constructor(env: Env, owner: Address, token: Address) -> Result<(), CCIPError> {
         <Self as Initializable>::init(&env)?;
         <Self as Ownable>::init_owner(&env, &owner)?;
         env.storage().instance().set(&TOKEN, &token);

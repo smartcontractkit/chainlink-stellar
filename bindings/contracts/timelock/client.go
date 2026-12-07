@@ -31,6 +31,28 @@ func (c *TimelockClient) ContractID() string {
 	return c.contractID
 }
 
+// ConstructorArgs encodes the Timelock __constructor arguments in spec order.
+func ConstructorArgs(minDelay uint64, proposers []string, cancellers []string, bypassers []string) ([]xdr.ScVal, error) {
+	proposersVal, err := scval.CheckedAddressSliceToScVal(proposers)
+	if err != nil {
+		return nil, fmt.Errorf("encode constructor arg proposers: %w", err)
+	}
+	cancellersVal, err := scval.CheckedAddressSliceToScVal(cancellers)
+	if err != nil {
+		return nil, fmt.Errorf("encode constructor arg cancellers: %w", err)
+	}
+	bypassersVal, err := scval.CheckedAddressSliceToScVal(bypassers)
+	if err != nil {
+		return nil, fmt.Errorf("encode constructor arg bypassers: %w", err)
+	}
+	return []xdr.ScVal{
+		scval.Uint64ToScVal(minDelay),
+		proposersVal,
+		cancellersVal,
+		bypassersVal,
+	}, nil
+}
+
 // Cancel calls the cancel function on the contract.
 func (c *TimelockClient) Cancel(ctx context.Context, caller string, id [32]byte) error {
 	args := []xdr.ScVal{
@@ -97,24 +119,6 @@ func (c *TimelockClient) GrantRole(ctx context.Context, caller string, role stri
 	result, err := c.invoker.InvokeContract(ctx, c.contractID, "grant_role", args)
 	if err != nil {
 		return fmt.Errorf("failed to call grant_role: %w", err)
-	}
-
-	_ = result // void return
-	return nil
-}
-
-// Initialize calls the initialize function on the contract.
-func (c *TimelockClient) Initialize(ctx context.Context, minDelay uint64, proposers []string, cancellers []string, bypassers []string) error {
-	args := []xdr.ScVal{
-		scval.Uint64ToScVal(minDelay),
-		scval.AddressSliceToScVal(proposers),
-		scval.AddressSliceToScVal(cancellers),
-		scval.AddressSliceToScVal(bypassers),
-	}
-
-	result, err := c.invoker.InvokeContract(ctx, c.contractID, "initialize", args)
-	if err != nil {
-		return fmt.Errorf("failed to call initialize: %w", err)
 	}
 
 	_ = result // void return

@@ -44,14 +44,14 @@ pub trait LinkTokenInterface {
     fn set_admin(env: soroban_sdk::Env, new_admin: soroban_sdk::Address);
     fn add_minter(env: soroban_sdk::Env, minter: soroban_sdk::Address) -> Result<(), LinkError>;
     fn authorized(env: soroban_sdk::Env, id: soroban_sdk::Address) -> bool;
-    fn initialize(
+    fn get_minters(env: soroban_sdk::Env) -> soroban_sdk::Vec<soroban_sdk::Address>;
+    fn __constructor(
         env: soroban_sdk::Env,
         admin: soroban_sdk::Address,
         name: soroban_sdk::String,
         symbol: soroban_sdk::String,
         decimals: u32,
-    ) -> Result<(), LinkError>;
-    fn get_minters(env: soroban_sdk::Env) -> soroban_sdk::Vec<soroban_sdk::Address>;
+    );
     fn remove_minter(env: soroban_sdk::Env, minter: soroban_sdk::Address) -> Result<(), LinkError>;
     fn transfer_from(
         env: soroban_sdk::Env,

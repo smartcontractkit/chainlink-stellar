@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math/big"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/crypto"
@@ -88,9 +89,8 @@ type fullStack struct {
 	TokenPoolClient          *tokenpoolbindings.TokenPoolClient
 	RampRegistryClient       *rampregistrybindings.RampRegistryClient
 
-	// LockReleasePoolClient exposes the lock-release-specific initialize (it
-	// takes the lockbox — EVM `i_lockBox` constructor parity) that the generic
-	// TokenPoolClient interface's initialize omits.
+	// LockReleasePoolClient exposes the lock-release-specific entrypoints
+	// that the generic TokenPoolClient interface omits.
 	LockReleasePoolClient *lockreleasepoolbindings.LockReleasePoolClient
 	LockBoxClient         *tokenlockboxbindings.TokenLockBoxClient
 
@@ -117,53 +117,57 @@ func deployFullStack(
 ) *fullStack {
 	t.Helper()
 
-	deploy := func(name, wasmFile string) string {
+	deploy := func(name, wasmFile string, ctorArgs []xdr.ScVal) string {
 		t.Helper()
-		salt := deployment.GenerateDeterministicSalt(deployerAddr, saltPrefix+"-"+name)
-		p := filepath.Join(projectRoot, "target", "wasm32v1-none", "release", wasmFile)
-		id, err := deployer.DeployContract(ctx, p, salt)
-		if err != nil {
-			t.Fatalf("deploy %s: %v", name, err)
-		}
-		return id
+		return deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, wasmFile, saltPrefix+"-"+name, ctorArgs)
 	}
 
 	s := &fullStack{}
 
-	s.RmnRemoteID = deploy("rmn-remote", "rmn_remote.wasm")
-	s.RmnProxyID = deploy("rmn-proxy", "rmn_proxy.wasm")
-	s.CcvID = deploy("ccv", "ccvs_committee_verifier.wasm")
-	s.VvrID = deploy("vvr", "ccvs_versioned_verifier_resolver.wasm")
-	s.RouterID = deploy("router", "router.wasm")
-	s.OfframpID = deploy("offramp", "offramp.wasm")
-	s.ReceiverID = deploy("ccip-recv", "ccip_receiver_example.wasm")
+	s.RmnRemoteID = deploy("rmn-remote", "rmn_remote.wasm",
+		mustCtor(t)(rmnremotebindings.ConstructorArgs(deployerAddr, nil)))
+	s.RmnProxyID = deploy("rmn-proxy", "rmn_proxy.wasm",
+		mustCtor(t)(rmnproxybindings.ConstructorArgs(deployerAddr, s.RmnRemoteID)))
+	mockFeeAgg := helpers.GenerateMockContractID(t, deployerAddr, saltPrefix+"-fee-agg")
+	s.CcvID = deploy("ccv", "ccvs_committee_verifier.wasm", mustCtor(t)(ccvsbindings.ConstructorArgs(
+		deployerAddr,
+		ccvsbindings.DynamicConfig{FeeAggregator: &mockFeeAgg},
+		[][]byte{},
+		s.RmnProxyID,
+		stellarutil.DefaultCommitteeVerifierVersionTag(),
+	)))
+	s.VvrID = deploy("vvr", "ccvs_versioned_verifier_resolver.wasm",
+		mustCtor(t)(vvrbindings.ConstructorArgs(deployerAddr, mockFeeAgg)))
+	s.RouterID = deploy("router", "router.wasm",
+		mustCtor(t)(routerbindings.ConstructorArgs(deployerAddr, s.RmnProxyID)))
 
 	s.RmnRemoteClient = rmnremotebindings.NewRmnRemoteClient(deployer, s.RmnRemoteID)
 	s.CcvClient = ccvsbindings.NewCommitteeVerifierClient(deployer, s.CcvID)
 	s.VvrClient = vvrbindings.NewVersionedVerifierResolverClient(deployer, s.VvrID)
 	s.RouterClient = routerbindings.NewRouterClient(deployer, s.RouterID)
+
+	var tokenAdminRegistryForOfframp string
+	if offrampUsesDeployedTokenAdminRegistry {
+		s.TokenAdminRegistryID = deployTokenAdminRegistry(ctx, t, projectRoot, deployer, deployerAddr, saltPrefix+"-token-admin-registry")
+		s.TokenAdminRegistryClient = tarbindings.NewTokenAdminRegistryClient(deployer, s.TokenAdminRegistryID)
+		tokenAdminRegistryForOfframp = s.TokenAdminRegistryID
+	} else {
+		tokenAdminRegistryForOfframp = helpers.GenerateMockContractID(t, deployerAddr, saltPrefix+"-token-admin")
+	}
+
+	s.OfframpID = deploy("offramp", "offramp.wasm", mustCtor(t)(offrampbindings.ConstructorArgs(deployerAddr,
+		offrampbindings.StaticConfig{
+			ChainSelector:      destChainSelector,
+			RmnProxy:           s.RmnProxyID,
+			TokenAdminRegistry: tokenAdminRegistryForOfframp,
+		})))
 	s.OfframpClient = offrampbindings.NewOffRampClient(deployer, s.OfframpID)
 
-	// 1. RMN Remote
-	if err := s.RmnRemoteClient.Initialize(ctx, deployerAddr, nil); err != nil {
-		t.Fatalf("RMN Remote Initialize: %v", err)
-	}
+	s.ReceiverID = deploy("ccip-recv", "ccip_receiver_example.wasm",
+		mustCtor(t)(cciprecv.ConstructorArgs(deployerAddr, s.RouterID)))
+	recvClient := cciprecv.NewExampleCcipReceiverClient(deployer, s.ReceiverID)
 
-	// 2. RMN Proxy
-	rmnProxyClient := rmnproxybindings.NewRmnProxyClient(deployer, s.RmnProxyID)
-	if err := rmnProxyClient.Initialize(ctx, deployerAddr, s.RmnRemoteID); err != nil {
-		t.Fatalf("RMN Proxy Initialize: %v", err)
-	}
-
-	// 3. CommitteeVerifier
-	mockFeeAgg := helpers.GenerateMockContractID(t, deployerAddr, saltPrefix+"-fee-agg")
-	if err := s.CcvClient.Initialize(ctx, deployerAddr, ccvsbindings.DynamicConfig{
-		FeeAggregator: &mockFeeAgg,
-	}, [][]byte{}, s.RmnProxyID, stellarutil.DefaultCommitteeVerifierVersionTag()); err != nil {
-		t.Fatalf("CommitteeVerifier Initialize: %v", err)
-	}
-
-	// 4. Signature quorum for remote source chain with secp256k1 ECDSA keypair
+	// Signature quorum for remote source chain with secp256k1 ECDSA keypair
 	ecdsaKey, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatalf("crypto.GenerateKey: %v", err)
@@ -177,12 +181,7 @@ func deployFullStack(
 		t.Fatalf("ApplySignatureConfigs: %v", err)
 	}
 
-	// 5. VVR
-	if err := s.VvrClient.Initialize(ctx, deployerAddr, mockFeeAgg); err != nil {
-		t.Fatalf("VVR Initialize: %v", err)
-	}
-
-	// 6. Register CommitteeVerifier as inbound implementation on VVR
+	// Register CommitteeVerifier as inbound implementation on VVR
 	verAddr := s.CcvID
 	if err := s.VvrClient.ApplyInboundImplUpdates(ctx, []vvrbindings.InboundImplementationUpdate{
 		{
@@ -193,48 +192,17 @@ func deployFullStack(
 		t.Fatalf("ApplyInboundImplUpdates: %v", err)
 	}
 
-	// 7. Router
-	if err := s.RouterClient.Initialize(ctx, deployerAddr, s.RmnProxyID); err != nil {
-		t.Fatalf("Router Initialize: %v", err)
-	}
-
-	var tokenAdminRegistryForOfframp string
-	if offrampUsesDeployedTokenAdminRegistry {
-		s.TokenAdminRegistryID = deploy("token-admin-registry", "token_admin_registry.wasm")
-		s.TokenAdminRegistryClient = tarbindings.NewTokenAdminRegistryClient(deployer, s.TokenAdminRegistryID)
-		if err := s.TokenAdminRegistryClient.Initialize(ctx, deployerAddr); err != nil {
-			t.Fatalf("TokenAdminRegistry Initialize (for OffRamp): %v", err)
-		}
-		tokenAdminRegistryForOfframp = s.TokenAdminRegistryID
-	} else {
-		tokenAdminRegistryForOfframp = helpers.GenerateMockContractID(t, deployerAddr, saltPrefix+"-token-admin")
-	}
-
-	// 8. OffRamp
-	if err := s.OfframpClient.Initialize(ctx, deployerAddr, offrampbindings.StaticConfig{
-		ChainSelector:      destChainSelector,
-		RmnProxy:           s.RmnProxyID,
-		TokenAdminRegistry: tokenAdminRegistryForOfframp,
-	}); err != nil {
-		t.Fatalf("OffRamp Initialize: %v", err)
-	}
-
-	// 9. CCIP Receiver
-	recvClient := cciprecv.NewExampleCcipReceiverClient(deployer, s.ReceiverID)
-	if err := recvClient.Initialize(ctx, deployerAddr, s.RouterID); err != nil {
-		t.Fatalf("CcipReceiver Initialize: %v", err)
-	}
 	// EVM CCIPClientExample.validChain: allow inbound messages from the configured remote source chain.
 	if err := recvClient.EnableRemoteChain(ctx, deployerAddr, remoteSourceChain, []byte{0x01}, 0); err != nil {
 		t.Fatalf("CcipReceiver EnableRemoteChain (inbound source allowlist): %v", err)
 	}
 
-	// 10. Register OffRamp on Router for remote source chain
+	// Register OffRamp on Router for remote source chain
 	if err := s.RouterClient.AddOfframp(ctx, remoteSourceChain, s.OfframpID); err != nil {
 		t.Fatalf("AddOfframp: %v", err)
 	}
 
-	// 11. Source chain config on OffRamp
+	// Source chain config on OffRamp
 	s.OnRampWire = bytes.Repeat([]byte{0xab}, 32)
 	if err := s.OfframpClient.ApplySourceChainCfgUpdates(ctx, []offrampbindings.SourceChainConfigArgs{
 		{
@@ -354,8 +322,8 @@ func (s *fullStack) buildValidMessage(t *testing.T, destChainSelector uint64, se
 
 // deployTokenPool deploys a TokenAdminRegistry and a LockRelease pool contract,
 // registers the pool for the given token, and wires everything into the fullStack.
-// It also deploys + initializes a TokenLockBox and fixes it on the pool at
-// initialize (EVM `LockReleaseTokenPool.i_lockBox` constructor parity — a single
+// It also deploys a TokenLockBox and fixes it on the pool at
+// construction (EVM `LockReleaseTokenPool.i_lockBox` constructor parity: a single
 // lockbox for all remote chains), so lock_or_burn / release_or_mint escrow
 // through the lockbox and the pool's own balance stays fees-only. This is
 // additive — call after deployFullStack.
@@ -370,36 +338,16 @@ func (s *fullStack) deployTokenPool(
 ) {
 	t.Helper()
 
-	deploy := func(name, wasmFile string) string {
-		t.Helper()
-		salt := deployment.GenerateDeterministicSalt(deployerAddr, saltPrefix+"-"+name)
-		p := filepath.Join(projectRoot, "target", "wasm32v1-none", "release", wasmFile)
-		id, err := deployer.DeployContract(ctx, p, salt)
-		if err != nil {
-			t.Fatalf("deploy %s: %v", name, err)
-		}
-		return id
-	}
-
 	if s.TokenAdminRegistryID == "" {
-		s.TokenAdminRegistryID = deploy("token-admin-registry", "token_admin_registry.wasm")
+		s.TokenAdminRegistryID = deployTokenAdminRegistry(ctx, t, projectRoot, deployer, deployerAddr, saltPrefix+"-token-admin-registry")
 		s.TokenAdminRegistryClient = tarbindings.NewTokenAdminRegistryClient(deployer, s.TokenAdminRegistryID)
-		if err := s.TokenAdminRegistryClient.Initialize(ctx, deployerAddr); err != nil {
-			t.Fatalf("TokenAdminRegistry Initialize: %v", err)
-		}
 	} else if s.TokenAdminRegistryClient == nil {
 		s.TokenAdminRegistryClient = tarbindings.NewTokenAdminRegistryClient(deployer, s.TokenAdminRegistryID)
 	}
 
-	s.TokenPoolID = deploy("lock-release-pool", "pools_lock_release_pool.wasm")
-	s.TokenPoolClient = tokenpoolbindings.NewTokenPoolClient(deployer, s.TokenPoolID)
-	s.LockReleasePoolClient = lockreleasepoolbindings.NewLockReleasePoolClient(deployer, s.TokenPoolID)
-
-	s.RampRegistryID = deploy("ramp-registry", "ccip_ramp_registry.wasm")
+	s.RampRegistryID = deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "ccip_ramp_registry.wasm",
+		saltPrefix+"-ramp-registry", mustCtor(t)(rampregistrybindings.ConstructorArgs(deployerAddr)))
 	s.RampRegistryClient = rampregistrybindings.NewRampRegistryClient(deployer, s.RampRegistryID)
-	if err := s.RampRegistryClient.Initialize(ctx, deployerAddr); err != nil {
-		t.Fatalf("RampRegistry Initialize: %v", err)
-	}
 	if err := s.RampRegistryClient.ApplyOfframpUpdates(ctx, []rampregistrybindings.OffRampUpdate{
 		{
 			SourceChainSelector: remoteSourceChain,
@@ -410,11 +358,9 @@ func (s *fullStack) deployTokenPool(
 		t.Fatalf("RampRegistry AddOfframp: %v", err)
 	}
 
-	// Initialize pool with the token (decimals must match pool math; SAC test asset uses 7).
-	// Router and ramp registry must match the deployed stack so ramp checks succeed.
-	// RMN proxy is set immutably at initialize (EVM `immutable i_rmnProxy` parity — no
-	// set_rmn_proxy entrypoint); it must match the Router's RMN proxy so curse checks in
-	// lock_or_burn/release_or_mint resolve from pool storage instead of reverting #318.
+	// The pool's constructor takes the token, decimals, router, ramp registry and RMN proxy
+	// (EVM immutables parity; no setter). Decimals must match pool math; the SAC test asset uses 7.
+	// The RMN proxy must match the Router's so curse checks resolve from pool storage.
 	const tokenPoolDecimals uint32 = 7
 	if s.RouterID == "" {
 		t.Fatal("fullStack.RouterID is empty; deployFullStack must run before deployTokenPool")
@@ -422,19 +368,17 @@ func (s *fullStack) deployTokenPool(
 	if s.RmnProxyID == "" {
 		t.Fatal("fullStack.RmnProxyID is empty; deployFullStack must run before deployTokenPool")
 	}
-	// L-4 lockbox-escrow parity (EVM LockReleaseTokenPool): the pool escrows
-	// bridged liquidity in a single TokenLockBox fixed at `initialize` (EVM
-	// `immutable i_lockBox` constructor parity) rather than its own balance.
-	// Stand the lockbox up first so its address can be passed into the pool's
-	// initialize; the pool validates it holds the pool's token on-chain.
-	s.LockBoxID = deploy("token-lock-box", "pools_token_lock_box.wasm")
+	// Lockbox-escrow parity (EVM LockReleaseTokenPool): the pool escrows bridged liquidity
+	// in a single TokenLockBox fixed at construction. The lockbox is created first because the
+	// pool constructor checks it supports the pool's token.
+	s.LockBoxID = deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "pools_token_lock_box.wasm",
+		saltPrefix+"-token-lock-box", mustCtor(t)(tokenlockboxbindings.ConstructorArgs(deployerAddr, tokenID)))
 	s.LockBoxClient = tokenlockboxbindings.NewTokenLockBoxClient(deployer, s.LockBoxID)
-	if err := s.LockBoxClient.Initialize(ctx, deployerAddr, tokenID); err != nil {
-		t.Fatalf("TokenLockBox Initialize: %v", err)
-	}
-	if err := s.LockReleasePoolClient.Initialize(ctx, deployerAddr, tokenID, tokenPoolDecimals, s.RouterID, s.RampRegistryID, s.RmnProxyID, s.LockBoxID); err != nil {
-		t.Fatalf("LockReleasePool Initialize: %v", err)
-	}
+	s.TokenPoolID = deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "pools_lock_release_pool.wasm",
+		saltPrefix+"-lock-release-pool", mustCtor(t)(lockreleasepoolbindings.ConstructorArgs(
+			deployerAddr, tokenID, tokenPoolDecimals, s.RouterID, s.RampRegistryID, s.RmnProxyID, s.LockBoxID)))
+	s.TokenPoolClient = tokenpoolbindings.NewTokenPoolClient(deployer, s.TokenPoolID)
+	s.LockReleasePoolClient = lockreleasepoolbindings.NewLockReleasePoolClient(deployer, s.TokenPoolID)
 	// Only the pool may deposit / withdraw from the lockbox.
 	if err := s.LockBoxClient.AddAllowedCallers(ctx, []string{s.TokenPoolID}); err != nil {
 		t.Fatalf("TokenLockBox AddAllowedCallers: %v", err)
@@ -511,7 +455,70 @@ func deployIntegrationTestSAC(
 	return sacID
 }
 
-// ensureTokenAdminRegistryForStack deploys and initializes token_admin_registry.wasm when the stack has no
+// deployConstructed creates a contract whose owner and config are set by its constructor.
+func deployConstructed(
+	ctx context.Context,
+	t *testing.T,
+	projectRoot string,
+	deployer *deployment.Deployer,
+	deployerAddr, wasmFile, saltLabel string,
+	ctorArgs []xdr.ScVal,
+) string {
+	t.Helper()
+	salt := deployment.GenerateDeterministicSalt(deployerAddr, saltLabel)
+	p := filepath.Join(projectRoot, "target", "wasm32v1-none", "release", wasmFile)
+	id, err := deployer.DeployContractWithArgs(ctx, p, salt, ctorArgs)
+	if err != nil {
+		t.Fatalf("deploy %s: %v", wasmFile, err)
+	}
+	return id
+}
+
+// mustCtor unwraps a binding's ConstructorArgs result, as in mustCtor(t)(pkg.ConstructorArgs(owner)).
+func mustCtor(t *testing.T) func([]xdr.ScVal, error) []xdr.ScVal {
+	t.Helper()
+	return func(args []xdr.ScVal, err error) []xdr.ScVal {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("encode constructor args: %v", err)
+		}
+		return args
+	}
+}
+
+// requireNoInitializeExport fails unless the contract rejects a call to initialize.
+func requireNoInitializeExport(ctx context.Context, t *testing.T, deployer *deployment.Deployer, contractID string) {
+	t.Helper()
+	_, initErr := deployer.SimulateContract(ctx, contractID, "initialize", nil)
+	_, missingErr := deployer.SimulateContract(ctx, contractID, "no_such_function", nil)
+	if initErr == nil || missingErr == nil {
+		t.Fatalf("contract %s: expected both calls to fail, got %v and %v", contractID, initErr, missingErr)
+	}
+	if !strings.Contains(missingErr.Error(), "Error(WasmVm, MissingValue)") {
+		t.Fatalf("contract %s: no_such_function did not fail as a missing function: %v", contractID, missingErr)
+	}
+	// The base64 events XDR also holds the function name, so compare only the host error text.
+	initHostErr, _, _ := strings.Cut(initErr.Error(), " (events:")
+	missingHostErr, _, _ := strings.Cut(missingErr.Error(), " (events:")
+	if strings.ReplaceAll(initHostErr, "initialize", "no_such_function") != missingHostErr {
+		t.Fatalf("contract %s: initialize failed differently from a missing function: %v", contractID, initErr)
+	}
+}
+
+// deployTokenAdminRegistry creates token_admin_registry.wasm with owner set by its constructor.
+func deployTokenAdminRegistry(
+	ctx context.Context,
+	t *testing.T,
+	projectRoot string,
+	deployer *deployment.Deployer,
+	owner, saltLabel string,
+) string {
+	t.Helper()
+	return deployConstructed(ctx, t, projectRoot, deployer, owner, "token_admin_registry.wasm", saltLabel,
+		mustCtor(t)(tarbindings.ConstructorArgs(owner)))
+}
+
+// ensureTokenAdminRegistryForStack deploys token_admin_registry.wasm when the stack has no
 // registry yet (deployFullStack alone leaves TokenAdminRegistryID empty; deployTokenPool sets it).
 // OnRamp::initialize stores a real registry address — an empty strkey becomes a nil ScAddress and can
 // panic the client when building invoke XDR.
@@ -527,17 +534,9 @@ func ensureTokenAdminRegistryForStack(
 	if stack.TokenAdminRegistryID != "" {
 		return
 	}
-	salt := deployment.GenerateDeterministicSalt(deployerAddr, saltPrefix+"-onramp-tar")
-	p := filepath.Join(projectRoot, "target", "wasm32v1-none", "release", "token_admin_registry.wasm")
-	id, err := deployer.DeployContract(ctx, p, salt)
-	if err != nil {
-		t.Fatalf("deploy token_admin_registry for OnRamp: %v", err)
-	}
+	id := deployTokenAdminRegistry(ctx, t, projectRoot, deployer, deployerAddr, saltPrefix+"-onramp-tar")
 	stack.TokenAdminRegistryID = id
 	stack.TokenAdminRegistryClient = tarbindings.NewTokenAdminRegistryClient(deployer, id)
-	if err := stack.TokenAdminRegistryClient.Initialize(ctx, deployerAddr); err != nil {
-		t.Fatalf("TokenAdminRegistry Initialize: %v", err)
-	}
 }
 
 // outboundSendWire holds FeeQuoter + OnRamp contracts wired for Router.ccip_send to a remote destination.
@@ -577,33 +576,16 @@ func deployOutboundSendWire(
 
 	ensureTokenAdminRegistryForStack(ctx, t, projectRoot, deployer, deployerAddr, saltPrefix, stack)
 
-	deploy := func(name, wasmFile string) string {
-		t.Helper()
-		salt := deployment.GenerateDeterministicSalt(deployerAddr, saltPrefix+"-"+name)
-		p := filepath.Join(projectRoot, "target", "wasm32v1-none", "release", wasmFile)
-		id, err := deployer.DeployContract(ctx, p, salt)
-		if err != nil {
-			t.Fatalf("deploy %s: %v", name, err)
-		}
-		return id
-	}
-
 	linkToken := helpers.GenerateMockContractID(t, deployerAddr, saltPrefix+"-link-token")
 	feeAgg := helpers.GenerateMockContractID(t, deployerAddr, saltPrefix+"-fee-aggregator-out")
 
 	wire := &outboundSendWire{}
-	wire.FeeQuoterID = deploy("fee-quoter", "fee_quoter.wasm")
-	wire.OnRampID = deploy("onramp", "onramp.wasm")
-
+	wire.FeeQuoterID = deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "fee_quoter.wasm",
+		saltPrefix+"-fee-quoter", mustCtor(t)(fqbindings.ConstructorArgs(deployerAddr, fqbindings.StaticConfig{
+			LinkToken:         linkToken,
+			MaxFeeJuelsPerMsg: big.NewInt(1_000_000_000_000_000_000),
+		}, []string{deployerAddr})))
 	wire.FeeQuoterClient = fqbindings.NewFeeQuoterClient(deployer, wire.FeeQuoterID)
-	wire.OnRampClient = onrampbindings.NewOnRampClient(deployer, wire.OnRampID)
-
-	if err := wire.FeeQuoterClient.Initialize(ctx, deployerAddr, fqbindings.StaticConfig{
-		LinkToken:         linkToken,
-		MaxFeeJuelsPerMsg: big.NewInt(1_000_000_000_000_000_000),
-	}, []string{deployerAddr}); err != nil {
-		t.Fatalf("FeeQuoter Initialize: %v", err)
-	}
 
 	destCfg := fqbindings.DestChainConfig{
 		IsEnabled:             true,
@@ -704,19 +686,17 @@ func deployOutboundSendWire(
 	// The OnRamp fee path cross-calls Executor::get_fee on the default executor
 	// (and on any concrete executor a sender puts in extra_args). A bare generated
 	// Address has no contract instance, so that cross-call traps with
-	// Error(Storage, MissingValue). Deploy and initialize a real Executor here,
+	// Error(Storage, MissingValue). Create a real Executor here,
 	// mirroring the Rust setup_executor helper and the devenv deploy sequence, and
 	// expose it on the stack so tests can use it as their concrete executor.
-	executorID := deploy("executor", "executor.wasm")
-	executorClient := executorbindings.NewExecutorClient(deployer, executorID)
 	executorFeeAgg := helpers.GenerateMockContractID(t, deployerAddr, saltPrefix+"-executor-fee-agg")
-	if err := executorClient.Initialize(ctx, deployerAddr, 2, executorbindings.DynamicConfig{
-		AllowedFinalityConfig: 0, // executor layer of the FTF opt-in matrix: WAIT_FOR_FINALITY only
-		CcvAllowlistEnabled:   false,
-		FeeAggregator:         &executorFeeAgg,
-	}); err != nil {
-		t.Fatalf("Executor Initialize: %v", err)
-	}
+	executorID := deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "executor.wasm",
+		saltPrefix+"-executor", mustCtor(t)(executorbindings.ConstructorArgs(deployerAddr, 2, executorbindings.DynamicConfig{
+			AllowedFinalityConfig: 0, // executor layer of the FTF opt-in matrix: WAIT_FOR_FINALITY only
+			CcvAllowlistEnabled:   false,
+			FeeAggregator:         &executorFeeAgg,
+		})))
+	executorClient := executorbindings.NewExecutorClient(deployer, executorID)
 	if err := executorClient.ApplyDestChainUpdates(ctx, nil, []executorbindings.RemoteChainConfigArgs{{
 		DestChainSelector: remoteDestChainSelector,
 		Config: executorbindings.RemoteChainConfig{
@@ -729,17 +709,17 @@ func deployOutboundSendWire(
 	stack.ExecutorID = executorID
 	defaultExecutor := executorID
 
-	if err := wire.OnRampClient.Initialize(ctx, deployerAddr, onrampbindings.StaticConfig{
-		ChainSelector:         localSourceChainSelector,
-		TokenAdminRegistry:    stack.TokenAdminRegistryID,
-		RmnProxy:              stack.RmnProxyID,
-		MaxUsdCentsPerMessage: 500_000, // $5000 — Ethereum-spike-safe per-message fee cap (see stellar_ccip_full_deploy.go).
-	}, onrampbindings.DynamicConfig{
-		FeeQuoter:     wire.FeeQuoterID,
-		FeeAggregator: feeAgg,
-	}); err != nil {
-		t.Fatalf("OnRamp Initialize: %v", err)
-	}
+	wire.OnRampID = deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "onramp.wasm",
+		saltPrefix+"-onramp", mustCtor(t)(onrampbindings.ConstructorArgs(deployerAddr, onrampbindings.StaticConfig{
+			ChainSelector:         localSourceChainSelector,
+			TokenAdminRegistry:    stack.TokenAdminRegistryID,
+			RmnProxy:              stack.RmnProxyID,
+			MaxUsdCentsPerMessage: 500_000, // $5000, an Ethereum-spike-safe per-message fee cap (see stellar_ccip_full_deploy.go).
+		}, onrampbindings.DynamicConfig{
+			FeeQuoter:     wire.FeeQuoterID,
+			FeeAggregator: feeAgg,
+		})))
+	wire.OnRampClient = onrampbindings.NewOnRampClient(deployer, wire.OnRampID)
 
 	offRampEVM := make([]byte, 20)
 	if err := wire.OnRampClient.ApplyDestChainConfigUpdates(ctx, []onrampbindings.DestChainConfigArgs{{

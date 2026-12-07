@@ -1,11 +1,14 @@
 package sequences
 
 import (
+	"fmt"
+
 	"github.com/smartcontractkit/chainlink-deployments-framework/datastore"
 	cldf_ops "github.com/smartcontractkit/chainlink-deployments-framework/operations"
 
 	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
 	slrrops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/siloed_lock_release_pool"
+	poolops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/token_pool"
 )
 
 // DeploySiloedLockReleasePoolInput deploys and initializes the siloed
@@ -33,26 +36,30 @@ type DeploySiloedLockReleasePoolInput struct {
 var DeploySiloedLockReleasePool = cldf_ops.NewSequence(
 	"stellar-deploy-siloed-lock-release-pool",
 	SequenceVersion,
-	"Deploys and initializes the siloed lock-release token pool with skip-if-exists",
+	"Creates the siloed lock-release token pool through its constructor with skip-if-exists",
 	func(b cldf_ops.Bundle, deps ComponentDeps, in DeploySiloedLockReleasePoolInput) (ComponentDeployOutput, error) {
 		owner := defaultOwner(in.Owner, deps.DeployerAddress)
 		if err := statReleaseWasm(in.WasmPath, "Siloed lock-release pool"); err != nil {
 			return ComponentDeployOutput{}, err
 		}
-		return deployAndInitialize(b.GetContext(), b, deps, slrrops.Deploy,
+		want := poolops.ConstructorInput{
+			Owner:         owner,
+			Token:         in.Token,
+			TokenDecimals: in.TokenDecimals,
+			Router:        in.Router,
+			RampRegistry:  in.RampRegistry,
+			RmnProxy:      in.RmnProxy,
+		}
+		ctorArgs, err := slrrops.ConstructorArgs(want)
+		if err != nil {
+			return ComponentDeployOutput{}, fmt.Errorf("encode siloed lock-release pool constructor args: %w", err)
+		}
+		ctx := b.GetContext()
+		return DeployConstructedContract(ctx, b, deps, slrrops.Deploy,
 			stellarccip.SiloedLockReleasePoolDatastoreRef(in.Qualifier), in.ChainSelector,
-			componentSaltLabel("siloed-lock-release-pool", in.Qualifier), in.WasmPath, owner, in.ExistingAddresses,
+			componentSaltLabel("siloed-lock-release-pool", in.Qualifier), in.WasmPath, ctorArgs, in.ExistingAddresses,
 			func(contractID string) error {
-				_, err := execStellarCCIPOp(b, deps.StellarDeps, slrrops.Initialize, slrrops.InitializeInput{
-					ContractID:    contractID,
-					Owner:         owner,
-					Token:         in.Token,
-					TokenDecimals: in.TokenDecimals,
-					Router:        in.Router,
-					RampRegistry:  in.RampRegistry,
-					RmnProxy:      in.RmnProxy,
-				}, withComponentInstanceIdempotencyKey[slrrops.InitializeInput](in.ChainSelector, in.Qualifier))
-				return err
+				return poolops.VerifyConstructed(ctx, deps.Invoker, contractID, want)
 			})
 	},
 )

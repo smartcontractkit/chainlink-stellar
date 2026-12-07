@@ -1,12 +1,17 @@
 package advanced_pool_hooks
 
 import (
+	"context"
+	"fmt"
 	"math/big"
+	"slices"
 
 	cldfops "github.com/smartcontractkit/chainlink-deployments-framework/operations"
+	"github.com/smartcontractkit/chainlink-stellar/bindings"
 	aphbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/advanced_pool_hooks"
 	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/operations/stellardeps"
+	"github.com/stellar/go-stellar-sdk/xdr"
 )
 
 // ContractType labels Advanced Pool Hooks (the per-token, issuer-owned hook
@@ -24,44 +29,105 @@ const ContractType = "AdvancedPoolHooks"
 // point for that issuer-driven flow (CCV-7 deployment tooling).
 var Deploy = stellarops.NewDeployOperation("advanced-pool-hooks:deploy", "Deploys the Advanced Pool Hooks Soroban contract from WASM")
 
-// InitializeInput configures an Advanced Pool Hooks contract: its owner (the
-// token issuer), the allowlist of senders permitted to use the pool, the
-// per-message threshold amount above which the hook applies enhanced checks, and
-// the initial set of authorized callers — the pools permitted to invoke
-// `preflight_check`/`postflight_check` (EVM `AuthorizedCallers`).
-type InitializeInput struct {
-	ContractID        string   `json:"contract_id"`
+// ConstructorInput holds the Advanced Pool Hooks __constructor arguments: its
+// owner (the token issuer, the only principal allowed to change hook config),
+// the sender allowlist, the threshold above which the hook applies enhanced
+// checks, the pools allowed to call the hooks (EVM `AuthorizedCallers`), and an
+// optional policy engine (nil leaves policy checks dormant, EVM `address(0)`).
+type ConstructorInput struct {
 	Owner             string   `json:"owner"`
 	Allowlist         []string `json:"allowlist"`
-	ThresholdAmount   *big.Int `json:"threshold_amount"`   // i128; defaults to 0 (hook applies to all amounts)
-	AuthorizedCallers []string `json:"authorized_callers"` // pool addresses allowed to invoke the hooks (EVM `_validateCaller`)
-	PolicyEngine      *string  `json:"policy_engine"`      // optional policy engine address; nil leaves policy checks dormant (EVM `address(0)`)
+	ThresholdAmount   *big.Int `json:"threshold_amount"` // nil = 0: the hook applies to every amount
+	AuthorizedCallers []string `json:"authorized_callers"`
+	PolicyEngine      *string  `json:"policy_engine"`
 }
 
-// Initialize calls Advanced Pool Hooks `initialize` with the issuer as owner.
-//
-// The owner set here is the HOOKS owner — the only principal permitted to call
-// apply_ccv_config_updates / apply_allowlist_updates / apply_authorized_callers_updates.
-// For the issuer-driven CCV flow this MUST be the token issuer (who is typically
-// also the pool owner). `AuthorizedCallers` should include the pool(s) that will
-// be wired to these hooks via `token_pool.SetAdvancedPoolHooks`, since only
-// authorized callers can pass the hooks' `_validateCaller` gate at invocation.
-var Initialize = cldfops.NewOperation(
-	"advanced-pool-hooks:initialize",
-	stellarops.ContractDeploymentVersion,
-	"Initializes Advanced Pool Hooks with an issuer owner, allowlist, threshold amount, and authorized callers",
-	func(b cldfops.Bundle, d stellardeps.StellarDeps, in InitializeInput) (stellarops.Void, error) {
-		threshold := in.ThresholdAmount
-		if threshold == nil {
-			threshold = big.NewInt(0) // scval.I128ToScVal panics on nil; 0 = hook applies to every amount
+func (in ConstructorInput) threshold() *big.Int {
+	if in.ThresholdAmount == nil {
+		return big.NewInt(0)
+	}
+	return in.ThresholdAmount
+}
+
+// ConstructorArgs encodes the Advanced Pool Hooks __constructor arguments.
+func ConstructorArgs(in ConstructorInput) ([]xdr.ScVal, error) {
+	return aphbindings.ConstructorArgs(in.Owner, in.Allowlist, in.threshold(), in.AuthorizedCallers, in.PolicyEngine)
+}
+
+// zeroStrkeys are the addresses the contract treats as zero (common helpers
+// `is_zero_address`): it skips them in the allowlist.
+var zeroStrkeys = map[string]bool{
+	"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF": true,
+	"CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4": true,
+}
+
+// dedupe keeps the first occurrence of each address, dropping skip matches,
+// the way the constructor stores its lists.
+func dedupe(addrs []string, skip map[string]bool) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, a := range addrs {
+		if skip[a] || seen[a] {
+			continue
 		}
-		c := aphbindings.NewAdvancedPoolHooksClient(d.Invoker, in.ContractID)
-		if err := c.Initialize(b.GetContext(), in.Owner, in.Allowlist, threshold, in.AuthorizedCallers, in.PolicyEngine); err != nil {
-			return stellarops.Void{}, err
-		}
-		return stellarops.Void{}, nil
-	},
-)
+		seen[a] = true
+		out = append(out, a)
+	}
+	return out
+}
+
+// VerifyConstructed reads back every Advanced Pool Hooks constructor field of
+// contractID, comparing lists after the constructor's dedupe and zero filtering.
+func VerifyConstructed(ctx context.Context, inv bindings.Invoker, contractID string, want ConstructorInput) error {
+	c := aphbindings.NewAdvancedPoolHooksClient(inv, contractID)
+	owner, err := c.Owner(ctx)
+	if err != nil {
+		return err
+	}
+	if err := stellarops.RequireOwner(owner, want.Owner); err != nil {
+		return err
+	}
+	allowlist, err := c.GetAllowlist(ctx)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(allowlist, dedupe(want.Allowlist, zeroStrkeys)) {
+		return fmt.Errorf("allowlist is %v, expected %v", allowlist, dedupe(want.Allowlist, zeroStrkeys))
+	}
+	enabled, err := c.GetAllowlistEnabled(ctx)
+	if err != nil {
+		return err
+	}
+	if err := stellarops.RequireField("allowlist enabled", enabled, len(want.Allowlist) > 0); err != nil {
+		return err
+	}
+	threshold, err := c.GetThresholdAmount(ctx)
+	if err != nil {
+		return err
+	}
+	if threshold == nil || threshold.Cmp(want.threshold()) != 0 {
+		return fmt.Errorf("threshold amount is %v, expected %v", threshold, want.threshold())
+	}
+	callers, err := c.GetAllAuthorizedCallers(ctx)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(callers, dedupe(want.AuthorizedCallers, nil)) {
+		return fmt.Errorf("authorized callers are %v, expected %v", callers, dedupe(want.AuthorizedCallers, nil))
+	}
+	engine, err := c.GetPolicyEngine(ctx)
+	if err != nil {
+		return err
+	}
+	return stellarops.RequireField("policy engine", ptrString(engine), ptrString(want.PolicyEngine))
+}
+
+func ptrString(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
 
 // ApplyCCVConfigUpdatesInput applies per-remote-chain CCV configuration on an
 // Advanced Pool Hooks contract. Each CCVConfigArg sets the required inbound and

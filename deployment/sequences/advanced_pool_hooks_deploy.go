@@ -1,6 +1,7 @@
 package sequences
 
 import (
+	"fmt"
 	"math/big"
 
 	"github.com/smartcontractkit/chainlink-deployments-framework/datastore"
@@ -32,25 +33,29 @@ type DeployAdvancedPoolHooksInput struct {
 var DeployAdvancedPoolHooks = cldf_ops.NewSequence(
 	"stellar-deploy-advanced-pool-hooks",
 	SequenceVersion,
-	"Deploys and initializes the Advanced Pool Hooks Soroban contract with skip-if-exists",
+	"Creates the Advanced Pool Hooks Soroban contract through its constructor with skip-if-exists",
 	func(b cldf_ops.Bundle, deps ComponentDeps, in DeployAdvancedPoolHooksInput) (ComponentDeployOutput, error) {
 		owner := defaultOwner(in.Owner, deps.DeployerAddress)
 		if err := statReleaseWasm(in.WasmPath, "Advanced Pool Hooks"); err != nil {
 			return ComponentDeployOutput{}, err
 		}
-		return deployAndInitialize(b.GetContext(), b, deps, aphops.Deploy,
+		want := aphops.ConstructorInput{
+			Owner:             owner,
+			Allowlist:         in.Allowlist,
+			ThresholdAmount:   in.ThresholdAmount,
+			AuthorizedCallers: in.AuthorizedCallers,
+			PolicyEngine:      in.PolicyEngine,
+		}
+		ctorArgs, err := aphops.ConstructorArgs(want)
+		if err != nil {
+			return ComponentDeployOutput{}, fmt.Errorf("encode Advanced Pool Hooks constructor args: %w", err)
+		}
+		ctx := b.GetContext()
+		return DeployConstructedContract(ctx, b, deps, aphops.Deploy,
 			stellarccip.AdvancedPoolHooksDatastoreRef(in.Qualifier), in.ChainSelector,
-			componentSaltLabel("advanced-pool-hooks", in.Qualifier), in.WasmPath, owner, in.ExistingAddresses,
+			componentSaltLabel("advanced-pool-hooks", in.Qualifier), in.WasmPath, ctorArgs, in.ExistingAddresses,
 			func(contractID string) error {
-				_, err := execStellarCCIPOp(b, deps.StellarDeps, aphops.Initialize, aphops.InitializeInput{
-					ContractID:        contractID,
-					Owner:             owner,
-					Allowlist:         in.Allowlist,
-					ThresholdAmount:   in.ThresholdAmount,
-					AuthorizedCallers: in.AuthorizedCallers,
-					PolicyEngine:      in.PolicyEngine,
-				}, withComponentInstanceIdempotencyKey[aphops.InitializeInput](in.ChainSelector, in.Qualifier))
-				return err
+				return aphops.VerifyConstructed(ctx, deps.Invoker, contractID, want)
 			})
 	},
 )

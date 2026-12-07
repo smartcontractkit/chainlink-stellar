@@ -36,7 +36,6 @@ import (
 	stellardeployment "github.com/smartcontractkit/chainlink-stellar/deployment"
 	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/operations/operationstest"
-	"github.com/smartcontractkit/chainlink-stellar/deployment/operations/stellardeps"
 )
 
 var updateGoldens = flag.Bool("update", false, "rewrite characterization golden files")
@@ -73,7 +72,7 @@ type characterizationDeployer struct {
 	deployerAddress string
 }
 
-func (d characterizationDeployer) DeployContract(_ context.Context, _ string, salt [32]byte) (string, error) {
+func (d characterizationDeployer) DeployContractWithArgs(_ context.Context, _ string, salt [32]byte, _ []xdr.ScVal) (string, error) {
 	return stellardeployment.ComputeContractID(d.passphrase, d.deployerAddress, salt)
 }
 
@@ -282,13 +281,9 @@ func TestRunStellarCCIPFullDeploy_Characterization(t *testing.T) {
 		reporter,
 	)
 
-	// owner() reads in the skip layer simulate through the invoker; void means
-	// uninitialized, so every component initializes exactly once.
+	// Constructor readbacks answer from the echo; every other read returns void.
 	inv := operationstest.NewRecordingInvoker().WithSimulateResult(&xdr.ScVal{Type: xdr.ScValTypeScvVoid})
-	deps := stellardeps.StellarDeps{
-		Deploy:  newCharacterizationDeployer(),
-		Invoker: inv,
-	}
+	deps := newConstructorEcho(inv).deps()
 	host := newFakeCCIPDevenvHost(t)
 
 	out, err := RunStellarCCIPFullDeploy(b.GetContext(), b, deps, host, nil, DeployStellarCCIPInnerInput{
@@ -299,15 +294,16 @@ func TestRunStellarCCIPFullDeploy_Characterization(t *testing.T) {
 
 	reports, err := reporter.GetReports()
 	require.NoError(t, err)
-	// 34 op call sites for this input: 24 deploy/init + 10 config, where
+	// 22 op call sites for this input: 12 deploys + 10 config, where
 	// ccip-receiver:enable-remote-chain runs once per remote chain (one here).
 	// All 12 components run through their component sequences, so 12 sequence
-	// reports join the trace after their child op reports (34 + 12 = 46).
+	// reports join the trace after their child op reports (22 + 12 = 34).
+	// Every component runs its constructor in the deploy op, so none has an init op.
 	// No OnRamp DestChainConfig / OffRamp SourceChainConfig applies here — ramp
 	// lane wiring is lane-configuration-time work (EVM/Solana parity), done by
 	// ccvchain Chain.PostConnect with datastore-resolved remote ramp addresses;
 	// the OffRamp rejects zero onramp placeholders (ZeroAddressNotAllowed).
-	require.Len(t, reports, 46)
+	require.Len(t, reports, 34)
 
 	trace := buildTrace(t, reports, root, out.Addresses)
 	got, err := json.MarshalIndent(trace, "", "  ")

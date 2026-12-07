@@ -934,9 +934,12 @@ const NewRootEventTopic = "mcms_NewRoot"
 // ConfigSetEvent represents the ConfigSetEvent event.
 // Topics: [mcms_ConfigSet]
 type ConfigSetEvent struct {
-	Config        Config
-	ConfigVersion uint64
-	IsRootCleared bool
+	SignerAddresses [][32]byte
+	SignerGroups    []byte
+	GroupQuorums    [32]byte
+	GroupParents    [32]byte
+	ConfigVersion   uint64
+	IsRootCleared   bool
 	// Event metadata
 	Ledger uint32
 	TxHash string

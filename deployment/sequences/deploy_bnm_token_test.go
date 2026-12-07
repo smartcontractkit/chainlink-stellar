@@ -18,6 +18,7 @@ import (
 	tokenpoolbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/token_pool"
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
 	stellardeployment "github.com/smartcontractkit/chainlink-stellar/deployment"
+	bnmops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/bnm_token"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/operations/operationstest"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/operations/stellardeps"
 )
@@ -123,20 +124,6 @@ func validDeps(inv *operationstest.RecordingInvoker) stellardeps.StellarDeps {
 	return stellardeps.StellarDeps{Deploy: &operationstest.FakeDeployer{}, Invoker: inv}
 }
 
-// seqFakeDeployer returns a fresh valid Stellar account strkey per deploy call
-// (distinct bnm vs pool IDs) so every Address arg the sequence builds decodes
-// cleanly — unlike operationstest.MockContractID, which is an invalid strkey.
-// The returned IDs are recorded on Deployed for assertions.
-type seqFakeDeployer struct {
-	Deployed []string
-}
-
-func (d *seqFakeDeployer) DeployContract(_ context.Context, _ string, _ [32]byte) (string, error) {
-	id := keypair.MustRandom().Address()
-	d.Deployed = append(d.Deployed, id)
-	return id, nil
-}
-
 // stagingRoot creates a temp dir that FindStellarRoot accepts (a go.mod with the
 // chainlink-stellar module path) and writes empty release WASMs so the
 // sequence's statReleaseWasm checks pass without a real build. Returns the dir.
@@ -201,64 +188,77 @@ func TestRunDeployBnmToken_ErrorsWhenRmnProxyEmpty(t *testing.T) {
 }
 
 // TestRunDeployBnmToken_HappyPath_RecordsOnboardingOrder drives the full
-// onboarding through the recording harness and asserts the canonical op order:
-// initialize(BnM) → set_admin(mint authority→pool) → initialize(pool) →
+// onboarding through the constructor echo and asserts the canonical order:
+// create BnM, create pool, then set_admin(mint authority→pool) →
 // propose_administrator → accept_admin_role → set_pool, plus that the pool is
-// registered on the host via SetTokenPool. The two `deploy` calls go through
-// FakeDeployer (not the recording invoker), so they are not in the record list.
+// registered on the host via SetTokenPool. Creation is no longer an invocation.
 func TestRunDeployBnmToken_HappyPath_RecordsOnboardingOrder(t *testing.T) {
 	// Not parallel: t.Setenv (CHAINLINK_STELLAR_ROOT).
 	stagingRoot(t)
 
 	b := operationstest.NewBundle(t)
 	inv := operationstest.NewRecordingInvoker()
-	deployer := &seqFakeDeployer{}
-	host := newMockBnmHost(operationstest.MockContractID, operationstest.MockContractID, operationstest.MockContractID)
+	echo := newConstructorEcho(inv)
+	routerID, rampRegID, rmnProxyID := predictedID(t, "router"), predictedID(t, "ramp-registry"), predictedID(t, "rmn-proxy")
+	host := newMockBnmHost(routerID, rampRegID, rmnProxyID)
 	deployerAddr := host.DeployerKeypair().Address()
-	deps := stellardeps.StellarDeps{Deploy: deployer, Invoker: inv}
 
-	out, err := RunDeployBnmToken(b.GetContext(), b, deps, host, DeployBnmTokenInput{
+	out, err := RunDeployBnmToken(b.GetContext(), b, echo.deps(), host, DeployBnmTokenInput{
 		TarContractID: operationstest.MockContractID,
 	})
 	require.NoError(t, err)
-	// Two deploys: first the BnM token, then the burn-mint pool — distinct IDs.
-	require.Len(t, deployer.Deployed, 2)
-	bnmID := deployer.Deployed[0]
-	poolID := deployer.Deployed[1]
-	require.NotEqual(t, bnmID, poolID)
-	require.Equal(t, bnmID, out.BnmTokenID)
-	require.Equal(t, poolID, out.PoolID)
+	require.NotEqual(t, out.BnmTokenID, out.PoolID)
 
-	// The canonical onboarding order, recorded by the invoker (the two `deploy`
-	// calls go through the fake deployer, so they are not in this list).
-	recs := inv.Records()
-	wantFns := []string{"initialize", "set_admin", "initialize", "propose_administrator", "accept_admin_role", "set_pool"}
+	// The BnM constructor seeds the deployer as admin, the address that later
+	// hands mint authority to the pool via set_admin.
+	bnm := echo.byID[out.BnmTokenID]
+	require.Equal(t, "bnm_token.wasm", bnm.wasm)
+	gotAdmin, err := scval.AddressFromScVal(bnm.args[0])
+	require.NoError(t, err)
+	require.Equal(t, deployerAddr, gotAdmin)
+
+	// The pool constructor wires the token to the host's core CCIP stack.
+	pool := echo.byID[out.PoolID]
+	require.Equal(t, "pools_burn_mint_pool.wasm", pool.wasm)
+	require.Len(t, pool.args, 6) // owner, token, tokenDecimals, router, rampRegistry, rmnProxy
+	gotToken, err := scval.AddressFromScVal(pool.args[1])
+	require.NoError(t, err)
+	require.Equal(t, out.BnmTokenID, gotToken)
+	gotRmnProxy, err := scval.AddressFromScVal(pool.args[5])
+	require.NoError(t, err)
+	require.Equal(t, rmnProxyID, gotRmnProxy)
+
+	recs := inv.Invocations()
+	wantFns := []string{"set_admin", "propose_administrator", "accept_admin_role", "set_pool"}
 	require.Len(t, recs, len(wantFns))
 	for i, want := range wantFns {
 		require.Equalf(t, want, recs[i].Fn, "op %d: expected %q, got %q", i, want, recs[i].Fn)
 	}
-
-	// The BnM initialize must seed the deployer as the initial admin (the address
-	// that later hands mint authority to the pool via set_admin).
-	require.Equal(t, "initialize", recs[0].Fn)
-	require.Len(t, recs[0].Args, 4)
-	gotAdmin, err := scval.AddressFromScVal(recs[0].Args[0])
+	gotNewAdmin, err := scval.AddressFromScVal(recs[0].Args[0])
 	require.NoError(t, err)
-	require.Equal(t, deployerAddr, gotAdmin)
-
-	// The burn-mint mint-authority handoff: set_admin's single arg is the pool ID
-	// (the address that will mint on inbound bridge messages).
-	require.Equal(t, "set_admin", recs[1].Fn)
-	require.Len(t, recs[1].Args, 1)
-	gotNewAdmin, err := scval.AddressFromScVal(recs[1].Args[0])
-	require.NoError(t, err)
-	require.Equal(t, poolID, gotNewAdmin)
-
-	// The burn-mint pool initialize is wired against the host's core CCIP stack.
-	require.Equal(t, "initialize", recs[2].Fn)
-	require.Len(t, recs[2].Args, 6) // owner, token, tokenDecimals, router, rampRegistry, rmnProxy
+	require.Equal(t, out.PoolID, gotNewAdmin)
 
 	// The pool is registered on the host exactly once, with the deployed pool ID.
-	require.Equal(t, []string{poolID}, host.setPoolIDs)
+	require.Equal(t, []string{out.PoolID}, host.setPoolIDs)
 	require.Len(t, host.setPoolClients, 1)
+}
+
+// A rerun after step 3 reads back a token whose admin() is already the pool.
+func TestVerifyConstructed_AcceptsAdminMovedToPool(t *testing.T) {
+	t.Parallel()
+	deployerAddr := keypair.MustRandom().Address()
+	poolID := predictedID(t, "burn-mint-pool")
+	deployer, pool := scval.AddressToScVal(deployerAddr), scval.AddressToScVal(poolID)
+	name, symbol, decimals := scval.StringToScVal("BnM"), scval.StringToScVal("BnM"), scval.Uint32ToScVal(7)
+	inv := operationstest.NewRecordingInvoker().
+		WithSimulateResultForFn("owner", &deployer).
+		WithSimulateResultForFn("admin", &pool).
+		WithSimulateResultForFn("name", &name).
+		WithSimulateResultForFn("symbol", &symbol).
+		WithSimulateResultForFn("decimals", &decimals)
+
+	err := bnmops.VerifyConstructed(context.Background(), inv, operationstest.MockContractID, bnmops.ConstructorInput{
+		Admin: deployerAddr, Name: "BnM", Symbol: "BnM", Decimals: 7,
+	})
+	require.NoError(t, err)
 }

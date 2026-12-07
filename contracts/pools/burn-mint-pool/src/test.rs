@@ -24,9 +24,9 @@ use common_pool::{
 use pools_advanced_pool_hooks::{
     AdvancedPoolHooksContract, AdvancedPoolHooksContractClient, CCVConfigArg,
 };
-use rmn_proxy::{RmnProxyContract, RmnProxyContractClient};
+use rmn_proxy::RmnProxyContract;
 use rmn_remote::{RmnRemoteContract, RmnRemoteContractClient};
-use router::{RouterContract, RouterContractClient};
+use router::RouterContract;
 
 /// Minimal hook contracts for pool integration tests (must match `PoolHooksInterface` ABI).
 mod mock_hooks {
@@ -269,51 +269,51 @@ mod inbound_release_stub {
 const DEFAULT_REMOTE_CHAIN: u64 = 5009297550715157269;
 
 /// Register real Router + RMN proxy + RMN remote contracts and wire them, returning
-/// the Router address (to pass to the pool's `initialize`) and the RMN remote client
+/// the Router address (to pass to the pool constructor) and the RMN remote client
 /// (so tests can curse a subject). Mirrors the onramp test wiring. The RMN starts
 /// uncursed, so happy-path pool operations are unaffected.
 fn setup_router_with_rmn(
     env: &Env,
     owner: &Address,
 ) -> (Address, Address, RmnRemoteContractClient<'static>) {
-    let rmn_remote_id = env.register(RmnRemoteContract, ());
+    let rmn_remote_id = env.register(RmnRemoteContract, (owner, &Vec::<Address>::new(env)));
     let rmn_remote_client = RmnRemoteContractClient::new(env, &rmn_remote_id);
-    rmn_remote_client.initialize(owner, &Vec::new(env));
 
-    let rmn_proxy_id = env.register(RmnProxyContract, ());
-    let rmn_proxy_client = RmnProxyContractClient::new(env, &rmn_proxy_id);
-    rmn_proxy_client.initialize(owner, &rmn_remote_id);
+    let rmn_proxy_id = env.register(RmnProxyContract, (owner, &rmn_remote_id));
 
-    let router_id = env.register(RouterContract, ());
-    let router_client = RouterContractClient::new(env, &router_id);
-    router_client.initialize(owner, &rmn_proxy_id);
+    let router_id = env.register(RouterContract, (owner, &rmn_proxy_id));
 
     (router_id, rmn_proxy_id, rmn_remote_client)
 }
 
 /// Deploy the burn-mint token the pool pairs with (the custom BnM token —
-/// real SACs pair with lock-release, not burn-mint) and hand the primary
-/// mint to `pool` via `set_admin`, mirroring the deployed onboarding flow
-/// (doc §5.4: the pool mints through `mint_as(itself, …)`).
-///
-/// The deployer is demoted out of the minters set by the `set_admin` handoff;
-/// tests may still fund balances with `mint` because they run under
-/// `mock_all_auths` — the pool's `require_auth` inside `mint`/`mint_as` is
-/// satisfied regardless of the caller.
-fn register_bnm_token(env: &Env, pool: &Address) -> (Address, BnmTokenContractClient<'static>) {
+/// real SACs pair with lock-release, not burn-mint). The pool constructor
+/// needs the token address, so the mint handoff is a separate step
+/// (`hand_mint_to_pool`) once the pool exists.
+fn register_bnm_token(env: &Env) -> (Address, BnmTokenContractClient<'static>) {
     let token_admin = Address::generate(env);
-    let token_id = env.register(BnmTokenContract, ());
-    let token_client = BnmTokenContractClient::new(env, &token_id);
-    token_client.initialize(
-        &token_admin,
-        &soroban_sdk::String::from_str(env, "CCIP BnM"),
-        &soroban_sdk::String::from_str(env, "BnM"),
-        &7u32,
+    let token_id = env.register(
+        BnmTokenContract,
+        (
+            &token_admin,
+            &soroban_sdk::String::from_str(env, "CCIP BnM"),
+            &soroban_sdk::String::from_str(env, "BnM"),
+            &7u32,
+        ),
     );
-    // Hand the primary mint to the pool; the deployer is demoted out of
-    // MINTERS (the pool is the only minter).
-    token_client.set_admin(pool);
+    let token_client = BnmTokenContractClient::new(env, &token_id);
     (token_client.address.clone(), token_client)
+}
+
+/// Hand the primary mint to `pool` via `set_admin`, mirroring the deployed
+/// onboarding flow (doc §5.4: the pool mints through `mint_as(itself, …)`).
+///
+/// The deployer is demoted out of the minters set by the handoff; tests may
+/// still fund balances with `mint` because they run under `mock_all_auths`:
+/// the pool's `require_auth` inside `mint`/`mint_as` is satisfied regardless
+/// of the caller.
+fn hand_mint_to_pool(token_client: &BnmTokenContractClient<'static>, pool: &Address) {
+    token_client.set_admin(pool);
 }
 
 fn setup_env() -> (
@@ -331,9 +331,8 @@ fn setup_env() -> (
     env.mock_all_auths_allowing_non_root_auth();
 
     let owner = Address::generate(&env);
-    let registry_id = env.register(RampRegistryContract, ());
+    let registry_id = env.register(RampRegistryContract, (&owner,));
     let registry_client = RampRegistryContractClient::new(&env, &registry_id);
-    registry_client.initialize(&owner);
 
     let auth_onramp = Address::generate(&env);
     register_onramp_for_chain(&env, &registry_client, DEFAULT_REMOTE_CHAIN, &auth_onramp);
@@ -341,21 +340,23 @@ fn setup_env() -> (
     let stub_id = env.register(inbound_release_stub::PoolInboundReleaseStub, ());
     let stub_client = inbound_release_stub::PoolInboundReleaseStubClient::new(&env, &stub_id);
 
-    let pool_id = env.register(BurnMintTokenPoolContract, ());
-    let pool_client = BurnMintTokenPoolContractClient::new(&env, &pool_id);
-
-    let (token_address, token_client) = register_bnm_token(&env, &pool_id);
+    let (token_address, token_client) = register_bnm_token(&env);
     let token_admin_client = BnmTokenContractClient::new(&env, &token_address);
 
     let (router, rmn_proxy, _rmn_remote) = setup_router_with_rmn(&env, &owner);
-    pool_client.initialize(
-        &owner,
-        &token_address,
-        &7u32,
-        &router,
-        &registry_client.address,
-        &rmn_proxy,
+    let pool_id = env.register(
+        BurnMintTokenPoolContract,
+        (
+            &owner,
+            &token_address,
+            &7u32,
+            &router,
+            &registry_client.address,
+            &rmn_proxy,
+        ),
     );
+    let pool_client = BurnMintTokenPoolContractClient::new(&env, &pool_id);
+    hand_mint_to_pool(&token_client, &pool_id);
 
     (
         env,
@@ -402,22 +403,33 @@ fn register_offramp_for_chain(
 }
 
 #[test]
-fn test_initialize() {
-    let (
-        env,
-        pool_client,
-        _owner,
-        token_address,
-        _token_client,
-        _token_admin_client,
-        _registry_client,
-        _stub_client,
-        _auth_onramp,
-    ) = setup_env();
+fn test_constructor_sets_every_field() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
 
-    let pool_token = pool_client.get_token();
-    assert_eq!(pool_token, token_address);
+    let owner = Address::generate(&env);
+    let registry_id = env.register(RampRegistryContract, (&owner,));
+    let (router, rmn_proxy, _rmn_remote) = setup_router_with_rmn(&env, &owner);
+    let (token_address, _token_client) = register_bnm_token(&env);
+    let pool_id = env.register(
+        BurnMintTokenPoolContract,
+        (
+            &owner,
+            &token_address,
+            &7u32,
+            &router,
+            &registry_id,
+            &rmn_proxy,
+        ),
+    );
+    let pool_client = BurnMintTokenPoolContractClient::new(&env, &pool_id);
+
+    assert_eq!(pool_client.owner(), Some(owner));
+    assert_eq!(pool_client.get_token(), token_address);
     assert_eq!(pool_client.get_token_decimals(), 7);
+    assert_eq!(pool_client.get_router(), Some(router));
+    assert_eq!(pool_client.get_ramp_registry(), Some(registry_id));
+    assert_eq!(pool_client.get_rmn_proxy(), Some(rmn_proxy));
 
     assert!(pool_client.is_supported_token(&token_address));
     let other_token = Address::generate(&env);
@@ -633,9 +645,8 @@ fn setup_env_with_rmn() -> (
     env.mock_all_auths_allowing_non_root_auth();
 
     let owner = Address::generate(&env);
-    let registry_id = env.register(RampRegistryContract, ());
+    let registry_id = env.register(RampRegistryContract, (&owner,));
     let registry_client = RampRegistryContractClient::new(&env, &registry_id);
-    registry_client.initialize(&owner);
 
     let auth_onramp = Address::generate(&env);
     register_onramp_for_chain(&env, &registry_client, DEFAULT_REMOTE_CHAIN, &auth_onramp);
@@ -645,19 +656,21 @@ fn setup_env_with_rmn() -> (
 
     let (router, rmn_proxy, rmn_remote_client) = setup_router_with_rmn(&env, &owner);
 
-    let pool_id = env.register(BurnMintTokenPoolContract, ());
-    let pool_client = BurnMintTokenPoolContractClient::new(&env, &pool_id);
+    let (token_address, token_client) = register_bnm_token(&env);
 
-    let (token_address, _token_client) = register_bnm_token(&env, &pool_id);
-
-    pool_client.initialize(
-        &owner,
-        &token_address,
-        &7u32,
-        &router,
-        &registry_client.address,
-        &rmn_proxy,
+    let pool_id = env.register(
+        BurnMintTokenPoolContract,
+        (
+            &owner,
+            &token_address,
+            &7u32,
+            &router,
+            &registry_client.address,
+            &rmn_proxy,
+        ),
     );
+    let pool_client = BurnMintTokenPoolContractClient::new(&env, &pool_id);
+    hand_mint_to_pool(&token_client, &pool_id);
 
     (
         env,
@@ -765,10 +778,9 @@ fn test_release_or_mint_reverts_when_remote_chain_cursed() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")] // AlreadyInitialized
-fn test_initialize_twice_rejected() {
+fn test_initialize_is_not_exported() {
     let (
-        _env,
+        env,
         pool_client,
         owner,
         token_address,
@@ -778,16 +790,26 @@ fn test_initialize_twice_rejected() {
         _stub_client,
         _auth_onramp,
     ) = setup_env();
-    let router = Address::generate(&_env);
-    let rmn_proxy = Address::generate(&_env);
-    pool_client.initialize(
-        &owner,
-        &token_address,
-        &7u32,
-        &router,
-        &registry_client.address,
-        &rmn_proxy,
+    let args = vec![
+        &env,
+        owner.to_val(),
+        token_address.to_val(),
+        7u32.into_val(&env),
+        Address::generate(&env).to_val(),
+        registry_client.address.to_val(),
+        Address::generate(&env).to_val(),
+    ];
+    let res = env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &pool_client.address,
+        &Symbol::new(&env, "initialize"),
+        args.clone(),
     );
+    let missing = env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &pool_client.address,
+        &Symbol::new(&env, "no_such_function"),
+        args,
+    );
+    assert_eq!(res, missing, "initialize must fail as a missing function");
 }
 
 #[test]
@@ -1061,29 +1083,31 @@ fn test_release_or_mint_scales_down_remote_more_decimals() {
     env.mock_all_auths_allowing_non_root_auth();
 
     let owner = Address::generate(&env);
-    let registry_id = env.register(RampRegistryContract, ());
+    let registry_id = env.register(RampRegistryContract, (&owner,));
     let registry_client = RampRegistryContractClient::new(&env, &registry_id);
-    registry_client.initialize(&owner);
     let auth_onramp = Address::generate(&env);
     register_onramp_for_chain(&env, &registry_client, DEFAULT_REMOTE_CHAIN, &auth_onramp);
 
     let stub_id = env.register(inbound_release_stub::PoolInboundReleaseStub, ());
     let stub_client = inbound_release_stub::PoolInboundReleaseStubClient::new(&env, &stub_id);
 
-    let pool_id = env.register(BurnMintTokenPoolContract, ());
-    let pool_client = BurnMintTokenPoolContractClient::new(&env, &pool_id);
-    let (token_address, token_client) = register_bnm_token(&env, &pool_id);
+    let (token_address, token_client) = register_bnm_token(&env);
 
     let local_decimals: u32 = 6;
     let (router, rmn_proxy, _rmn_remote) = setup_router_with_rmn(&env, &owner);
-    pool_client.initialize(
-        &owner,
-        &token_address,
-        &local_decimals,
-        &router,
-        &registry_client.address,
-        &rmn_proxy,
+    let pool_id = env.register(
+        BurnMintTokenPoolContract,
+        (
+            &owner,
+            &token_address,
+            &local_decimals,
+            &router,
+            &registry_client.address,
+            &rmn_proxy,
+        ),
     );
+    let pool_client = BurnMintTokenPoolContractClient::new(&env, &pool_id);
+    hand_mint_to_pool(&token_client, &pool_id);
 
     let remote_chain: u64 = DEFAULT_REMOTE_CHAIN;
     pool_client.apply_chain_updates(
@@ -1118,29 +1142,31 @@ fn test_release_or_mint_scales_up_remote_fewer_decimals() {
     env.mock_all_auths_allowing_non_root_auth();
 
     let owner = Address::generate(&env);
-    let registry_id = env.register(RampRegistryContract, ());
+    let registry_id = env.register(RampRegistryContract, (&owner,));
     let registry_client = RampRegistryContractClient::new(&env, &registry_id);
-    registry_client.initialize(&owner);
     let auth_onramp = Address::generate(&env);
     register_onramp_for_chain(&env, &registry_client, DEFAULT_REMOTE_CHAIN, &auth_onramp);
 
     let stub_id = env.register(inbound_release_stub::PoolInboundReleaseStub, ());
     let stub_client = inbound_release_stub::PoolInboundReleaseStubClient::new(&env, &stub_id);
 
-    let pool_id = env.register(BurnMintTokenPoolContract, ());
-    let pool_client = BurnMintTokenPoolContractClient::new(&env, &pool_id);
-    let (token_address, token_client) = register_bnm_token(&env, &pool_id);
+    let (token_address, token_client) = register_bnm_token(&env);
 
     let local_decimals: u32 = 9;
     let (router, rmn_proxy, _rmn_remote) = setup_router_with_rmn(&env, &owner);
-    pool_client.initialize(
-        &owner,
-        &token_address,
-        &local_decimals,
-        &router,
-        &registry_client.address,
-        &rmn_proxy,
+    let pool_id = env.register(
+        BurnMintTokenPoolContract,
+        (
+            &owner,
+            &token_address,
+            &local_decimals,
+            &router,
+            &registry_client.address,
+            &rmn_proxy,
+        ),
     );
+    let pool_client = BurnMintTokenPoolContractClient::new(&env, &pool_id);
+    hand_mint_to_pool(&token_client, &pool_id);
 
     let remote_chain: u64 = DEFAULT_REMOTE_CHAIN;
     pool_client.apply_chain_updates(
@@ -1410,28 +1436,29 @@ fn test_apply_chain_updates_rejects_empty_remote_pool_element() {
 }
 
 #[test]
-fn test_initialize_rejects_decimals_above_uint8() {
+#[should_panic(expected = "Error(Contract, #309)")] // InvalidPoolTokenDecimals
+fn test_constructor_rejects_decimals_above_uint8() {
     let env = Env::default();
     env.mock_all_auths_allowing_non_root_auth();
 
-    let pool_id = env.register(BurnMintTokenPoolContract, ());
-    let pool_client = BurnMintTokenPoolContractClient::new(&env, &pool_id);
     let owner = Address::generate(&env);
-    let (token_address, _token_client) = register_bnm_token(&env, &pool_id);
+    let (token_address, _token_client) = register_bnm_token(&env);
 
     let router = Address::generate(&env);
     let ramp_registry = Address::generate(&env);
     let rmn_proxy = Address::generate(&env);
 
-    let r = pool_client.try_initialize(
-        &owner,
-        &token_address,
-        &256u32,
-        &router,
-        &ramp_registry,
-        &rmn_proxy,
+    env.register(
+        BurnMintTokenPoolContract,
+        (
+            &owner,
+            &token_address,
+            &256u32,
+            &router,
+            &ramp_registry,
+            &rmn_proxy,
+        ),
     );
-    assert_eq!(r, Err(Ok(CCIPError::InvalidPoolTokenDecimals)));
 }
 
 // ================================================================
@@ -2924,16 +2951,18 @@ fn test_get_required_ccvs_real_advanced_pool_hooks() {
         _auth_onramp,
     ) = setup_env();
 
-    let hooks_id = env.register(AdvancedPoolHooksContract, ());
-    let hooks_client = AdvancedPoolHooksContractClient::new(&env, &hooks_id);
     let hooks_owner = Address::generate(&env);
-    hooks_client.initialize(
-        &hooks_owner,
-        &Vec::new(&env),
-        &0i128,
-        &Vec::new(&env),
-        &None,
+    let hooks_id = env.register(
+        AdvancedPoolHooksContract,
+        (
+            &hooks_owner,
+            &Vec::<Address>::new(&env),
+            &0i128,
+            &Vec::<Address>::new(&env),
+            &None::<Address>,
+        ),
     );
+    let hooks_client = AdvancedPoolHooksContractClient::new(&env, &hooks_id);
 
     pool_client.set_advanced_pool_hooks(&hooks_id);
 
@@ -2983,17 +3012,19 @@ fn test_get_required_ccvs_threshold_through_pool() {
         _auth_onramp,
     ) = setup_env();
 
-    let hooks_id = env.register(AdvancedPoolHooksContract, ());
-    let hooks_client = AdvancedPoolHooksContractClient::new(&env, &hooks_id);
     let hooks_owner = Address::generate(&env);
     // threshold_amount = 1_000 configured up front.
-    hooks_client.initialize(
-        &hooks_owner,
-        &Vec::new(&env),
-        &1_000i128,
-        &Vec::new(&env),
-        &None,
+    let hooks_id = env.register(
+        AdvancedPoolHooksContract,
+        (
+            &hooks_owner,
+            &Vec::<Address>::new(&env),
+            &1_000i128,
+            &Vec::<Address>::new(&env),
+            &None::<Address>,
+        ),
     );
+    let hooks_client = AdvancedPoolHooksContractClient::new(&env, &hooks_id);
     pool_client.set_advanced_pool_hooks(&hooks_id);
 
     let base = Address::generate(&env);
@@ -3051,16 +3082,18 @@ fn test_get_required_ccvs_inbound_through_pool() {
         _auth_onramp,
     ) = setup_env();
 
-    let hooks_id = env.register(AdvancedPoolHooksContract, ());
-    let hooks_client = AdvancedPoolHooksContractClient::new(&env, &hooks_id);
     let hooks_owner = Address::generate(&env);
-    hooks_client.initialize(
-        &hooks_owner,
-        &Vec::new(&env),
-        &0i128,
-        &Vec::new(&env),
-        &None,
+    let hooks_id = env.register(
+        AdvancedPoolHooksContract,
+        (
+            &hooks_owner,
+            &Vec::<Address>::new(&env),
+            &0i128,
+            &Vec::<Address>::new(&env),
+            &None::<Address>,
+        ),
     );
+    let hooks_client = AdvancedPoolHooksContractClient::new(&env, &hooks_id);
     pool_client.set_advanced_pool_hooks(&hooks_id);
 
     let inc = Address::generate(&env);
@@ -3110,17 +3143,19 @@ fn test_get_required_ccvs_inbound_downscales_source_amount() {
         _auth_onramp,
     ) = setup_env();
 
-    let hooks_id = env.register(AdvancedPoolHooksContract, ());
-    let hooks_client = AdvancedPoolHooksContractClient::new(&env, &hooks_id);
     let hooks_owner = Address::generate(&env);
     // Threshold in local units: 1_000_000_000 = 100 tokens at 7 decimals.
-    hooks_client.initialize(
-        &hooks_owner,
-        &Vec::new(&env),
-        &1_000_000_000i128,
-        &Vec::new(&env),
-        &None,
+    let hooks_id = env.register(
+        AdvancedPoolHooksContract,
+        (
+            &hooks_owner,
+            &Vec::<Address>::new(&env),
+            &1_000_000_000i128,
+            &Vec::<Address>::new(&env),
+            &None::<Address>,
+        ),
     );
+    let hooks_client = AdvancedPoolHooksContractClient::new(&env, &hooks_id);
     pool_client.set_advanced_pool_hooks(&hooks_id);
 
     let base = Address::generate(&env);
@@ -3185,17 +3220,19 @@ fn test_get_required_ccvs_inbound_upscales_source_amount() {
         _auth_onramp,
     ) = setup_env();
 
-    let hooks_id = env.register(AdvancedPoolHooksContract, ());
-    let hooks_client = AdvancedPoolHooksContractClient::new(&env, &hooks_id);
     let hooks_owner = Address::generate(&env);
     // Threshold in local units: 10_000_000 = 1 token at 7 decimals.
-    hooks_client.initialize(
-        &hooks_owner,
-        &Vec::new(&env),
-        &10_000_000i128,
-        &Vec::new(&env),
-        &None,
+    let hooks_id = env.register(
+        AdvancedPoolHooksContract,
+        (
+            &hooks_owner,
+            &Vec::<Address>::new(&env),
+            &10_000_000i128,
+            &Vec::<Address>::new(&env),
+            &None::<Address>,
+        ),
     );
+    let hooks_client = AdvancedPoolHooksContractClient::new(&env, &hooks_id);
     pool_client.set_advanced_pool_hooks(&hooks_id);
 
     let base = Address::generate(&env);
@@ -3267,16 +3304,18 @@ fn test_get_required_ccvs_outbound_subtracts_pool_fee() {
     );
     apply_fee_config(&env, &pool_client, DEFAULT_REMOTE_CHAIN, 1_000, 0);
 
-    let hooks_id = env.register(AdvancedPoolHooksContract, ());
-    let hooks_client = AdvancedPoolHooksContractClient::new(&env, &hooks_id);
     let hooks_owner = Address::generate(&env);
-    hooks_client.initialize(
-        &hooks_owner,
-        &Vec::new(&env),
-        &91i128,
-        &Vec::new(&env),
-        &None,
+    let hooks_id = env.register(
+        AdvancedPoolHooksContract,
+        (
+            &hooks_owner,
+            &Vec::<Address>::new(&env),
+            &91i128,
+            &Vec::<Address>::new(&env),
+            &None::<Address>,
+        ),
     );
+    let hooks_client = AdvancedPoolHooksContractClient::new(&env, &hooks_id);
     pool_client.set_advanced_pool_hooks(&hooks_id);
 
     let base = Address::generate(&env);
@@ -3345,18 +3384,19 @@ fn test_lock_or_burn_gated_by_real_hooks_allowlist() {
 
     // Wire real hooks with a one-sender allowlist.
     let allowed = Address::generate(&env);
-    let hooks_id = env.register(AdvancedPoolHooksContract, ());
-    let hooks_client = AdvancedPoolHooksContractClient::new(&env, &hooks_id);
     let hooks_owner = Address::generate(&env);
     // Authorize the pool itself so its `preflight_check(caller=pool)` call
     // passes the EVM `_validateCaller` analogue (only authorized pools may invoke
     // the hooks).
-    hooks_client.initialize(
-        &hooks_owner,
-        &vec![&env, allowed.clone()],
-        &0i128,
-        &vec![&env, pool_client.address.clone()],
-        &None,
+    let hooks_id = env.register(
+        AdvancedPoolHooksContract,
+        (
+            &hooks_owner,
+            &vec![&env, allowed.clone()],
+            &0i128,
+            &vec![&env, pool_client.address.clone()],
+            &None::<Address>,
+        ),
     );
     pool_client.set_advanced_pool_hooks(&hooks_id);
 
@@ -4307,22 +4347,23 @@ fn upgraded_event_hash(env: &Env, contract: &Address) -> BytesN<32> {
     panic!("expected Upgraded event with new_wasm_hash from contract");
 }
 
-/// Minimal initialized pool: `initialize` only stores its address args (it does
-/// not call into the token/router/ramp/registry/rmn at init), so dummy
+/// Minimal constructed pool: the constructor only stores its address args (it
+/// does not call into the token/router/ramp/registry/rmn), so dummy
 /// `Address::generate` values suffice for an upgrade test.
 fn setup_pool_for_upgrade(env: &Env) -> BurnMintTokenPoolContractClient<'static> {
-    let contract_id = env.register(BurnMintTokenPoolContract, ());
-    let client = BurnMintTokenPoolContractClient::new(env, &contract_id);
     let owner = Address::generate(env);
-    client.initialize(
-        &owner,
-        &Address::generate(env),
-        &18,
-        &Address::generate(env),
-        &Address::generate(env),
-        &Address::generate(env),
+    let contract_id = env.register(
+        BurnMintTokenPoolContract,
+        (
+            &owner,
+            &Address::generate(env),
+            &18u32,
+            &Address::generate(env),
+            &Address::generate(env),
+            &Address::generate(env),
+        ),
     );
-    client
+    BurnMintTokenPoolContractClient::new(env, &contract_id)
 }
 
 #[test]
@@ -4359,9 +4400,8 @@ fn test_upgrade_by_owner_swaps_executable_and_emits_event() {
 fn test_upgrade_by_non_owner_rejected() {
     let env = Env::default();
     // No `mock_all_auths`: nobody is authorized, so `require_owner` ->
-    // `owner.require_auth()` fails. `initialize` needs no auth (it only stores
-    // its args + guards against double-init), so the contract is set up with
-    // the owner stored.
+    // `owner.require_auth()` fails. The constructor needs no auth, so the
+    // contract is still created with the owner stored.
     let client = setup_pool_for_upgrade(&env);
 
     let hash = env.deployer().upload_contract_wasm(UPGRADE_TARGET_WASM);

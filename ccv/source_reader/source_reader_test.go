@@ -538,7 +538,9 @@ func TestFetchMessageSentEvents(t *testing.T) {
 		req := f.Requests()[0]
 		require.Len(t, req.Filters, 1)
 		assert.Equal(t, []string{testOnRampID}, req.Filters[0].ContractIDs)
-		assert.Equal(t, scval.SymbolToScValPtr("transfer"), req.Filters[0].Topics[0][0].ScVal)
+		want, err := scval.SymbolToScValView("transfer")
+		require.NoError(t, err)
+		assert.Equal(t, want, req.Filters[0].Topics[0][0].ScVal)
 	})
 
 	t.Run("rejects ledger numbers beyond uint32", func(t *testing.T) {

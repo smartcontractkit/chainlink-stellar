@@ -7,16 +7,6 @@
 /// them for inbound rate limiting.
 #[soroban_sdk::contractclient(name = "TokenPoolClient")]
 pub trait TokenPoolInterface {
-    fn initialize(
-        env: soroban_sdk::Env,
-        owner: soroban_sdk::Address,
-        token: soroban_sdk::Address,
-        token_decimals: u32,
-        router: soroban_sdk::Address,
-        ramp_registry: soroban_sdk::Address,
-        rmn_proxy: soroban_sdk::Address,
-    ) -> Result<(), CCIPError>;
-
     fn type_and_version(env: soroban_sdk::Env) -> soroban_sdk::String;
 
     fn lock_or_burn(
@@ -220,7 +210,7 @@ pub trait TokenPoolInterface {
 
     fn get_ramp_registry(env: soroban_sdk::Env) -> Option<soroban_sdk::Address>;
 
-    /// RMN proxy set once at `initialize` and immutable thereafter (mirrors EVM
+    /// RMN proxy set once in the constructor and immutable thereafter (mirrors EVM
     /// `TokenPool`'s `immutable i_rmnProxy` constructor arg — there is NO
     /// `set_rmn_proxy` entrypoint). Consulted by `lock_or_burn` / `release_or_mint`
     /// for remote-chain curse checks.

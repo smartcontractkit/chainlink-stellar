@@ -576,7 +576,9 @@ func TestGetEventsInRange_InclusiveRangeAndFilter(t *testing.T) {
 	assert.Equal(t, []string{testStellarContractID}, filter.ContractIDs)
 	require.Len(t, filter.Topics, 1)
 	require.Len(t, filter.Topics[0], 2, "topic symbol followed by a zero-or-more wildcard")
-	assert.Equal(t, scval.SymbolToScValPtr("topic"), filter.Topics[0][0].ScVal)
+	want, err := scval.SymbolToScValView("topic")
+	require.NoError(t, err)
+	assert.Equal(t, want, filter.Topics[0][0].ScVal)
 	require.NotNil(t, filter.Topics[0][1].Wildcard)
 	assert.Equal(t, protocolrpc.WildCardZeroOrMore, *filter.Topics[0][1].Wildcard)
 }

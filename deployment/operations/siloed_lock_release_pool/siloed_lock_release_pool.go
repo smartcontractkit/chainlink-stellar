@@ -1,12 +1,12 @@
 package siloed_lock_release_pool
 
 import (
-	"fmt"
-
 	cldfops "github.com/smartcontractkit/chainlink-deployments-framework/operations"
 	slrbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/siloed_lock_release_pool"
 	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/operations/stellardeps"
+	poolops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/token_pool"
+	"github.com/stellar/go-stellar-sdk/xdr"
 )
 
 // ContractType labels siloed lock-release pool contracts.
@@ -15,40 +15,13 @@ const ContractType = "SiloedLockReleasePool"
 // Deploy uploads pools_siloed_lock_release_pool.wasm.
 var Deploy = stellarops.NewDeployOperation("siloed-lock-release-pool:deploy", "Deploys the siloed lock-release pool Soroban contract from WASM")
 
-// InitializeInput matches siloed lock-release pool `initialize`.
-type InitializeInput struct {
-	ContractID    string `json:"contract_id"`
-	Owner         string `json:"owner"`
-	Token         string `json:"token"`
-	TokenDecimals uint32 `json:"token_decimals"`
-	Router        string `json:"router"`
-	RampRegistry  string `json:"ramp_registry"`
-	// RmnProxy is the RMN proxy stored immutably on the pool at initialize (mirrors EVM
-	// TokenPool's `immutable i_rmnProxy` constructor arg — there is NO set_rmn_proxy
-	// entrypoint). The pool consults it directly for curse checks in
-	// lock_or_burn/release_or_mint. Must match the Router's RMN proxy and be non-empty
-	// (EVM parity: the constructor reverts on the zero address; Soroban has no zero
-	// address, so the op enforces non-empty here).
-	RmnProxy string `json:"rmn_proxy"`
+// ConstructorArgs validates in and encodes the siloed lock-release pool __constructor arguments.
+func ConstructorArgs(in poolops.ConstructorInput) ([]xdr.ScVal, error) {
+	if err := in.Validate(); err != nil {
+		return nil, err
+	}
+	return slrbindings.ConstructorArgs(in.Owner, in.Token, in.TokenDecimals, in.Router, in.RampRegistry, in.RmnProxy)
 }
-
-// Initialize calls siloed lock-release pool `initialize` with owner, token, router, ramp
-// registry, and the immutable RMN proxy (EVM `immutable i_rmnProxy` parity — set once, no setter).
-var Initialize = cldfops.NewOperation(
-	"siloed-lock-release-pool:initialize",
-	stellarops.ContractDeploymentVersion,
-	"Initializes siloed lock-release pool with owner, token, router, ramp registry, and RMN proxy",
-	func(b cldfops.Bundle, d stellardeps.StellarDeps, in InitializeInput) (stellarops.Void, error) {
-		if in.RmnProxy == "" {
-			return stellarops.Void{}, fmt.Errorf("siloed lock-release pool initialize: rmn_proxy is required (EVM i_rmnProxy parity, no zero address)")
-		}
-		c := slrbindings.NewSiloedLockReleasePoolClient(d.Invoker, in.ContractID)
-		if err := c.Initialize(b.GetContext(), in.Owner, in.Token, in.TokenDecimals, in.Router, in.RampRegistry, in.RmnProxy); err != nil {
-			return stellarops.Void{}, err
-		}
-		return stellarops.Void{}, nil
-	},
-)
 
 // TransferOwnershipInput starts two-step ownership transfer.
 type TransferOwnershipInput struct {

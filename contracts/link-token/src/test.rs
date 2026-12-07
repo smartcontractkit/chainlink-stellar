@@ -8,7 +8,7 @@ use soroban_sdk::{
 
 use crate::{LinkTokenContract, LinkTokenContractClient};
 
-/// Fresh env + deployed LINK token initialized with `admin`, named
+/// Fresh env + LINK token constructed with `admin`, named
 /// "ChainLink Token" / "LINK" / 7 decimals (the EVM LINK name/symbol; the
 /// decimals are the deliberate Stellar divergence from EVM's 18). All auths
 /// mocked so admin entrypoints (mint, set_admin) are reachable in
@@ -22,15 +22,16 @@ fn setup() -> (
     env.mock_all_auths_allowing_non_root_auth();
 
     let admin = soroban_sdk::Address::generate(&env);
-    let contract_id = env.register(LinkTokenContract, ());
-    let client = LinkTokenContractClient::new(&env, &contract_id);
-
-    client.initialize(
-        &admin,
-        &String::from_str(&env, "ChainLink Token"),
-        &String::from_str(&env, "LINK"),
-        &7u32,
+    let contract_id = env.register(
+        LinkTokenContract,
+        (
+            &admin,
+            &String::from_str(&env, "ChainLink Token"),
+            &String::from_str(&env, "LINK"),
+            &7u32,
+        ),
     );
+    let client = LinkTokenContractClient::new(&env, &contract_id);
 
     (env, client, admin)
 }
@@ -40,7 +41,7 @@ fn setup() -> (
 // ============================================================
 
 #[test]
-fn test_initialize_sets_metadata_and_admin() {
+fn test_constructor_sets_metadata_and_admin() {
     let (env, client, admin) = setup();
     assert_eq!(client.admin(), admin);
     assert_eq!(client.decimals(), 7);
@@ -53,26 +54,50 @@ fn test_initialize_sets_metadata_and_admin() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #1)")] // AlreadyInitialized
-fn test_double_initialize_fails() {
-    let (env, client, _admin) = setup();
-    client.initialize(
-        &soroban_sdk::Address::generate(&env),
-        &String::from_str(&env, "x"),
-        &String::from_str(&env, "x"),
-        &7u32,
-    );
+fn test_constructor_makes_admin_the_primary_minter() {
+    let (env, client, admin) = setup();
+    assert_eq!(client.get_minters(), soroban_sdk::vec![&env, admin]);
 }
 
 #[test]
-fn test_read_before_initialize_panics() {
+fn test_initialize_is_not_exported() {
+    let (env, client, admin) = setup();
+    let args = soroban_sdk::vec![
+        &env,
+        admin.to_val(),
+        String::from_str(&env, "ChainLink Token").into_val(&env),
+        String::from_str(&env, "LINK").into_val(&env),
+        7u32.into_val(&env),
+    ];
+    let res = env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &client.address,
+        &soroban_sdk::Symbol::new(&env, "initialize"),
+        args.clone(),
+    );
+    let missing = env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &client.address,
+        &soroban_sdk::Symbol::new(&env, "no_such_function"),
+        args,
+    );
+    assert_eq!(res, missing, "initialize must fail as a missing function");
+}
+
+#[test]
+fn test_constructor_requires_admin_auth() {
+    // `register` runs the constructor with recording auths, so the recorded
+    // auth list proves `admin.require_auth()` was demanded.
     let env = soroban_sdk::Env::default();
-    env.mock_all_auths();
-    let contract_id = env.register(LinkTokenContract, ());
-    let client = LinkTokenContractClient::new(&env, &contract_id);
-    // `admin` requires initialization; the try_ variant surfaces the trap as Err.
-    assert!(client.try_admin().is_err());
-    assert!(client.try_decimals().is_err());
+    let admin = soroban_sdk::Address::generate(&env);
+    env.register(
+        LinkTokenContract,
+        (
+            &admin,
+            &String::from_str(&env, "ChainLink Token"),
+            &String::from_str(&env, "LINK"),
+            &7u32,
+        ),
+    );
+    assert!(env.auths().iter().any(|(addr, _)| *addr == admin));
 }
 
 // ============================================================
@@ -86,7 +111,7 @@ fn test_mint_by_admin_credits_recipient() {
     let amount: i128 = 5_000_000;
     client.mint(&recipient, &amount);
     assert_eq!(client.balance(&recipient), amount);
-    // No supply was minted at initialize; total minted == this credit.
+    // No supply is minted at construction; total minted == this credit.
     assert_eq!(client.balance(&admin), 0);
 }
 

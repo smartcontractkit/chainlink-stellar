@@ -81,18 +81,22 @@ type Result struct {
 // ContractTopicFilter builds a contract-event filter for contractID whose
 // leading topics equal the given symbols, followed by any number of further
 // topics.
-func ContractTopicFilter(contractID string, symbols ...string) protocolrpc.EventFilter {
+func ContractTopicFilter(contractID string, symbols ...string) (protocolrpc.EventFilter, error) {
 	zeroOrMore := protocolrpc.WildCardZeroOrMore
 	topic := make(protocolrpc.TopicFilter, 0, len(symbols)+1)
 	for _, s := range symbols {
-		topic = append(topic, protocolrpc.SegmentFilter{ScVal: scval.SymbolToScValPtr(s)})
+		v, err := scval.SymbolToScValView(s)
+		if err != nil {
+			return protocolrpc.EventFilter{}, fmt.Errorf("encode topic symbol %q: %w", s, err)
+		}
+		topic = append(topic, protocolrpc.SegmentFilter{ScVal: v})
 	}
 	topic = append(topic, protocolrpc.SegmentFilter{Wildcard: &zeroOrMore})
 	return protocolrpc.EventFilter{
 		EventType:   protocolrpc.EventTypeSet{protocolrpc.EventTypeContract: nil},
 		ContractIDs: []string{contractID},
 		Topics:      []protocolrpc.TopicFilter{topic},
-	}
+	}, nil
 }
 
 // EndOfLedger returns the greatest cursor position within ledger l; every

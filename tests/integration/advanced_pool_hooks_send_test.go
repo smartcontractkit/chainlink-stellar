@@ -30,7 +30,6 @@ import (
 	"context"
 	"encoding/binary"
 	"math/big"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -79,33 +78,17 @@ func (s *fullStack) deployAdditionalLockReleasePool(
 		t.Fatal("deployAdditionalLockReleasePool requires a prior deployTokenPool (shared TAR + RampRegistry)")
 	}
 
-	deploy := func(name, wasmFile string) string {
-		t.Helper()
-		salt := deployment.GenerateDeterministicSalt(deployerAddr, saltPrefix+"-"+name)
-		p := filepath.Join(projectRoot, "target", "wasm32v1-none", "release", wasmFile)
-		id, err := deployer.DeployContract(ctx, p, salt)
-		if err != nil {
-			t.Fatalf("deploy %s: %v", name, err)
-		}
-		return id
-	}
-
-	s.TokenPoolID = deploy("lock-release-pool", "pools_lock_release_pool.wasm")
+	const tokenPoolDecimals uint32 = 7
+	// The pool constructor takes the lockbox address and checks it supports the token,
+	// so the lockbox is created first.
+	s.LockBoxID = deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "pools_token_lock_box.wasm",
+		saltPrefix+"-token-lock-box", mustCtor(t)(tokenlockboxbindings.ConstructorArgs(deployerAddr, tokenID)))
+	s.LockBoxClient = tokenlockboxbindings.NewTokenLockBoxClient(deployer, s.LockBoxID)
+	s.TokenPoolID = deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "pools_lock_release_pool.wasm",
+		saltPrefix+"-lock-release-pool", mustCtor(t)(lockreleasepoolbindings.ConstructorArgs(
+			deployerAddr, tokenID, tokenPoolDecimals, s.RouterID, s.RampRegistryID, s.RmnProxyID, s.LockBoxID)))
 	s.TokenPoolClient = tokenpoolbindings.NewTokenPoolClient(deployer, s.TokenPoolID)
 	s.LockReleasePoolClient = lockreleasepoolbindings.NewLockReleasePoolClient(deployer, s.TokenPoolID)
-
-	const tokenPoolDecimals uint32 = 7
-	// The lockbox is fixed at pool `initialize` (EVM `i_lockBox` constructor
-	// parity): stand it up first and pass its address into the pool's
-	// `initialize` (8th arg, lock-release-specific entrypoint).
-	s.LockBoxID = deploy("token-lock-box", "pools_token_lock_box.wasm")
-	s.LockBoxClient = tokenlockboxbindings.NewTokenLockBoxClient(deployer, s.LockBoxID)
-	if err := s.LockBoxClient.Initialize(ctx, deployerAddr, tokenID); err != nil {
-		t.Fatalf("TokenLockBox Initialize (additional): %v", err)
-	}
-	if err := s.LockReleasePoolClient.Initialize(ctx, deployerAddr, tokenID, tokenPoolDecimals, s.RouterID, s.RampRegistryID, s.RmnProxyID, s.LockBoxID); err != nil {
-		t.Fatalf("LockReleasePool Initialize (additional): %v", err)
-	}
 	if err := s.LockBoxClient.AddAllowedCallers(ctx, []string{s.TokenPoolID}); err != nil {
 		t.Fatalf("TokenLockBox AddAllowedCallers (additional): %v", err)
 	}
@@ -163,12 +146,9 @@ func TestAdvancedPoolHooksOutboundSend(t *testing.T) {
 	defaultPoolClient := stack.TokenPoolClient
 
 	// --- Wire AdvancedPoolHooks on pool #1 in OUTBOUND AUGMENT mode ---
-	hooksClient, hooksID := deployHooks(ctx, t, projectRoot, deployerAddr, deployer, "outbound-hook")
 	// Owner = deployer (the issuer/pool-owner). Authorized callers = the pool itself
 	// (the pool is the immediate caller of preflight/postflight; EVM `_validateCaller`).
-	if err := hooksClient.Initialize(ctx, deployerAddr, nil, big.NewInt(0), []string{hookPoolID}, nil); err != nil {
-		t.Fatalf("hooks Initialize: %v", err)
-	}
+	hooksClient, hooksID := deployHooks(ctx, t, projectRoot, deployerAddr, deployer, "outbound-hook", nil, big.NewInt(0), []string{hookPoolID})
 	if err := hookPoolClient.SetAdvancedPoolHooks(ctx, hooksID); err != nil {
 		t.Fatalf("pool SetAdvancedPoolHooks: %v", err)
 	}
@@ -417,10 +397,7 @@ func TestAdvancedPoolHooksInboundExecute(t *testing.T) {
 	}
 
 	// --- Wire AdvancedPoolHooks on the pool in INBOUND AUGMENT mode ---
-	hooksClient, hooksID := deployHooks(ctx, t, projectRoot, deployerAddr, deployer, "inbound-hook")
-	if err := hooksClient.Initialize(ctx, deployerAddr, nil, big.NewInt(0), []string{stack.TokenPoolID}, nil); err != nil {
-		t.Fatalf("hooks Initialize: %v", err)
-	}
+	hooksClient, hooksID := deployHooks(ctx, t, projectRoot, deployerAddr, deployer, "inbound-hook", nil, big.NewInt(0), []string{stack.TokenPoolID})
 	if err := stack.TokenPoolClient.SetAdvancedPoolHooks(ctx, hooksID); err != nil {
 		t.Fatalf("pool SetAdvancedPoolHooks: %v", err)
 	}

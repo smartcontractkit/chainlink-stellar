@@ -136,14 +136,16 @@ func newExecutionAttemptPoller(
 	if offrampContractID == "" {
 		return nil, fmt.Errorf("offramp contract ID cannot be empty")
 	}
+	filter, err := eventsfetcher.ContractTopicFilter(offrampContractID, ExecutionStateChangedEventTopic)
+	if err != nil {
+		return nil, fmt.Errorf("build ExecutionStateChanged filter: %w", err)
+	}
 
 	return &StellarExecutionAttemptPoller{
 		lggr:              lggr,
 		rpc:               rpc,
 		offrampContractID: offrampContractID,
-		filters: []protocolrpc.EventFilter{
-			eventsfetcher.ContractTopicFilter(offrampContractID, ExecutionStateChangedEventTopic),
-		},
+		filters:           []protocolrpc.EventFilter{filter},
 		attemptCache: expirable.NewLRU[protocol.Bytes32, []cachedAttempt](
 			defaultAttemptCacheQueueLimit,
 			nil,
@@ -683,8 +685,11 @@ func decodeExecuteArgsToAttempt(args []xdr.ScVal) (*protocol.ExecutionAttempt, e
 // node that has not yet ingested toLedger yields a
 // *eventsfetcher.IncompleteRangeError, so the same range should be retried.
 func GetEventsInRange(ctx context.Context, rpcClient eventsfetcher.Client, contractID string, fromLedger, toLedger uint32, topics []string) ([]protocolrpc.EventInfo, error) {
-	filters := []protocolrpc.EventFilter{eventsfetcher.ContractTopicFilter(contractID, topics...)}
-	res, err := eventsfetcher.FetchRange(ctx, rpcClient, filters, fromLedger, toLedger, eventsfetcher.Options{})
+	filter, err := eventsfetcher.ContractTopicFilter(contractID, topics...)
+	if err != nil {
+		return nil, err
+	}
+	res, err := eventsfetcher.FetchRange(ctx, rpcClient, []protocolrpc.EventFilter{filter}, fromLedger, toLedger, eventsfetcher.Options{})
 	if err != nil {
 		return nil, err
 	}

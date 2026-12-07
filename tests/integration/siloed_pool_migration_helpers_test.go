@@ -5,7 +5,6 @@ package integration
 import (
 	"context"
 	"math/big"
-	"path/filepath"
 	"testing"
 
 	rampregistrybindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/ramp_registry"
@@ -49,42 +48,22 @@ func (s *fullStack) deploySiloedTokenPool(
 ) *siloedPoolAssets {
 	t.Helper()
 
-	deploy := func(name, wasmFile string) string {
-		t.Helper()
-		salt := deployment.GenerateDeterministicSalt(deployerAddr, saltPrefix+"-"+name)
-		p := filepath.Join(projectRoot, "target", "wasm32v1-none", "release", wasmFile)
-		id, err := deployer.DeployContract(ctx, p, salt)
-		if err != nil {
-			t.Fatalf("deploy %s: %v", name, err)
-		}
-		return id
-	}
-
 	if s.TokenAdminRegistryID == "" {
-		s.TokenAdminRegistryID = deploy("token-admin-registry", "token_admin_registry.wasm")
+		s.TokenAdminRegistryID = deployTokenAdminRegistry(ctx, t, projectRoot, deployer, deployerAddr, saltPrefix+"-token-admin-registry")
 		s.TokenAdminRegistryClient = tarbindings.NewTokenAdminRegistryClient(deployer, s.TokenAdminRegistryID)
-		if err := s.TokenAdminRegistryClient.Initialize(ctx, deployerAddr); err != nil {
-			t.Fatalf("TokenAdminRegistry Initialize: %v", err)
-		}
 	} else if s.TokenAdminRegistryClient == nil {
 		s.TokenAdminRegistryClient = tarbindings.NewTokenAdminRegistryClient(deployer, s.TokenAdminRegistryID)
 	}
 
-	lockBoxID := deploy("token-lock-box", "pools_token_lock_box.wasm")
+	lockBoxID := deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "pools_token_lock_box.wasm",
+		saltPrefix+"-token-lock-box", mustCtor(t)(tlbbindings.ConstructorArgs(deployerAddr, tokenID)))
 	lockBoxClient := tlbbindings.NewTokenLockBoxClient(deployer, lockBoxID)
-	if err := lockBoxClient.Initialize(ctx, deployerAddr, tokenID); err != nil {
-		t.Fatalf("TokenLockBox Initialize: %v", err)
-	}
-
-	poolID := deploy("siloed-lock-release-pool", "pools_siloed_lock_release_pool.wasm")
-	poolClient := slrbindings.NewSiloedLockReleasePoolClient(deployer, poolID)
+	requireNoInitializeExport(ctx, t, deployer, lockBoxID)
 
 	if s.RampRegistryID == "" {
-		s.RampRegistryID = deploy("ramp-registry", "ccip_ramp_registry.wasm")
+		s.RampRegistryID = deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "ccip_ramp_registry.wasm",
+			saltPrefix+"-ramp-registry", mustCtor(t)(rampregistrybindings.ConstructorArgs(deployerAddr)))
 		s.RampRegistryClient = rampregistrybindings.NewRampRegistryClient(deployer, s.RampRegistryID)
-		if err := s.RampRegistryClient.Initialize(ctx, deployerAddr); err != nil {
-			t.Fatalf("RampRegistry Initialize: %v", err)
-		}
 	} else if s.RampRegistryClient == nil {
 		s.RampRegistryClient = rampregistrybindings.NewRampRegistryClient(deployer, s.RampRegistryID)
 	}
@@ -105,12 +84,13 @@ func (s *fullStack) deploySiloedTokenPool(
 	if s.RmnProxyID == "" {
 		t.Fatal("fullStack.RmnProxyID is empty; deployFullStack must run before deploySiloedTokenPool")
 	}
-	// RMN proxy set immutably at initialize (EVM `immutable i_rmnProxy` parity — no
-	// set_rmn_proxy entrypoint); same proxy the Router uses, so curse checks resolve
-	// from pool storage instead of reverting #318.
-	if err := poolClient.Initialize(ctx, deployerAddr, tokenID, siloedPoolDecimals, s.RouterID, s.RampRegistryID, s.RmnProxyID); err != nil {
-		t.Fatalf("SiloedLockReleasePool Initialize: %v", err)
-	}
+	// RMN proxy is fixed at construction (EVM `immutable i_rmnProxy` parity); same proxy the
+	// Router uses, so curse checks resolve from pool storage instead of reverting #318.
+	poolID := deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "pools_siloed_lock_release_pool.wasm",
+		saltPrefix+"-siloed-lock-release-pool", mustCtor(t)(slrbindings.ConstructorArgs(
+			deployerAddr, tokenID, siloedPoolDecimals, s.RouterID, s.RampRegistryID, s.RmnProxyID)))
+	poolClient := slrbindings.NewSiloedLockReleasePoolClient(deployer, poolID)
+	requireNoInitializeExport(ctx, t, deployer, poolID)
 
 	if err := lockBoxClient.AddAllowedCallers(ctx, []string{poolID, deployerAddr}); err != nil {
 		t.Fatalf("TokenLockBox AddAllowedCallers: %v", err)
@@ -185,19 +165,11 @@ func migrateSiloedTokenPool(
 		t.Fatalf("GetRemoteToken from old pool: %v", err)
 	}
 
-	salt := deployment.GenerateDeterministicSalt(deployerAddr, v2SaltSuffix)
-	wasmPath := filepath.Join(projectRoot, "target", "wasm32v1-none", "release", "pools_siloed_lock_release_pool.wasm")
-	newPoolID, err := deployer.DeployContract(ctx, wasmPath, salt)
-	if err != nil {
-		t.Fatalf("deploy siloed pool v2: %v", err)
-	}
+	// RMN proxy is fixed at construction (EVM `immutable i_rmnProxy` parity); same proxy the Router uses.
+	newPoolID := deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "pools_siloed_lock_release_pool.wasm",
+		v2SaltSuffix, mustCtor(t)(slrbindings.ConstructorArgs(
+			deployerAddr, tokenID, siloedPoolDecimals, stack.RouterID, stack.RampRegistryID, stack.RmnProxyID)))
 	newPoolClient := slrbindings.NewSiloedLockReleasePoolClient(deployer, newPoolID)
-
-	// RMN proxy set immutably at initialize (EVM `immutable i_rmnProxy` parity — no
-	// set_rmn_proxy entrypoint); same proxy the Router uses.
-	if err := newPoolClient.Initialize(ctx, deployerAddr, tokenID, siloedPoolDecimals, stack.RouterID, stack.RampRegistryID, stack.RmnProxyID); err != nil {
-		t.Fatalf("SiloedLockReleasePool v2 Initialize: %v", err)
-	}
 	if err := newPoolClient.ApplyChainUpdates(ctx, []slrbindings.ChainUpdate{{
 		RemoteChainSelector:       remoteChainSelector,
 		RemotePoolAddresses:       remotePools,

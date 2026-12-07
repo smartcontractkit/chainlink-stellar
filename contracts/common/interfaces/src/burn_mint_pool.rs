@@ -15,15 +15,6 @@ pub trait BurnMintPoolInterface {
     ) -> Result<(), CCIPError>;
     fn get_token(env: soroban_sdk::Env) -> Result<soroban_sdk::Address, CCIPError>;
     fn get_router(env: soroban_sdk::Env) -> Option<soroban_sdk::Address>;
-    fn initialize(
-        env: soroban_sdk::Env,
-        owner: soroban_sdk::Address,
-        token: soroban_sdk::Address,
-        token_decimals: u32,
-        router: soroban_sdk::Address,
-        ramp_registry: soroban_sdk::Address,
-        rmn_proxy: soroban_sdk::Address,
-    ) -> Result<(), CCIPError>;
     fn set_router(env: soroban_sdk::Env, router: soroban_sdk::Address) -> Result<(), CCIPError>;
     fn lock_or_burn(
         env: soroban_sdk::Env,
@@ -32,6 +23,15 @@ pub trait BurnMintPoolInterface {
         requested_finality: u32,
         token_args: soroban_sdk::Bytes,
     ) -> Result<LockOrBurnOut, CCIPError>;
+    fn __constructor(
+        env: soroban_sdk::Env,
+        owner: soroban_sdk::Address,
+        token: soroban_sdk::Address,
+        token_decimals: u32,
+        router: soroban_sdk::Address,
+        ramp_registry: soroban_sdk::Address,
+        rmn_proxy: soroban_sdk::Address,
+    ) -> Result<(), CCIPError>;
     fn get_fee_admin(env: soroban_sdk::Env) -> Option<soroban_sdk::Address>;
     fn get_rmn_proxy(env: soroban_sdk::Env) -> Option<soroban_sdk::Address>;
     fn set_fee_admin(

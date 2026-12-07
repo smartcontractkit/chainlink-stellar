@@ -27,7 +27,6 @@ package integration
 import (
 	"context"
 	"math/big"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -54,15 +53,12 @@ func poolOutbound() tokenpoolbindings.MessageDirection {
 	return tokenpoolbindings.MessageDirection{Outbound: &tokenpoolbindings.MessageDirectionOutbound{}}
 }
 
-// deployHooks deploys the AdvancedPoolHooks WASM and returns a client + id.
-func deployHooks(ctx context.Context, t *testing.T, projectRoot, deployerAddr string, deployer *deployment.Deployer, saltSuffix string) (*advancedpoolhooksbindings.AdvancedPoolHooksClient, string) {
+// deployHooks creates the AdvancedPoolHooks WASM with its constructor config and returns a client + id.
+func deployHooks(ctx context.Context, t *testing.T, projectRoot, deployerAddr string, deployer *deployment.Deployer, saltSuffix string, allowlist []string, thresholdAmount *big.Int, authorizedCallers []string) (*advancedpoolhooksbindings.AdvancedPoolHooksClient, string) {
 	t.Helper()
-	wasmPath := filepath.Join(projectRoot, "target", "wasm32v1-none", "release", "pools_advanced_pool_hooks.wasm")
-	salt := deployment.GenerateDeterministicSalt(deployerAddr, "test-advanced-pool-hooks-"+saltSuffix)
-	contractID, err := deployer.DeployContract(ctx, wasmPath, salt)
-	if err != nil {
-		t.Fatalf("Deploy AdvancedPoolHooks: %v", err)
-	}
+	contractID := deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "pools_advanced_pool_hooks.wasm",
+		"test-advanced-pool-hooks-"+saltSuffix, mustCtor(t)(advancedpoolhooksbindings.ConstructorArgs(
+			deployerAddr, allowlist, thresholdAmount, authorizedCallers, nil)))
 	return advancedpoolhooksbindings.NewAdvancedPoolHooksClient(deployer, contractID), contractID
 }
 
@@ -77,12 +73,10 @@ func TestAdvancedPoolHooks(t *testing.T) {
 	projectRoot, deployerKP, deployer, _, _, _ := GetIsolatedTestEnv(ctx, t)
 	deployerAddr := deployerKP.Address()
 
-	t.Run("deploy, initialize, and verify readers", func(t *testing.T) {
-		client, _ := deployHooks(ctx, t, projectRoot, deployerAddr, deployer, "readers")
+	t.Run("deploy and verify readers", func(t *testing.T) {
 		// No allowlist, no threshold.
-		if err := client.Initialize(ctx, deployerAddr, nil, big.NewInt(0), nil, nil); err != nil {
-			t.Fatalf("Initialize: %v", err)
-		}
+		client, hooksID := deployHooks(ctx, t, projectRoot, deployerAddr, deployer, "readers", nil, big.NewInt(0), nil)
+		requireNoInitializeExport(ctx, t, deployer, hooksID)
 
 		tv, err := client.TypeAndVersion(ctx)
 		if err != nil {
@@ -111,10 +105,7 @@ func TestAdvancedPoolHooks(t *testing.T) {
 	})
 
 	t.Run("apply ccv config and read back through get_required_ccvs", func(t *testing.T) {
-		client, _ := deployHooks(ctx, t, projectRoot, deployerAddr, deployer, "ccv-config")
-		if err := client.Initialize(ctx, deployerAddr, nil, big.NewInt(0), nil, nil); err != nil {
-			t.Fatalf("Initialize: %v", err)
-		}
+		client, _ := deployHooks(ctx, t, projectRoot, deployerAddr, deployer, "ccv-config", nil, big.NewInt(0), nil)
 
 		ccvA := helpers.GenerateMockContractID(t, deployerAddr, "aph-ccv-a")
 		ccvB := helpers.GenerateMockContractID(t, deployerAddr, "aph-ccv-b")
@@ -161,11 +152,8 @@ func TestAdvancedPoolHooks(t *testing.T) {
 	})
 
 	t.Run("threshold amount appends additional ccvs at or above threshold", func(t *testing.T) {
-		client, _ := deployHooks(ctx, t, projectRoot, deployerAddr, deployer, "threshold")
 		// threshold_amount = 1000 configured up front.
-		if err := client.Initialize(ctx, deployerAddr, nil, big.NewInt(1000), nil, nil); err != nil {
-			t.Fatalf("Initialize: %v", err)
-		}
+		client, _ := deployHooks(ctx, t, projectRoot, deployerAddr, deployer, "threshold", nil, big.NewInt(1000), nil)
 
 		base := helpers.GenerateMockContractID(t, deployerAddr, "aph-thr-base")
 		extra := helpers.GenerateMockContractID(t, deployerAddr, "aph-thr-extra")
@@ -199,17 +187,14 @@ func TestAdvancedPoolHooks(t *testing.T) {
 	})
 
 	t.Run("sender allowlist gates preflight_check", func(t *testing.T) {
-		client, _ := deployHooks(ctx, t, projectRoot, deployerAddr, deployer, "allowlist")
 		allowed := helpers.GenerateMockContractID(t, deployerAddr, "aph-allowed-sender")
 		stranger := helpers.GenerateMockContractID(t, deployerAddr, "aph-stranger-sender")
-		// Non-empty allowlist at init -> enabled (immutable thereafter). The
+		// Non-empty allowlist at construction -> enabled (immutable thereafter). The
 		// deployer is authorized as a hook caller so the direct PreflightCheck
 		// calls below pass the EVM `_validateCaller` analogue (in production the
 		// authorized caller would be the wired pool; here we exercise preflight
 		// directly, so the tx invoker is the caller).
-		if err := client.Initialize(ctx, deployerAddr, []string{allowed}, big.NewInt(0), []string{deployerAddr}, nil); err != nil {
-			t.Fatalf("Initialize: %v", err)
-		}
+		client, _ := deployHooks(ctx, t, projectRoot, deployerAddr, deployer, "allowlist", []string{allowed}, big.NewInt(0), []string{deployerAddr})
 
 		if enabled, err := client.GetAllowlistEnabled(ctx); err != nil || !enabled {
 			t.Fatalf("allowlist should be enabled, got enabled=%v err=%v", enabled, err)
@@ -253,34 +238,22 @@ func TestAdvancedPoolHooks(t *testing.T) {
 	t.Run("pool delegates get_required_ccvs to a wired hooks contract", func(t *testing.T) {
 		// Deploy a generic token pool (lock-release WASM via the token_pool binding,
 		// same pattern as TestTokenPool) and point it at a real hooks contract.
-		poolWasm := filepath.Join(projectRoot, "target", "wasm32v1-none", "release", "pools_lock_release_pool.wasm")
-		poolSalt := deployment.GenerateDeterministicSalt(deployerAddr, "aph-wired-pool")
-		poolID, err := deployer.DeployContract(ctx, poolWasm, poolSalt)
-		if err != nil {
-			t.Fatalf("Deploy pool: %v", err)
-		}
 		mockToken := helpers.GenerateMockContractID(t, deployerAddr, "aph-pool-token")
 		mockRouter := helpers.GenerateMockContractID(t, deployerAddr, "aph-pool-router")
 		mockRampRegistry := helpers.GenerateMockContractID(t, deployerAddr, "aph-pool-ramp-registry")
 		mockRmnProxy := helpers.GenerateMockContractID(t, deployerAddr, "aph-pool-rmn-proxy")
-		// The lock-release pool's initialize fixes its lockbox (EVM `i_lockBox`
-		// constructor parity) and cross-calls it, so initialize through the
-		// lock_release_pool binding (7 args, incl. lockBoxID) — not the generic
-		// token_pool binding (6 args, which the WASM rejects with
-		// Func(MismatchingParameterLen)). Same pattern as TestTokenPool: the
-		// lockbox never calls the token, so a mock tokenID suffices.
+		// The pool constructor takes the lockbox and cross-calls it, so the lockbox is
+		// created first, and through the lock_release_pool binding (7 args incl. lockBoxID),
+		// not the generic token_pool one. The lockbox never calls the token, so a mock
+		// tokenID suffices (same as TestTokenPool).
 		lockBoxID := deployTestLockBox(ctx, t, deployer, projectRoot, deployerAddr, "aph-wired-pool-lockbox", mockToken)
-		lrPool := lockreleasepoolbindings.NewLockReleasePoolClient(deployer, poolID)
-		if err := lrPool.Initialize(ctx, deployerAddr, mockToken, 7, mockRouter, mockRampRegistry, mockRmnProxy, lockBoxID); err != nil {
-			t.Fatalf("Initialize pool: %v", err)
-		}
+		poolID := deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "pools_lock_release_pool.wasm",
+			"aph-wired-pool", mustCtor(t)(lockreleasepoolbindings.ConstructorArgs(
+				deployerAddr, mockToken, 7, mockRouter, mockRampRegistry, mockRmnProxy, lockBoxID)))
 		pool := tokenpoolbindings.NewTokenPoolClient(deployer, poolID)
 
-		hooksClient, hooksID := deployHooks(ctx, t, projectRoot, deployerAddr, deployer, "wired")
 		// Authorize the wired pool as a hook caller (EVM `_validateCaller` parity).
-		if err := hooksClient.Initialize(ctx, deployerAddr, nil, big.NewInt(0), []string{poolID}, nil); err != nil {
-			t.Fatalf("Initialize hooks: %v", err)
-		}
+		hooksClient, hooksID := deployHooks(ctx, t, projectRoot, deployerAddr, deployer, "wired", nil, big.NewInt(0), []string{poolID})
 		if err := pool.SetAdvancedPoolHooks(ctx, hooksID); err != nil {
 			t.Fatalf("SetAdvancedPoolHooks: %v", err)
 		}

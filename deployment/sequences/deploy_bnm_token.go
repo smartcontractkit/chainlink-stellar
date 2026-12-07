@@ -16,6 +16,7 @@ import (
 	sacops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/sac_token"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/operations/stellardeps"
 	tarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/token_admin_registry"
+	poolops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/token_pool"
 )
 
 // DeployBnmTokenInput configures a BnM token + burn-mint pool onboarding.
@@ -38,9 +39,9 @@ type DeployBnmTokenOutput struct {
 
 // RunDeployBnmToken onboards a CCIP BnM test token as a remotely-issued
 // burn-mint token: it deploys the custom BnM Soroban token (implementing the
-// full `token::StellarAssetInterface`), hands mint authority to a burn-mint
-// token pool via `set_admin`, initializes the pool against the core CCIP stack
-// (Router / RampRegistry / RMN proxy already on the host), and registers the
+// full `token::StellarAssetInterface`), creates a burn-mint token pool against
+// the core CCIP stack (Router / RampRegistry / RMN proxy already on the host),
+// hands mint authority to the pool via `set_admin`, and registers the
 // token↔pool link in the TokenAdminRegistry. No initial supply is minted —
 // supply tracks bridge flow (mint on inbound, burn on outbound).
 //
@@ -114,45 +115,55 @@ func RunDeployBnmToken(
 
 	deployerAddr := host.DeployerKeypair().Address()
 
-	// 1. Deploy the BnM token contract.
-	host.Logger().Info().Str("wasmPath", bnmWasm).Msg("Deploying BnM token contract...")
+	// 1. Create the BnM token: the deployer is the initial admin and hands off to the pool next.
+	host.Logger().Info().Str("wasmPath", bnmWasm).Msg("Creating BnM token contract...")
+	bnmWant := bnmops.ConstructorInput{Admin: deployerAddr, Name: name, Symbol: symbol, Decimals: decimals}
+	bnmArgs, err := bnmops.ConstructorArgs(bnmWant)
+	if err != nil {
+		return DeployBnmTokenOutput{}, fmt.Errorf("encode BnM token constructor args: %w", err)
+	}
 	bnmSalt := stellardeployment.GenerateDeterministicSalt(deployerAddr, "bnm-token")
-	bnmOut, err := execStellarCCIPOp(b, deps, bnmops.Deploy, stellarops.DeployInput{WasmPath: bnmWasm, Salt: bnmSalt})
+	bnmOut, err := execStellarCCIPOp(b, deps, bnmops.Deploy, stellarops.DeployInput{WasmPath: bnmWasm, Salt: bnmSalt, ConstructorArgs: bnmArgs})
 	if err != nil {
 		return DeployBnmTokenOutput{}, fmt.Errorf("deploy BnM token: %w", err)
 	}
 	bnmID := bnmOut.ContractID
-	host.Logger().Info().Str("contractID", bnmID).Msg("BnM token contract deployed")
-
-	// 2. Initialize BnM: deployer is the initial admin (hands off to the pool next).
-	if _, err := execStellarCCIPOp(b, deps, bnmops.Initialize, bnmops.InitializeInput{
-		ContractID: bnmID,
-		Admin:      deployerAddr,
-		Name:       name,
-		Symbol:     symbol,
-		Decimals:   decimals,
-	}); err != nil {
-		return DeployBnmTokenOutput{}, fmt.Errorf("initialize BnM token: %w", err)
+	if err := bnmops.VerifyConstructed(ctx, deps.Invoker, bnmID, bnmWant); err != nil {
+		return DeployBnmTokenOutput{}, fmt.Errorf("BnM token %s constructor state: %w", bnmID, err)
 	}
 	host.Logger().Info().
 		Str("contractID", bnmID).
 		Str("name", name).Str("symbol", symbol).Uint32("decimals", decimals).
-		Msg("BnM token initialized (deployer=admin, no initial supply)")
+		Msg("BnM token created (deployer=admin, no initial supply)")
 
-	// 3. Deploy the burn-mint pool.
-	host.Logger().Info().Str("wasmPath", bmpWasm).Msg("Deploying burn-mint pool contract...")
+	// 2. Create the burn-mint pool against the core CCIP stack.
+	host.Logger().Info().Str("wasmPath", bmpWasm).Msg("Creating burn-mint pool contract...")
+	poolWant := poolops.ConstructorInput{
+		Owner:         deployerAddr,
+		Token:         bnmID,
+		TokenDecimals: decimals,
+		Router:        routerContractID,
+		RampRegistry:  rampRegistryContractID,
+		RmnProxy:      rmnProxyContractID,
+	}
+	poolArgs, err := bmpops.ConstructorArgs(poolWant)
+	if err != nil {
+		return DeployBnmTokenOutput{}, fmt.Errorf("encode burn-mint pool constructor args: %w", err)
+	}
 	bmpSalt := stellardeployment.GenerateDeterministicSalt(deployerAddr, "burn-mint-pool")
-	bmpOut, err := execStellarCCIPOp(b, deps, bmpops.Deploy, stellarops.DeployInput{WasmPath: bmpWasm, Salt: bmpSalt})
+	bmpOut, err := execStellarCCIPOp(b, deps, bmpops.Deploy, stellarops.DeployInput{WasmPath: bmpWasm, Salt: bmpSalt, ConstructorArgs: poolArgs})
 	if err != nil {
 		return DeployBnmTokenOutput{}, fmt.Errorf("deploy burn-mint pool: %w", err)
 	}
 	poolID := bmpOut.ContractID
+	if err := poolops.VerifyConstructed(ctx, deps.Invoker, poolID, poolWant); err != nil {
+		return DeployBnmTokenOutput{}, fmt.Errorf("burn-mint pool %s constructor state: %w", poolID, err)
+	}
+	host.Logger().Info().Str("contractID", poolID).Msg("Burn-mint pool created")
 
-	// 4. Burn-mint mint-authority handoff: the deployer (current BnM admin, who
+	// 3. Burn-mint mint-authority handoff: the deployer (current BnM admin, who
 	// signs the transaction) transfers token admin to the pool so the pool can
-	// mint on inbound bridge messages (SAC `set_admin` parity). Must happen
-	// before the pool mints; order relative to pool Initialize is free, but the
-	// pool address must exist (deployed above).
+	// mint on inbound bridge messages (SAC `set_admin` parity).
 	if _, err := execStellarCCIPOp(b, deps, sacops.SetAdmin, sacops.SetAdminInput{
 		ContractID: bnmID,
 		NewAdmin:   poolID,
@@ -163,24 +174,10 @@ func RunDeployBnmToken(
 		Str("token", bnmID).Str("newAdmin(pool)", poolID).
 		Msg("BnM mint authority handed to burn-mint pool via set_admin")
 
-	// 5. Initialize the burn-mint pool against the core CCIP stack.
-	if _, err := execStellarCCIPOp(b, deps, bmpops.Initialize, bmpops.InitializeInput{
-		ContractID:    poolID,
-		Owner:         deployerAddr,
-		Token:         bnmID,
-		TokenDecimals: decimals,
-		Router:        routerContractID,
-		RampRegistry:  rampRegistryContractID,
-		RmnProxy:      rmnProxyContractID,
-	}); err != nil {
-		return DeployBnmTokenOutput{}, fmt.Errorf("initialize burn-mint pool: %w", err)
-	}
-	host.Logger().Info().Str("contractID", poolID).Msg("Burn-mint pool initialized")
-
-	// 6. Register the token↔pool link in the TokenAdminRegistry (the canonical
+	// 4. Register the token↔pool link in the TokenAdminRegistry (the canonical
 	// ProposeAdministrator → AcceptAdminRole → SetPool triple). TAR only links
 	// the token to its pool for ramp `get_pool` lookup; mint authority was
-	// already transferred in step 4 via `set_admin`.
+	// already transferred in step 3 via `set_admin`.
 	if _, err := execStellarCCIPOp(b, deps, tarops.ProposeAdministrator, tarops.ProposeAdministratorInput{
 		ContractID:    in.TarContractID,
 		Caller:        deployerAddr,
@@ -214,6 +211,5 @@ func RunDeployBnmToken(
 		Str("token", bnmID).Str("pool", poolID).
 		Msg("BnM burn-mint token onboarded and registered in TokenAdminRegistry")
 
-	_ = ctx // reserved for future ledger-timeline dependencies
 	return DeployBnmTokenOutput{BnmTokenID: bnmID, PoolID: poolID}, nil
 }
