@@ -356,6 +356,13 @@ func (a *accessor) ContractTransmitter() (chainaccess.ContractTransmitter, error
 	return a.contractTransmitter, nil
 }
 
+// CCIPAPIParser implements chainaccess.Accessor. Stellar does not consume
+// the CCIP API, so this always returns a not-available error (the interface's
+// sanctioned no-support form; see ccv changelog 2026-11-23_ccip_api_parser).
+func (a *accessor) CCIPAPIParser() (chainaccess.CCIPAPIParser, error) {
+	return nil, errors.New("ccip api parser not available: stellar")
+}
+
 // CCTPCodec implements chainaccess.Accessor. CCTP is not supported on Stellar,
 // so this always returns a not-available error; only the token verifier's
 // CCTP path calls it, which is never configured for Stellar chains.
@@ -363,11 +370,17 @@ func (a *accessor) CCTPCodec() (chainaccess.CCTPCodec, error) {
 	return nil, errors.New("cctp codec not available: CCTP is not supported on stellar")
 }
 
-// FeeQuoter implements chainaccess.Accessor. No Stellar FeeQuoter
+// FeeQuoterReader implements chainaccess.Accessor. No Stellar FeeQuoter
 // implementation exists yet, so this always returns a not-available error
 // (the pricer path that calls it is never configured for Stellar chains).
-func (a *accessor) FeeQuoter() (chainaccess.FeeQuoter, error) {
-	return nil, errors.New("fee quoter not available: stellar fee quoter not implemented")
+func (a *accessor) FeeQuoterReader() (chainaccess.FeeQuoterReader, error) {
+	return nil, errors.New("fee quoter reader not available: stellar fee quoter not implemented")
+}
+
+// FeeQuoterWriter implements chainaccess.Accessor. No Stellar FeeQuoter
+// implementation exists yet, so this always returns a not-available error.
+func (a *accessor) FeeQuoterWriter() (chainaccess.FeeQuoterWriter, error) {
+	return nil, errors.New("fee quoter writer not available: stellar fee quoter not implemented")
 }
 
 // GasPriceReader implements chainaccess.Accessor. No Stellar native gas price
