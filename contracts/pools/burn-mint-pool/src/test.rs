@@ -1044,50 +1044,6 @@ fn test_apply_chain_updates_rejects_duplicate_selector() {
 }
 
 #[test]
-fn test_apply_chain_updates_remove_clears_stale_fee_config() {
-    let (
-        env,
-        pool_client,
-        _owner,
-        _token_address,
-        _token_client,
-        _token_admin_client,
-        _registry_client,
-        _stub_client,
-        _auth_onramp,
-    ) = setup_env();
-
-    pool_client.apply_chain_updates(
-        &Vec::from_array(&env, [chain_update(&env, DEFAULT_REMOTE_CHAIN, 1, 2)]),
-        &Vec::new(&env),
-    );
-    apply_fee_config(&env, &pool_client, DEFAULT_REMOTE_CHAIN, 100, 200);
-    assert!(
-        pool_client
-            .get_token_transfer_fee_config(&DEFAULT_REMOTE_CHAIN)
-            .is_enabled
-    );
-
-    pool_client.apply_chain_updates(
-        &Vec::new(&env),
-        &Vec::from_array(&env, [DEFAULT_REMOTE_CHAIN]),
-    );
-    assert_eq!(
-        pool_client.get_token_transfer_fee_config(&DEFAULT_REMOTE_CHAIN),
-        TokenTransferFeeConfig::disabled()
-    );
-
-    pool_client.apply_chain_updates(
-        &Vec::from_array(&env, [chain_update(&env, DEFAULT_REMOTE_CHAIN, 1, 2)]),
-        &Vec::new(&env),
-    );
-    assert_eq!(
-        pool_client.get_token_transfer_fee_config(&DEFAULT_REMOTE_CHAIN),
-        TokenTransferFeeConfig::disabled()
-    );
-}
-
-#[test]
 fn test_apply_chain_updates_atomic_replace_preserves_fee_config() {
     let (
         env,
@@ -1111,6 +1067,10 @@ fn test_apply_chain_updates_atomic_replace_preserves_fee_config() {
     pool_client.apply_chain_updates(
         &Vec::from_array(&env, [chain_update(&env, DEFAULT_REMOTE_CHAIN, 3, 4)]),
         &Vec::from_array(&env, [DEFAULT_REMOTE_CHAIN]),
+    );
+    assert_eq!(
+        pool_client.get_remote_token(&DEFAULT_REMOTE_CHAIN),
+        Bytes::from_slice(&env, &[4u8; 20])
     );
     let after = pool_client.get_token_transfer_fee_config(&DEFAULT_REMOTE_CHAIN);
     assert!(after.is_enabled);

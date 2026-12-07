@@ -451,17 +451,6 @@ pub trait BaseTokenPool {
 
             rate_limit::remove_buckets(env, selector);
 
-            // A same-call re-add is the deployment adapter's atomic lane replacement and keeps the fee config.
-            let readded = adds.iter().any(|u| u.remote_chain_selector == selector);
-            let fee_key = PoolDataKey::TokenTransferFeeConfig(selector);
-            if !readded && env.storage().persistent().has(&fee_key) {
-                env.storage().persistent().remove(&fee_key);
-                TokenFeeCfgDeletedEvent {
-                    remote_chain_selector: selector,
-                }
-                .publish(env);
-            }
-
             let mut new_chains: Vec<u64> = Vec::new(env);
             for c in chains.iter() {
                 if c != selector {
