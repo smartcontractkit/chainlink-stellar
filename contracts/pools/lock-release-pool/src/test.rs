@@ -2982,3 +2982,227 @@ fn test_upgrade_by_non_owner_rejected() {
     // the executable is touched.
     client.upgrade(&hash);
 }
+
+// ---------------------------------------------------------------------------
+// FIND-063: fee-on-transfer (FoT) tokens must not under-collateralise the lockbox.
+// ---------------------------------------------------------------------------
+
+/// Minimal SEP-41-shaped token that skims `FEE_BPS` from every `transfer` /
+/// `transfer_from`: the sender is debited the full amount, the recipient is
+/// credited `amount - fee`. Only the entrypoints the pool / lockbox call are
+/// implemented.
+mod mock_fot_token {
+    use soroban_sdk::{contract, contractimpl, contracttype, Address, Env};
+
+    pub const FEE_BPS: i128 = 100; // 1%
+
+    #[contracttype]
+    enum Key {
+        Bal(Address),
+        Allow(Address, Address),
+    }
+
+    #[contract]
+    pub struct FeeOnTransferToken;
+
+    fn bal(env: &Env, a: &Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&Key::Bal(a.clone()))
+            .unwrap_or(0)
+    }
+
+    fn set_bal(env: &Env, a: &Address, v: i128) {
+        env.storage().persistent().set(&Key::Bal(a.clone()), &v);
+    }
+
+    fn move_with_fee(env: &Env, from: &Address, to: &Address, amount: i128) {
+        let from_bal = bal(env, from);
+        if from_bal < amount {
+            panic!("insufficient balance");
+        }
+        set_bal(env, from, from_bal - amount);
+        let fee = amount * FEE_BPS / 10_000;
+        set_bal(env, to, bal(env, to) + amount - fee);
+    }
+
+    #[contractimpl]
+    impl FeeOnTransferToken {
+        pub fn mint(env: Env, to: Address, amount: i128) {
+            set_bal(&env, &to, bal(&env, &to) + amount);
+        }
+
+        pub fn balance(env: Env, id: Address) -> i128 {
+            bal(&env, &id)
+        }
+
+        pub fn allowance(env: Env, from: Address, spender: Address) -> i128 {
+            env.storage()
+                .temporary()
+                .get(&Key::Allow(from, spender))
+                .unwrap_or(0)
+        }
+
+        pub fn approve(
+            env: Env,
+            from: Address,
+            spender: Address,
+            amount: i128,
+            _expiration_ledger: u32,
+        ) {
+            from.require_auth();
+            env.storage()
+                .temporary()
+                .set(&Key::Allow(from, spender), &amount);
+        }
+
+        pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+            from.require_auth();
+            move_with_fee(&env, &from, &to, amount);
+        }
+
+        pub fn transfer_from(env: Env, spender: Address, from: Address, to: Address, amount: i128) {
+            spender.require_auth();
+            let key = Key::Allow(from.clone(), spender);
+            let allowed: i128 = env.storage().temporary().get(&key).unwrap_or(0);
+            if allowed < amount {
+                panic!("insufficient allowance");
+            }
+            env.storage().temporary().set(&key, &(allowed - amount));
+            move_with_fee(&env, &from, &to, amount);
+        }
+    }
+}
+
+/// Pool + lockbox wired to the FoT mock token, with `DEFAULT_REMOTE_CHAIN`
+/// configured (rate limits disabled).
+fn setup_fot_env() -> (
+    Env,
+    LockReleaseTokenPoolContractClient<'static>,
+    mock_fot_token::FeeOnTransferTokenClient<'static>,
+    Address,
+    Address,
+) {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let owner = Address::generate(&env);
+    let registry_id = env.register(RampRegistryContract, (&owner,));
+    let registry_client = RampRegistryContractClient::new(&env, &registry_id);
+    let auth_onramp = Address::generate(&env);
+    register_onramp_for_chain(&env, &registry_client, DEFAULT_REMOTE_CHAIN, &auth_onramp);
+
+    let token_id = env.register(mock_fot_token::FeeOnTransferToken, ());
+    let token = mock_fot_token::FeeOnTransferTokenClient::new(&env, &token_id);
+
+    let (router, rmn_proxy) = setup_router_with_rmn(&env, &owner);
+    let lockbox_id = env.register(TokenLockBox, (&owner, &token_id));
+    let pool_id = env.register(
+        LockReleaseTokenPoolContract,
+        (
+            &owner,
+            &token_id,
+            &7u32,
+            &router,
+            &registry_id,
+            &rmn_proxy,
+            &lockbox_id,
+        ),
+    );
+    let pool_client = LockReleaseTokenPoolContractClient::new(&env, &pool_id);
+    TokenLockBoxClient::new(&env, &lockbox_id)
+        .add_allowed_callers(&Vec::from_array(&env, [pool_id.clone()]));
+    add_remote_chain(&env, &pool_client, DEFAULT_REMOTE_CHAIN);
+
+    (env, pool_client, token, lockbox_id, auth_onramp)
+}
+
+fn fot_lock_input(env: &Env, sender: &Address, token: &Address, amount: i128) -> LockOrBurnIn {
+    LockOrBurnIn {
+        receiver: Bytes::from_slice(env, &[3u8; 20]),
+        remote_chain_selector: DEFAULT_REMOTE_CHAIN,
+        original_sender: sender.clone(),
+        amount,
+        local_token: token.clone(),
+    }
+}
+
+/// Pool fees enabled and the pool already holds accrued fees (the FIND-063
+/// exploit path): without the balance-delta check the accrued fees cover the
+/// FoT shortfall and the lockbox ends up holding less than the
+/// `dest_token_amount` credited remotely. The lock must revert instead.
+#[test]
+fn test_lock_or_burn_fot_token_with_pool_fees_and_accrued_balance_reverts() {
+    let (env, pool_client, token, lockbox, auth_onramp) = setup_fot_env();
+    apply_bps_fee_config(&env, &pool_client, DEFAULT_REMOTE_CHAIN, 500, 0); // 5% pool fee
+
+    let pool = pool_client.address.clone();
+    let accrued_fees: i128 = 50 * E18;
+    token.mint(&pool, &accrued_fees);
+
+    let sender = Address::generate(&env);
+    let amount: i128 = 1_000 * E18;
+    token.mint(&sender, &amount);
+
+    let result = pool_client.try_lock_or_burn(
+        &auth_onramp,
+        &fot_lock_input(&env, &sender, &token.address, amount),
+        &0u32,
+        &Bytes::new(&env),
+    );
+    assert_eq!(result, Err(Ok(CCIPError::TokenHandlingError)));
+
+    // Reverted atomically: no value moved anywhere.
+    assert_eq!(token.balance(&sender), amount);
+    assert_eq!(token.balance(&pool), accrued_fees);
+    assert_eq!(token.balance(&lockbox), 0);
+}
+
+/// Pool fees disabled but the pool holds a leftover balance (unswept fees or a
+/// direct donation): that balance could otherwise cover the FoT shortfall.
+#[test]
+fn test_lock_or_burn_fot_token_without_pool_fees_and_leftover_balance_reverts() {
+    let (env, pool_client, token, lockbox, auth_onramp) = setup_fot_env();
+
+    let pool = pool_client.address.clone();
+    let leftover: i128 = 50 * E18;
+    token.mint(&pool, &leftover);
+
+    let sender = Address::generate(&env);
+    let amount: i128 = 1_000 * E18;
+    token.mint(&sender, &amount);
+
+    let result = pool_client.try_lock_or_burn(
+        &auth_onramp,
+        &fot_lock_input(&env, &sender, &token.address, amount),
+        &0u32,
+        &Bytes::new(&env),
+    );
+    assert_eq!(result, Err(Ok(CCIPError::TokenHandlingError)));
+    assert_eq!(token.balance(&sender), amount);
+    assert_eq!(token.balance(&pool), leftover);
+    assert_eq!(token.balance(&lockbox), 0);
+}
+
+/// Pool fees enabled, empty pool: the current call's own pool fee would cover
+/// a FoT skim smaller than it, so the check must still reject the token.
+#[test]
+fn test_lock_or_burn_fot_token_with_pool_fees_and_empty_pool_reverts() {
+    let (env, pool_client, token, lockbox, auth_onramp) = setup_fot_env();
+    apply_bps_fee_config(&env, &pool_client, DEFAULT_REMOTE_CHAIN, 500, 0); // 5% > 1% skim
+
+    let sender = Address::generate(&env);
+    let amount: i128 = 1_000 * E18;
+    token.mint(&sender, &amount);
+
+    let result = pool_client.try_lock_or_burn(
+        &auth_onramp,
+        &fot_lock_input(&env, &sender, &token.address, amount),
+        &0u32,
+        &Bytes::new(&env),
+    );
+    assert_eq!(result, Err(Ok(CCIPError::TokenHandlingError)));
+    assert_eq!(token.balance(&sender), amount);
+    assert_eq!(token.balance(&pool_client.address), 0);
+    assert_eq!(token.balance(&lockbox), 0);
+}
