@@ -39,6 +39,9 @@ const messageV3Version uint8 = 3
 const (
 	evmSentTimeout = 30 * time.Second
 	execTimeout    = 7 * time.Minute
+	// untouchedWaitTimeout bounds how long the never-executed assertion gives
+	// the executor to (wrongly) submit before declaring the message Untouched.
+	untouchedWaitTimeout = 90 * time.Second
 )
 
 // TestEVMToStellarExecutionHappyPath validates the full EVM-to-Stellar CCIP message flow:
@@ -357,9 +360,11 @@ func TestEVMToStellarExecutionCursedSource(t *testing.T) {
 }
 
 // TestEVMToStellarExecutionNonWasmReceiver proves a payload to an undeployed
-// C… receiver fails closed on the destination (retryable Failure — the
-// payload is never silently dropped; a later deployment plus re-execution
-// delivers it). Needs `make build` and the devenv; run with -run TestEVMToStellarExecutionNonWasmReceiver.
+// C… receiver is never executed by the automatic pipeline: the executor's
+// CCV-gathering view (get_ccvs_for_message) fails closed on the undeployed
+// receiver, so the executor never submits and the message stays Untouched
+// on-chain (the retryable Failure is reachable only via a direct,
+// permissionless execute). Needs `make build` and the devenv; run with -run TestEVMToStellarExecutionNonWasmReceiver.
 func TestEVMToStellarExecutionNonWasmReceiver(t *testing.T) {
 	configOutputPath := "../env/env-stellar-evm-out.toml"
 
@@ -434,23 +439,35 @@ func TestEVMToStellarExecutionNonWasmReceiver(t *testing.T) {
 			Str("messageID", hex.EncodeToString(messageID[:])).
 			Msg("Message verified and aggregated successfully (receiver validity not checked here)")
 
-		// Option B: an undeployed C… receiver cannot take a payload — the
-		// execution fails closed (retryable; deploying the contract and
-		// re-executing delivers the payload). The payload is never dropped.
-		execEvent, err := stellarChain.ConfirmExecOnDest(t.Context(), evmDetails.ChainSelector, cciptestinterfaces.MessageEventKey{SeqNum: seqNo}, execTimeout)
-		require.NoError(t, err, "should receive an execution event")
-		require.Equalf(
-			t,
-			cciptestinterfaces.ExecutionStateFailure,
-			execEvent.Event.State,
-			"execution should fail closed for an undeployed receiver, return data: %x",
-			execEvent.Event.ReturnData,
-		)
+		// The automatic pipeline never executes this message: the executor's
+		// CCV gathering calls the OffRamp's get_ccvs_for_message view, which
+		// fails closed on the undeployed receiver (before token movement), so
+		// the executor delays and retries forever. Assert the message stays
+		// Untouched on-chain — the retryable on-chain Failure is reachable
+		// only via a direct, permissionless execute, which nobody submits.
+		stellarConcrete, ok := stellarChain.(*ccvchain.Chain)
+		require.True(t, ok, "stellar chain must be the concrete ccvchain.Chain")
+
+		deadline := time.Now().Add(untouchedWaitTimeout)
+		for {
+			state, err := stellarConcrete.GetExecutionStateByMessageID(t.Context(), protocol.Bytes32(messageID))
+			require.NoError(t, err, "reading execution state should not fail")
+			require.Equalf(t, offrampbindings.MessageExecutionStateUntouched, state,
+				"an undeployed receiver must never be executed by the automatic pipeline, state: %d", state)
+			if time.Now().After(deadline) {
+				break
+			}
+			select {
+			case <-t.Context().Done():
+				t.Fatal(t.Context().Err())
+			case <-time.After(5 * time.Second):
+			}
+		}
 
 		l.Info().
 			Str("messageID", hex.EncodeToString(messageID[:])).
 			Uint64("seqNo", seqNo).
-			Msg("Execution failed closed (retryable) for an undeployed receiver; payload not dropped")
+			Msg("Message stayed Untouched — executor declines undeployed receivers (fail-closed CCV view); on-chain Failure only via permissionless execute")
 	})
 }
 

@@ -1103,6 +1103,17 @@ func (c *Chain) ConfirmExecOnDest(ctx context.Context, from uint64, key cciptest
 	}, nil
 }
 
+// GetExecutionStateByMessageID returns the OffRamp's execution state for a
+// message. E2E tests use it to assert a message is never executed by the
+// automatic pipeline (state stays Untouched) — e.g. an undeployed receiver,
+// whose CCV-gathering view fails closed so the executor never submits.
+func (c *Chain) GetExecutionStateByMessageID(ctx context.Context, messageID protocol.Bytes32) (offrampbindings.MessageExecutionState, error) {
+	if c.offRampClient == nil {
+		return 0, fmt.Errorf("OffRamp client not initialized")
+	}
+	return c.offRampClient.GetExecutionState(ctx, [32]byte(messageID))
+}
+
 // GetMaxDataBytes implements cciptestinterfaces.CCIP17.
 // Gets the maximum data size for a CCIP message to the specified remote chain.
 func (c *Chain) GetMaxDataBytes(ctx context.Context, remoteChainSelector uint64) (uint32, error) {
