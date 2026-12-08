@@ -7,6 +7,10 @@ pub trait ExampleCcipReceiverInterface {
         new_wasm_hash: soroban_sdk::BytesN<32>,
     ) -> Result<(), CCIPError>;
     fn get_router(env: soroban_sdk::Env) -> Result<soroban_sdk::Address, CCIPError>;
+    /// Called only by the Router. The Router is on the call stack for the whole
+    /// execution, and Soroban bans contract re-entry: any call back into the
+    /// Router (`ccip_send`, `get_fee`) traps. A reply must be stored here and
+    /// sent in a separate transaction (see `examples/ping-pong`).
     fn ccip_receive(env: soroban_sdk::Env, message: AnyToStellarMessage) -> Result<(), CCIPError>;
     fn __constructor(
         env: soroban_sdk::Env,

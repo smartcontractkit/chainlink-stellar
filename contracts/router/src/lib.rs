@@ -238,6 +238,8 @@ impl RouterContract {
     /// Soroban analogue of EVM [`Router.routeMessage`](https://github.com/smartcontractkit/chainlink-ccip/blob/develop/chains/evm/contracts/Router.sol):
     /// only a registered OffRamp for `source_chain_selector` may call this entrypoint,
     /// and the Router performs the privileged `ccip_receive` call on `receiver`.
+    /// The receiver must not call back into this Router from `ccip_receive` — Soroban
+    /// bans contract re-entry, so such a call traps (reported as `ReceiverError`).
     ///
     /// # Arguments
     /// * `offramp` — Address of the OffRamp invoking this function (must be registered for `source_chain_selector`)
