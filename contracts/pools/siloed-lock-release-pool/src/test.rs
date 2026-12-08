@@ -625,6 +625,15 @@ fn unconfigured_lockbox_rejects_lock() {
 }
 
 #[test]
+#[should_panic(expected = "Error(Contract, #306)")]
+fn test_apply_chain_updates_rejects_duplicate_selector() {
+    let t = setup();
+
+    add_chain(&t.env, &t.pool_client, SILOED_CHAIN);
+    add_chain(&t.env, &t.pool_client, SILOED_CHAIN);
+}
+
+#[test]
 fn many_to_one_lockbox_shared_liquidity() {
     let t = setup();
 
