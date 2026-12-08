@@ -557,18 +557,14 @@ impl OffRampContract {
     }
 
     /// EVM `_isTokenOnlyTransfer` on Soroban, Option B: no payload, or an
-    /// account (`G…`) receiver — accounts have no code, so nothing is routed.
-    /// A payload-carrying message to an account instead fails with
-    /// [`CCIPError::ReceiverIsAccount`] here — before quorum and before token
-    /// movement — rather than silently dropping paid-for data. Divergence from
-    /// EVM (an EOA `ccip_receive` call succeeds trivially) documented in
-    /// docs/token-receiver-encoding-options.md. A payload-carrying message to
-    /// an undeployed `C…` contract fails the wasm gate in
-    /// `get_ccvs_for_message_internal`, also before token movement.
+    /// account (`G…`) receiver — accounts have no code, so nothing is routed
+    /// (`OffRamp.sol:425-426` EOA parity). A payload to an account is dropped
+    /// and the tokens delivered, exactly as on EVM. A payload to an
+    /// undeployed `C…` contract still fails the wasm gate in
+    /// `get_ccvs_for_message_internal`, before token movement.
     fn is_token_only_transfer(env: &Env, message: &CcipMessageV1) -> Result<bool, CCIPError> {
         let no_payload = message.data.is_empty() && message.ccip_receive_gas_limit == 0;
         match Self::receiver_from_strkey_bytes(env, &message.receiver)? {
-            ResolvedReceiver::Account(_) if !no_payload => Err(CCIPError::ReceiverIsAccount),
             ResolvedReceiver::Account(_) => Ok(true),
             ResolvedReceiver::Contract(_) => Ok(no_payload),
         }

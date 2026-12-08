@@ -22,8 +22,9 @@ const receiverTypesMuxed = "MA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJ
 // TestReceiverTypes exercises the destination receiver semantics end-to-end
 // against the real OffRamp and burn-mint pool wasm: account (G…) and contract
 // (C…) token receivers, the empty-token_receiver fallback to the message
-// receiver, and the fail-closed cases (account receiver carrying data, legacy
-// raw-32 and muxed receivers, an undeployed contract token receiver). One
+// receiver, token-only delivery of a data payload to an account (EVM EOA
+// parity), and the fail-closed cases (legacy raw-32 and muxed receivers, an
+// undeployed contract token receiver). One
 // fullStack + BnM lane is shared; every message is unique, so each subtest
 // executes under its own message id.
 func TestReceiverTypes(t *testing.T) {
@@ -126,14 +127,14 @@ func TestReceiverTypes(t *testing.T) {
 		}
 	})
 
-	t.Run("account receiver with data fails closed", func(t *testing.T) {
+	t.Run("account receiver with data delivers token-only", func(t *testing.T) {
 		before := walletBalance()
 		state := run("account with data", 3, []byte(walletAddr), []byte(walletAddr), []byte("payload"))
-		if state != offrampbindings.MessageExecutionStateFailure {
-			t.Fatalf("state = %d, want Failure: an account cannot receive a data payload", state)
+		if state != offrampbindings.MessageExecutionStateSuccess {
+			t.Fatalf("state = %d, want Success: a payload to an account is token-only (EVM EOA parity)", state)
 		}
-		if got := new(big.Int).Sub(walletBalance(), before); got.Sign() != 0 {
-			t.Fatalf("wallet balance moved by %s: a data-carrying message must fail before tokens", got)
+		if got := new(big.Int).Sub(walletBalance(), before); got.Cmp(big.NewInt(releaseAmount)) != 0 {
+			t.Fatalf("wallet balance delta = %s, want %d: the data is dropped, the tokens delivered", got, releaseAmount)
 		}
 	})
 

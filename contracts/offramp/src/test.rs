@@ -1306,27 +1306,24 @@ fn test_execute_token_only_account_message_receiver_skips_receiver_call() {
         "the pool must release to the separate token receiver"
     );
 
-    // Receive gas on an account receiver is a sender error - it pays for an
-    // execution that cannot happen - so the message fails
-    // (`ReceiverIsAccount`) BEFORE token movement instead of silently
-    // succeeding with the gas wasted.
+    // EVM parity (`OffRamp.sol:425-426`): receive gas (or data) on an account
+    // receiver is still token-only — the payload is dropped, the tokens
+    // delivered to the separate token receiver.
     let msg = message_for(2, 200_000, &account_field);
     let encoded = msg.to_bytes(&env).unwrap();
     let message_id = CcipMessageV1::compute_message_id_from_bytes(&env, &encoded);
 
     let res = client.try_execute(&encoded, &ccvs, &verifier_results, &0u32);
     assert!(res.is_ok(), "execute must not trap: {:?}", res.err());
-    let code = last_execution_error_code(&env, &client.address);
     assert_eq!(
         client.get_execution_state(&message_id),
-        MessageExecutionState::Failure,
-        "receive gas to an account receiver must fail before token movement"
+        MessageExecutionState::Success,
+        "a payload-bearing message to an account receiver must deliver token-only"
     );
-    assert_eq!(code, CCIPError::ReceiverIsAccount as u32);
     assert_eq!(
         pool_client.release_count(),
-        1,
-        "the second message must not move tokens"
+        2,
+        "the second message must deliver its tokens to the separate token receiver"
     );
 }
 
@@ -1757,11 +1754,9 @@ fn test_execute_data_message_with_malformed_zero_receiver_is_rejected() {
         );
     }
 
-    // A payload-carrying message to a valid `G…` account receiver also fails —
-    // accounts cannot implement `ccip_receive`, and the data was paid for, so
-    // fail before token movement (`ReceiverIsAccount`, retryable) instead of
-    // silently dropping the payload (EVM's EOA call succeeds trivially;
-    // documented divergence, docs/token-receiver-encoding-options.md).
+    // EVM parity (`OffRamp.sol:425-426`): a payload to a valid `G…` account
+    // receiver is token-only — the data is dropped and the message succeeds;
+    // with no token transfer, nothing is delivered.
     let mut key = [0x99u8; 32];
     key[31] = 7;
     let (_, account_field) = setup_account_receiver(&env, key);
@@ -1771,15 +1766,11 @@ fn test_execute_data_message_with_malformed_zero_receiver_is_rejected() {
 
     let res = client.try_execute(&encoded, &ccvs, &verifier_results, &0u32);
     assert!(res.is_ok(), "execute must not trap: {:?}", res.err());
-    // Read the event before any other client call (`env.events()` reflects only
-    // the most recent publish).
-    let code = last_execution_error_code(&env, &client.address);
     assert_eq!(
         client.get_execution_state(&message_id),
-        MessageExecutionState::Failure,
-        "a payload to a G… account must fail before token movement, not deliver token-only"
+        MessageExecutionState::Success,
+        "a payload to a G… account must succeed token-only, dropping the data"
     );
-    assert_eq!(code, CCIPError::ReceiverIsAccount as u32);
 }
 
 // ============================================================
