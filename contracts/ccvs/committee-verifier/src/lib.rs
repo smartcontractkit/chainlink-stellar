@@ -12,9 +12,11 @@ use common_guard::initializable::Initializable;
 use common_helpers::{
     curse_checkable::CurseCheckable,
     finality_codec,
+    try_call::try_call,
     validation::{is_zero_address, Validatable},
     verifier_versioning,
 };
+use common_interfaces::router::RouterClient;
 use common_signature::config::{
     SignatureConfig, SignatureConfigManager, SignatureVerificationConfig,
 };
@@ -261,6 +263,10 @@ impl CommitteeVerifierContract {
     /// OnRamp binds `original_sender` on `forward_from_router`; binding auth on this nested
     /// `forward_to_verifier` call for `sender` is optional and needs matching sub-invocation auth
     /// in the transaction (see `common_authorization::allowlist::require_in_allowlist_authorized`).
+    ///
+    /// Lane gating (EVM `BaseVerifier._assertSenderIsAllowed`): reverts `RemoteChainNotSupported`
+    /// when `dest_chain_selector` has no remote chain config or its `router` is `None` (paused),
+    /// and requires the caller to be the OnRamp that `router` maps `dest_chain_selector` to.
     pub fn forward_to_verifier(
         env: Env,
         dest_chain_selector: u64,
@@ -275,7 +281,7 @@ impl CommitteeVerifierContract {
         let mut verification_blob = Bytes::new(&env);
 
         <Self as CurseCheckable>::require_not_cursed(&env)?;
-        <Self as AllowListable>::require_in_allowlist(&env, dest_chain_selector, &sender)?;
+        assert_sender_is_allowed(&env, dest_chain_selector, &sender)?;
 
         let tag = Self::load_verifier_version_tag(&env)?;
         verification_blob.append(&Bytes::from_slice(&env, &tag.to_array()));
@@ -534,7 +540,9 @@ impl CommitteeVerifierContract {
     ) -> Result<FeeResponse, CCIPError> {
         <Self as Initializable>::require_initialized(&env)?;
 
-        let cfg = Self::get_remote_chain_config(env.clone(), dest_chain_selector)?;
+        // EVM `BaseVerifier.getFee`: a missing config or a `None` router (paused lane)
+        // reverts `RemoteChainNotSupported`.
+        let cfg = require_remote_chain_enabled(&env, dest_chain_selector)?;
 
         finality_codec::ensure_requested_finality_allowed(
             requested_finality,
@@ -711,6 +719,62 @@ fn load_allowed_finality_config(env: &Env) -> u32 {
         .instance()
         .get(&ALLOWED_FINALITY)
         .unwrap_or(finality_codec::WAIT_FOR_FINALITY_FLAG)
+}
+
+/// Returns the remote chain config for `remote_chain_selector` if the lane is open.
+///
+/// EVM parity (`BaseVerifier.getFee` / `_assertSenderIsAllowed`): a chain with no config, or
+/// one whose `router` is `None` (the pause value, EVM `address(0)`), reverts
+/// `RemoteChainNotSupported`.
+fn require_remote_chain_enabled(
+    env: &Env,
+    remote_chain_selector: u64,
+) -> Result<RemoteChainConfig, CCIPError> {
+    let remote_chains: Map<u64, RemoteChainConfig> = env
+        .storage()
+        .instance()
+        .get(&REMOTE_CHAINS)
+        .unwrap_or(Map::new(env));
+    match remote_chains.get(remote_chain_selector) {
+        Some(cfg) if cfg.router.is_some() => Ok(cfg),
+        _ => Err(CCIPError::RemoteChainNotSupported),
+    }
+}
+
+/// Source-side lane gate, mirroring EVM `BaseVerifier._assertSenderIsAllowed`:
+///
+/// 1. the lane must be configured and not paused (`require_remote_chain_enabled`);
+/// 2. the caller must be the OnRamp the configured `router` maps `dest_chain_selector` to;
+/// 3. when the allowlist is enabled for the lane, `sender` must be on it.
+///
+/// Soroban has no `msg.sender`, so (2) is `require_auth` on the expected OnRamp, the same
+/// pattern as the token pools' `require_authorized_onramp`. A contract address only
+/// satisfies `require_auth` when it is the direct invoker, which is how the OnRamp calls
+/// `forward_to_verifier`. An unmapped destination reverts `CallerIsNotRamp`, as EVM's
+/// `getOnRamp` returns `address(0)` there and fails with `CallerIsNotARampOnRouter`.
+fn assert_sender_is_allowed(
+    env: &Env,
+    dest_chain_selector: u64,
+    sender: &Address,
+) -> Result<(), CCIPError> {
+    let cfg = require_remote_chain_enabled(env, dest_chain_selector)?;
+    let router = cfg.router.ok_or(CCIPError::RemoteChainNotSupported)?;
+
+    let onramp = match try_call(
+        RouterClient::new(env, &router).try_get_onramp(&dest_chain_selector),
+        CCIPError::CallerIsNotRamp,
+    ) {
+        Ok(onramp) => onramp,
+        Err(CCIPError::UnsupportedDestinationChain) => return Err(CCIPError::CallerIsNotRamp),
+        Err(e) => return Err(e),
+    };
+    onramp.require_auth();
+
+    <CommitteeVerifierContract as AllowListable>::require_in_allowlist(
+        env,
+        dest_chain_selector,
+        sender,
+    )
 }
 
 mod test;

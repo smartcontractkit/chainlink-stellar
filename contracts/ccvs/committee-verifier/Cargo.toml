@@ -15,6 +15,7 @@ common-authorization = { workspace = true }
 common-guard = { workspace = true }
 common-error = { workspace = true }
 common-helpers = { workspace = true }
+common-interfaces = { workspace = true }
 
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }

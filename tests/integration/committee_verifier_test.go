@@ -11,7 +11,9 @@ import (
 	ccvsbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/committee_verifier"
 	rmnproxybindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/rmn_proxy"
 	rmnremotebindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/rmn_remote"
+	routerbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/router"
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
+	"github.com/smartcontractkit/chainlink-stellar/deployment"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/ccip/stellarutil"
 	helpers "github.com/smartcontractkit/chainlink-stellar/tests/testutils"
 	"github.com/stellar/go-stellar-sdk/xdr"
@@ -43,6 +45,7 @@ func TestCommitteeVerifier(t *testing.T) {
 	t.Logf("CommitteeVerifier deployed at: %v", contractID)
 
 	client := ccvsbindings.NewCommitteeVerifierClient(deployer, contractID)
+	openVerifierLaneForDeployer(ctx, t, projectRoot, deployer, deployerAddr, rmnProxyContractID, client, 1)
 
 	t.Run("constructor stores rmn proxy", func(t *testing.T) {
 		got, err := client.GetRmnProxy(ctx)
@@ -313,4 +316,33 @@ func TestCommitteeVerifier(t *testing.T) {
 	})
 
 	t.Log("CommitteeVerifier integration test passed!")
+}
+
+// openVerifierLaneForDeployer lets the deployer account call forward_to_verifier for
+// destSel directly. The verifier only accepts the OnRamp that its configured router maps
+// destSel to (EVM BaseVerifier._assertSenderIsAllowed), so this deploys a Router whose
+// OnRamp for destSel is the deployer and points the verifier's remote chain config at it.
+// The deployer is the transaction source, so its require_auth as the "OnRamp" passes.
+func openVerifierLaneForDeployer(
+	ctx context.Context,
+	t *testing.T,
+	projectRoot string,
+	deployer *deployment.Deployer,
+	deployerAddr, rmnProxyID string,
+	verifier *ccvsbindings.CommitteeVerifierClient,
+	destSel uint64,
+) {
+	t.Helper()
+	routerID := deployConstructed(ctx, t, projectRoot, deployer, deployerAddr, "router.wasm",
+		"cv-lane-router-"+t.Name(), mustCtor(t)(routerbindings.ConstructorArgs(deployerAddr, rmnProxyID)))
+	if err := routerbindings.NewRouterClient(deployer, routerID).SetOnramp(ctx, destSel, deployerAddr); err != nil {
+		t.Fatalf("router set_onramp: %v", err)
+	}
+	if err := verifier.ApplyRemoteChainCfgUpdates(ctx, []ccvsbindings.RemoteChainConfig{{
+		RemoteChainSelector: destSel,
+		Router:              &routerID,
+		GasForVerification:  100_000,
+	}}); err != nil {
+		t.Fatalf("apply remote chain config: %v", err)
+	}
 }
