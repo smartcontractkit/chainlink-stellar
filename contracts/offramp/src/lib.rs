@@ -556,21 +556,21 @@ impl OffRampContract {
         }
     }
 
-    /// EVM `_isTokenOnlyTransfer` on Soroban, Option B: no payload, or an
-    /// account (`G…`) receiver — accounts have no code, so nothing is routed.
-    /// A payload-carrying message to an account instead fails with
-    /// [`CCIPError::ReceiverIsAccount`] here — before quorum and before token
-    /// movement — rather than silently dropping paid-for data. Divergence from
-    /// EVM (an EOA `ccip_receive` call succeeds trivially) documented in
-    /// docs/token-receiver-encoding-options.md. A payload-carrying message to
-    /// an undeployed `C…` contract fails the wasm gate in
-    /// `get_ccvs_for_message_internal`, also before token movement.
+    /// EVM `_isTokenOnlyTransfer` (`OffRamp.sol:426`): no payload, or a receiver
+    /// that cannot take `ccip_receive` — an account (`G…`, no code), an undeployed
+    /// `C…` (no code), or a SAC (code, but not a CCIP receiver). Token-only
+    /// messages deliver tokens, drop the payload, and never call the receiver
+    /// (`OffRamp.sol:374`). A malformed strkey still errors here, before token
+    /// movement — retryable `Failure` in `execute`.
     fn is_token_only_transfer(env: &Env, message: &CcipMessageV1) -> Result<bool, CCIPError> {
         let no_payload = message.data.is_empty() && message.ccip_receive_gas_limit == 0;
         match Self::receiver_from_strkey_bytes(env, &message.receiver)? {
-            ResolvedReceiver::Account(_) if !no_payload => Err(CCIPError::ReceiverIsAccount),
             ResolvedReceiver::Account(_) => Ok(true),
-            ResolvedReceiver::Contract(_) => Ok(no_payload),
+            ResolvedReceiver::Contract(address) => match address.executable() {
+                Some(Executable::Wasm(_)) => Ok(no_payload),
+                // No code, or code that is not a CCIP receiver — OffRamp.sol:426 cases 2-3.
+                None | Some(Executable::StellarAsset) | Some(Executable::Account) => Ok(true),
+            },
         }
     }
 
@@ -648,16 +648,22 @@ impl OffRampContract {
     /// uses [`Self::get_ccvs_for_message_internal`] directly.
     ///
     /// Returns `(required, optional, optional_threshold)`:
-    /// - **token-only** (`data` empty AND `ccip_receive_gas_limit == 0`, or a non-Wasm receiver):
-    ///   `required` = pool-required + lane-mandated (no receiver consult, no "≥1 default" floor —
-    ///   H-10); for a no-token no-op, `required` = lane defaults + lane-mandated. `optional` is
-    ///   empty and `optional_threshold` is 0. Mirrors EVM `_getCCVsForMessage`'s token-only arm, so
-    ///   the DON gathers exactly the CCVs on-chain `execute` enforces.
+    /// - **token-only** (EVM `OffRamp.sol:426`: no payload, or an account / undeployed `C…` / SAC
+    ///   receiver): `required` = pool-required + lane-mandated (no receiver consult, no "≥1
+    ///   default" floor — H-10); for a no-token no-op, `required` = lane defaults + lane-mandated.
+    ///   `optional` is empty and `optional_threshold` is 0. Mirrors EVM `_getCCVsForMessage`'s
+    ///   token-only arm, so the DON gathers exactly the CCVs on-chain `execute` enforces.
     /// - **non-token-only**: identical to what `verify_ccv_quorum` enforces — the receiver's
     ///   `get_ccvs_and_finality_config` resolved + merged with pool-required + lane-mandated (+ lane
     ///   defaults via the empty-config sentinel), and the receiver's optional/threshold. (`allowed_finality`
     ///   is intentionally NOT returned here — EVM's view returns only the CCV triple; finality is
     ///   enforced on-chain via H-7.)
+    /// - **doomed before verification** (malformed strkey, failed receiver/pool consult): the
+    ///   no-op fallback — `default_ccvs` + `lane_mandated_ccvs`, no optional, threshold 0 — instead
+    ///   of an error. On-chain `execute` raises the same error before `verify_ccvs_at` and records
+    ///   a retryable Failure, but only if the executor transmits; an error here makes the DON
+    ///   executor requeue the message forever and the Failure is never recorded (EVM has no
+    ///   equivalent view failure — codeless receivers are token-only).
     pub fn get_ccvs_for_message(
         env: Env,
         encoded_message: Bytes,
@@ -668,10 +674,26 @@ impl OffRampContract {
         let source_config =
             Self::get_source_chain_config_internal(&env, message.source_chain_selector)?;
 
-        // EVM `_isTokenOnlyTransfer` (`OffRamp.sol:426`): no payload, or a receiver with no
-        // code. Shared with `execute` (`is_token_only_transfer`), so the CCV set gathered
-        // here is exactly the set the on-chain quorum enforces.
-        let is_token_only = Self::is_token_only_transfer(&env, &message)?;
+        // Every error from the consult below is raised in `execute_single_message`
+        // before `verify_ccvs_at`, so on-chain `execute` enforces no quorum for
+        // these messages. Erroring here stalls the DON executor (requeued forever);
+        // the fallback lets it transmit so `execute` records the retryable Failure.
+        Ok(Self::consult_quorum(&env, &message, &source_config, &static_config)
+            .unwrap_or_else(|_| Self::noop_quorum(&env, &source_config)))
+    }
+
+    /// Classification + pool/receiver consult for [`Self::get_ccvs_for_message`]:
+    /// the token-only arm and the non-token-only receiver consult.
+    fn consult_quorum(
+        env: &Env,
+        message: &CcipMessageV1,
+        source_config: &SourceChainConfig,
+        static_config: &StaticConfig,
+    ) -> Result<(Vec<Address>, Vec<Address>, u32), CCIPError> {
+        // EVM `_isTokenOnlyTransfer` (`OffRamp.sol:426`). Shared with `execute`
+        // (`is_token_only_transfer`), so the CCV set gathered here is exactly the
+        // set the on-chain quorum enforces.
+        let is_token_only = Self::is_token_only_transfer(env, message)?;
 
         if is_token_only {
             // Token-only quorum (EVM `_getCCVsForMessage` token-only arm — H-10): no receiver
@@ -679,29 +701,40 @@ impl OffRampContract {
             // `include_defaults`) + lane-mandated; for a no-token no-op, required = lane
             // defaults + lane-mandated. optional/threshold = 0.
             let has_tokens = !message.token_transfer.is_empty();
-            let pool_required = if has_tokens {
-                Self::get_inbound_pool_required_ccvs(
-                    &env,
-                    message.source_chain_selector,
-                    message.finality,
-                    &message.token_transfer,
-                    &static_config,
-                    &source_config.default_ccvs,
-                )?
-            } else {
-                source_config.default_ccvs.clone()
-            };
+            if !has_tokens {
+                return Ok(Self::noop_quorum(env, source_config));
+            }
+            let pool_required = Self::get_inbound_pool_required_ccvs(
+                env,
+                message.source_chain_selector,
+                message.finality,
+                &message.token_transfer,
+                static_config,
+                &source_config.default_ccvs,
+            )?;
             let mut required = pool_required;
             Self::dedup_append(&mut required, &source_config.lane_mandated_ccvs);
-            return Ok((required, Vec::new(&env), 0));
+            return Ok((required, Vec::new(env), 0));
         }
 
         // Non-token-only with a Wasm receiver: same resolution `verify_ccv_quorum` enforces
         // (C-1 receiver consult + merge), so off-chain gathering cannot drift from on-chain
         // enforcement on the only path where the receiver is actually consulted.
         let (required, optional, threshold, _allowed_finality) =
-            Self::get_ccvs_for_message_internal(&env, &message, &source_config, &static_config)?;
+            Self::get_ccvs_for_message_internal(env, message, source_config, static_config)?;
         Ok((required, optional, threshold))
+    }
+
+    /// No-token no-op quorum (EVM seeds `[address(0)]` ⇒ lane defaults): required =
+    /// `default_ccvs` + `lane_mandated_ccvs` deduped, no optional, threshold 0.
+    /// Also the fallback for messages doomed before quorum verification.
+    fn noop_quorum(
+        env: &Env,
+        source_config: &SourceChainConfig,
+    ) -> (Vec<Address>, Vec<Address>, u32) {
+        let mut required = source_config.default_ccvs.clone();
+        Self::dedup_append(&mut required, &source_config.lane_mandated_ccvs);
+        (required, Vec::new(env), 0)
     }
 
     /// Resolve the required/optional CCVs and allowed-finality for a **non-token-only**
