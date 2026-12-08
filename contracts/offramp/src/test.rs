@@ -1306,36 +1306,33 @@ fn test_execute_token_only_account_message_receiver_skips_receiver_call() {
         "the pool must release to the separate token receiver"
     );
 
-    // Receive gas on an account receiver is a sender error - it pays for an
-    // execution that cannot happen - so the message fails
-    // (`ReceiverIsAccount`) BEFORE token movement instead of silently
-    // succeeding with the gas wasted.
+    // Receive gas on an account receiver is still token-only: `OffRamp.sol:426`
+    // case 2 (no code) dominates case 1, so the gas is wasted but the message
+    // Succeeds with the tokens delivered (EVM EOA parity).
     let msg = message_for(2, 200_000, &account_field);
     let encoded = msg.to_bytes(&env).unwrap();
     let message_id = CcipMessageV1::compute_message_id_from_bytes(&env, &encoded);
 
     let res = client.try_execute(&encoded, &ccvs, &verifier_results, &0u32);
     assert!(res.is_ok(), "execute must not trap: {:?}", res.err());
-    let code = last_execution_error_code(&env, &client.address);
     assert_eq!(
         client.get_execution_state(&message_id),
-        MessageExecutionState::Failure,
-        "receive gas to an account receiver must fail before token movement"
+        MessageExecutionState::Success,
+        "receive gas to an account receiver is token-only: Success, gas wasted"
     );
-    assert_eq!(code, CCIPError::ReceiverIsAccount as u32);
     assert_eq!(
         pool_client.release_count(),
-        1,
-        "the second message must not move tokens"
+        2,
+        "the second message must also deliver tokens to the token receiver"
     );
 }
 
-/// Option B: a payload-carrying message to an undeployed `C…` receiver records a
-/// retryable `Failure` BEFORE token movement (deploy-later flows still deliver on
-/// re-execution). The payload was paid for, so it is never silently dropped, and
-/// tokens are never minted before routing is known deliverable.
+/// EVM parity (`OffRamp.sol:426` case 2): a payload-carrying message to an
+/// undeployed `C…` receiver is token-only — tokens deliver to the token
+/// receiver, the payload is dropped, the receiver is never called
+/// (`OffRamp.sol:374`).
 #[test]
-fn test_execute_payload_to_undeployed_contract_receiver_fails_before_tokens() {
+fn test_execute_payload_to_undeployed_contract_receiver_is_token_only() {
     let (env, client, _receiver_client, pool_client, vvr_id, _receiver_contract) = setup_l10_lane();
 
     // A `C…` strkey whose contract id has no ledger entry: valid encoding, no code.
@@ -1374,40 +1371,154 @@ fn test_execute_payload_to_undeployed_contract_receiver_fails_before_tokens() {
     let encoded = msg.to_bytes(&env).unwrap();
     let message_id = CcipMessageV1::compute_message_id_from_bytes(&env, &encoded);
 
-    // The view agrees with on-chain classification: this message is NOT
-    // token-only, and the undeployed receiver fails the consult gate
-    // (`ReceiverDoesNotExist`) — the DON sees the same failure `execute` records.
-    match client.try_get_ccvs_for_message(&encoded) {
-        Err(Ok(e)) => assert_eq!(e, CCIPError::ReceiverDoesNotExist),
-        other => panic!(
-            "the view must fail on the undeployed receiver, got {:?}",
-            other
-        ),
-    }
+    // The view classifies it token-only — no receiver consult — so it must NOT
+    // error: an erroring view stalls the DON executor (requeued forever) and
+    // execute is never submitted. Pool CCVs empty ⇒ defaults folded: [vvr].
+    let (required, optional, threshold) = client.get_ccvs_for_message(&encoded);
+    assert_eq!(required, vec![&env, vvr_id.clone()]);
+    assert_eq!(optional, Vec::new(&env));
+    assert_eq!(threshold, 0);
 
     let ccvs = vec![&env, vvr_id.clone()];
     let verifier_results = vec![&env, Bytes::new(&env)];
 
     let res = client.try_execute(&encoded, &ccvs, &verifier_results, &0u32);
     assert!(res.is_ok(), "execute must not trap: {:?}", res.err());
-    // Read the event before any other client call: `env.events()` only holds the
-    // most recent top-level invocation.
-    let code = last_execution_error_code(&env, &client.address);
     assert_eq!(
         client.get_execution_state(&message_id),
-        MessageExecutionState::Failure,
-        "a payload to an undeployed contract must fail retryably, not deliver token-only"
+        MessageExecutionState::Success,
+        "a payload to an undeployed contract is token-only: Success, payload dropped"
     );
-    assert_eq!(code, CCIPError::ReceiverDoesNotExist as u32);
     assert_eq!(
-        pool_client.release_count(),
-        0,
-        "no tokens may move before the receiver gate passes"
+        pool_client.last_receiver(),
+        token_receiver_contract,
+        "tokens must deliver to the token receiver"
+    );
+    assert_eq!(pool_client.release_count(), 1);
+}
+
+/// EVM `OffRamp.sol:426` case 3 analogue: a SAC has code but is not a CCIP
+/// receiver, so a payload to a SAC receiver is token-only — dropped, Success.
+#[test]
+fn test_execute_payload_to_sac_receiver_is_token_only() {
+    let (env, client, _receiver_client, pool_client, vvr_id, _receiver_contract) = setup_l10_lane();
+
+    // A real SAC: code, but no `ccip_receive`/consult interface.
+    let (sac, _sac_wire) = setup_dest_token(&env, &pool_client.address);
+
+    let msg = l10_message(
+        &env,
+        &client.address,
+        &sac,
+        Bytes::new(&env),
+        Bytes::from_array(&env, b"payload"),
+    );
+    let encoded = msg.to_bytes(&env).unwrap();
+    let message_id = CcipMessageV1::compute_message_id_from_bytes(&env, &encoded);
+
+    // No tokens: token-only no-op view = defaults + mandated, no error.
+    let (required, optional, threshold) = client.get_ccvs_for_message(&encoded);
+    assert_eq!(required, vec![&env, vvr_id.clone()]);
+    assert_eq!(optional, Vec::new(&env));
+    assert_eq!(threshold, 0);
+
+    let ccvs = vec![&env, vvr_id.clone()];
+    let verifier_results = vec![&env, Bytes::new(&env)];
+
+    let res = client.try_execute(&encoded, &ccvs, &verifier_results, &0u32);
+    assert!(res.is_ok(), "execute must not trap: {:?}", res.err());
+    assert_eq!(
+        client.get_execution_state(&message_id),
+        MessageExecutionState::Success,
+        "a payload to a SAC receiver is token-only: Success, payload dropped"
     );
 }
 
-/// The token receiver check still rejects the empty-`token_receiver` fallback when the
-/// message receiver has no code: classification must not mint to an unusable address.
+/// The view must not error for messages doomed before verification: the DON
+/// executor requeues on any view error and the Failure is never recorded.
+/// Deployed-but-non-conforming Wasm receiver (no consult symbol — the
+/// unprobeable `OffRamp.sol:427` case), muxed `M…`, and a bad-CRC strkey all
+/// return the no-op fallback while `execute` records the retryable Failure.
+#[test]
+fn test_get_ccvs_for_message_doomed_receivers_return_noop_fallback() {
+    let (env, client, _receiver_client, _pool_client, vvr_id, _receiver_contract) =
+        setup_l10_lane();
+
+    // Deployed Wasm contract that exports no `get_ccvs_and_finality_config`.
+    let non_conforming = env.register(MockTokenPool, ());
+    let non_conforming_field = offramp_address_field_from_contract(&env, &non_conforming);
+
+    let muxed = "MA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAAAAAAAAACJUQ";
+    let mut bad_crc = undeployed_contract_field(&env, [0xABu8; 32]);
+    let last = bad_crc.get(bad_crc.len() - 1).unwrap();
+    let flipped = if last == b'A' { b'B' } else { b'A' };
+    bad_crc.set(bad_crc.len() - 1, flipped);
+
+    let doomed: Vec<Bytes> = vec![
+        &env,
+        non_conforming_field.clone(),
+        Bytes::from_slice(&env, muxed.as_bytes()),
+        bad_crc,
+    ];
+
+    let message_for = |seq: u64, receiver: &Bytes| CcipMessageV1 {
+        source_chain_selector: EXEC_TEST_SRC_CHAIN,
+        dest_chain_selector: EXEC_TEST_DEST_CHAIN,
+        sequence_number: seq,
+        execution_gas_limit: 0,
+        ccip_receive_gas_limit: 0,
+        finality: 0,
+        ccv_and_executor_hash: BytesN::from_array(&env, &[0u8; 32]),
+        onramp_address: sample_onramp_bytes(&env),
+        offramp_address: offramp_address_field_from_contract(&env, &client.address),
+        sender: Bytes::from_array(&env, &[2u8; 20]),
+        receiver: receiver.clone(),
+        dest_blob: Bytes::new(&env),
+        token_transfer: Bytes::new(&env),
+        data: Bytes::from_array(&env, b"payload"),
+    };
+
+    let ccvs = vec![&env, vvr_id.clone()];
+    let verifier_results = vec![&env, Bytes::new(&env)];
+
+    for (i, receiver) in doomed.iter().enumerate() {
+        let msg = message_for(i as u64 + 1, &receiver);
+        let encoded = msg.to_bytes(&env).unwrap();
+        let message_id = CcipMessageV1::compute_message_id_from_bytes(&env, &encoded);
+
+        // View: no-op fallback (defaults + mandated), never an error.
+        let (required, optional, threshold) = client.get_ccvs_for_message(&encoded);
+        assert_eq!(required, vec![&env, vvr_id.clone()]);
+        assert_eq!(optional, Vec::new(&env));
+        assert_eq!(threshold, 0);
+
+        // Execute: the same gate fails pre-verification ⇒ retryable Failure.
+        let res = client.try_execute(&encoded, &ccvs, &verifier_results, &0u32);
+        assert!(res.is_ok(), "execute must not trap: {:?}", res.err());
+        assert_eq!(
+            client.get_execution_state(&message_id),
+            MessageExecutionState::Failure,
+            "a doomed receiver must record a retryable Failure"
+        );
+    }
+
+    // Lane-level failures still propagate — the DON should keep retrying those:
+    // an unconfigured source selector is a wiring problem, not a per-message doom.
+    let mut msg = message_for(90, &non_conforming_field);
+    msg.source_chain_selector = EXEC_TEST_SRC_CHAIN + 1;
+    let encoded = msg.to_bytes(&env).unwrap();
+    assert!(matches!(
+        client.try_get_ccvs_for_message(&encoded),
+        Err(Ok(CCIPError::SourceChainNotEnabled))
+    ));
+
+    // An undecodable message also propagates.
+    assert!(client.try_get_ccvs_for_message(&Bytes::new(&env)).is_err());
+}
+
+/// The token receiver check still rejects the empty-`token_receiver` fallback to an
+/// undeployed message receiver: token-only classification must not mint to an unusable
+/// address (EVM's ERC20 transfer to a codeless contract succeeds — forced divergence).
 #[test]
 fn test_execute_payload_to_non_wasm_receiver_empty_token_receiver_records_failure() {
     let (env, client, _receiver_client, pool_client, vvr_id, _receiver_contract) = setup_l10_lane();
@@ -1757,11 +1868,9 @@ fn test_execute_data_message_with_malformed_zero_receiver_is_rejected() {
         );
     }
 
-    // A payload-carrying message to a valid `G…` account receiver also fails —
-    // accounts cannot implement `ccip_receive`, and the data was paid for, so
-    // fail before token movement (`ReceiverIsAccount`, retryable) instead of
-    // silently dropping the payload (EVM's EOA call succeeds trivially;
-    // documented divergence, docs/token-receiver-encoding-options.md).
+    // A payload-carrying message to a valid `G…` account receiver is
+    // token-only (`OffRamp.sol:426` case 2 — accounts have no code): the
+    // payload is dropped and the message Succeeds (EVM EOA parity).
     let mut key = [0x99u8; 32];
     key[31] = 7;
     let (_, account_field) = setup_account_receiver(&env, key);
@@ -1771,15 +1880,11 @@ fn test_execute_data_message_with_malformed_zero_receiver_is_rejected() {
 
     let res = client.try_execute(&encoded, &ccvs, &verifier_results, &0u32);
     assert!(res.is_ok(), "execute must not trap: {:?}", res.err());
-    // Read the event before any other client call (`env.events()` reflects only
-    // the most recent publish).
-    let code = last_execution_error_code(&env, &client.address);
     assert_eq!(
         client.get_execution_state(&message_id),
-        MessageExecutionState::Failure,
-        "a payload to a G… account must fail before token movement, not deliver token-only"
+        MessageExecutionState::Success,
+        "a payload to a G… account is token-only: Success with the payload dropped"
     );
-    assert_eq!(code, CCIPError::ReceiverIsAccount as u32);
 }
 
 // ============================================================
@@ -2660,12 +2765,13 @@ fn test_execute_pool_required_ccvs_typed_error_records_failure() {
     let ccvs = vec![&env, vvr_id.clone()];
     let verifier_results = vec![&env, Bytes::new(&env)];
 
-    // The view surfaces the typed error instead of host-panicking (EVM's view
-    // reverting with the reason).
-    assert!(matches!(
-        client.try_get_ccvs_for_message(&encoded),
-        Err(Ok(CCIPError::InvalidTokenAmount))
-    ));
+    // The pool consult error is pre-verification on-chain, so the view returns
+    // the no-op fallback (defaults + mandated) instead of erroring — the DON
+    // transmits and execute records the typed Failure below.
+    let (required, optional, threshold) = client.get_ccvs_for_message(&encoded);
+    assert_eq!(required, vec![&env, vvr_id.clone()]);
+    assert_eq!(optional, Vec::new(&env));
+    assert_eq!(threshold, 0);
 
     // Typed pool error during execute ⇒ tx succeeds, message records `Failure`
     // with the typed code, zero releases/receives. The event must be read
