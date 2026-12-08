@@ -356,7 +356,8 @@ func TestDestinationReader_serviceSurface(t *testing.T) {
 	t.Cleanup(func() { _ = d.Close() })
 
 	assert.Equal(t, "StellarDestinationReader", d.Name())
-	require.NoError(t, d.Ready())
+	require.Error(t, d.Ready(), "not ready before the poller has started and backfilled")
+	assert.False(t, d.IsReady(0))
 	report := d.HealthReport()
 	assert.Contains(t, report, "StellarDestinationReader")
 	assert.Nil(t, report["StellarDestinationReader"])
