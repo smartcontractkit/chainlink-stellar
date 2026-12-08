@@ -1853,3 +1853,128 @@ fn test_upgrade_by_non_owner_rejected() {
     // the executable is touched.
     client.upgrade(&hash);
 }
+
+// ============================================================
+// RMN curse checks (global + lane) — NONEVM-7322 / OZ L02
+// ============================================================
+
+/// EVM `GLOBAL_CURSE_SUBJECT = 0x01000000000000000000000000000001`.
+const GLOBAL_CURSE_SUBJECT: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+];
+
+/// 16-byte RMN subject for a chain selector (selector in the low 8 bytes), exactly as
+/// `CurseCheckable::require_chain_not_cursed` constructs it.
+fn rmn_subject(env: &Env, chain_selector: u64) -> BytesN<16> {
+    let mut subject = [0u8; 16];
+    subject[8..16].copy_from_slice(&chain_selector.to_be_bytes());
+    BytesN::from_array(env, &subject)
+}
+
+/// Curse `subject` on the RMN Remote behind `rmn_proxy`.
+fn curse_subject(env: &Env, rmn_proxy: &Address, owner: &Address, subject: BytesN<16>) {
+    let rmn_remote = rmn_proxy::RmnProxyContractClient::new(env, rmn_proxy).get_rmn();
+    rmn_remote::RmnRemoteContractClient::new(env, &rmn_remote).curse(owner, &vec![env, subject]);
+}
+
+fn call_forward_to_verifier(
+    env: &Env,
+    client: &CommitteeVerifierContractClient<'static>,
+    dest_chain: u64,
+) {
+    client.forward_to_verifier(
+        &dest_chain,
+        &Address::generate(env),
+        &BytesN::from_array(env, &[0u8; 32]),
+        &Address::generate(env),
+        &0,
+        &Bytes::new(env),
+    );
+}
+
+/// Configure a 2-of-3 quorum for `source_chain` and return `(message_hash, verifier_results)`
+/// that pass `verify_message` absent any curse, so a curse is the only possible failure reason.
+fn valid_verify_inputs(
+    env: &Env,
+    client: &CommitteeVerifierContractClient<'static>,
+    source_chain: u64,
+) -> (BytesN<32>, Bytes) {
+    let pairs = sorted_signers_from_seeds(&[29, 31, 37]);
+    let signers = signers_to_soroban_vec(env, &pairs);
+    let cfg = SignatureQuorumConfig {
+        source_chain_selector: source_chain,
+        threshold: 2,
+        signers,
+    };
+    client.apply_signature_configs(&vec![env], &vec![env, cfg]);
+
+    let message_hash = BytesN::from_array(env, &[0xabu8; 32]);
+    let signed_hash = keccak_signed_hash(env, &message_hash);
+    let signed_bytes: [u8; 32] = signed_hash.to_array();
+    let wire_subset = [pairs[0].clone(), pairs[1].clone()];
+    let sig_payload = signature_payload_valid(&wire_subset, &signed_bytes);
+    (message_hash, build_verifier_results(env, &sig_payload))
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #47)")] // CursedByRMN
+fn test_forward_to_verifier_reverts_when_dest_chain_cursed() {
+    let (env, client, owner, rmn_proxy, _) = setup();
+    let dest_chain: u64 = 12345;
+    curse_subject(&env, &rmn_proxy, &owner, rmn_subject(&env, dest_chain));
+    call_forward_to_verifier(&env, &client, dest_chain);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #47)")] // CursedByRMN
+fn test_forward_to_verifier_reverts_when_globally_cursed() {
+    let (env, client, owner, rmn_proxy, _) = setup();
+    curse_subject(
+        &env,
+        &rmn_proxy,
+        &owner,
+        BytesN::from_array(&env, &GLOBAL_CURSE_SUBJECT),
+    );
+    call_forward_to_verifier(&env, &client, 12345);
+}
+
+#[test]
+fn test_forward_to_verifier_passes_when_other_chain_cursed() {
+    let (env, client, owner, rmn_proxy, _) = setup();
+    curse_subject(&env, &rmn_proxy, &owner, rmn_subject(&env, 99999));
+    call_forward_to_verifier(&env, &client, 12345);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #47)")] // CursedByRMN
+fn test_verify_message_reverts_when_source_chain_cursed() {
+    let (env, client, owner, rmn_proxy, _) = setup();
+    let source_chain: u64 = 400;
+    let (message_hash, verifier_results) = valid_verify_inputs(&env, &client, source_chain);
+    curse_subject(&env, &rmn_proxy, &owner, rmn_subject(&env, source_chain));
+    client.verify_message(&source_chain, &message_hash, &verifier_results);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #47)")] // CursedByRMN
+fn test_verify_message_reverts_when_globally_cursed() {
+    let (env, client, owner, rmn_proxy, _) = setup();
+    let source_chain: u64 = 400;
+    let (message_hash, verifier_results) = valid_verify_inputs(&env, &client, source_chain);
+    curse_subject(
+        &env,
+        &rmn_proxy,
+        &owner,
+        BytesN::from_array(&env, &GLOBAL_CURSE_SUBJECT),
+    );
+    client.verify_message(&source_chain, &message_hash, &verifier_results);
+}
+
+#[test]
+fn test_verify_message_passes_when_other_chain_cursed() {
+    let (env, client, owner, rmn_proxy, _) = setup();
+    let source_chain: u64 = 400;
+    let (message_hash, verifier_results) = valid_verify_inputs(&env, &client, source_chain);
+    curse_subject(&env, &rmn_proxy, &owner, rmn_subject(&env, 401));
+    client.verify_message(&source_chain, &message_hash, &verifier_results);
+}
