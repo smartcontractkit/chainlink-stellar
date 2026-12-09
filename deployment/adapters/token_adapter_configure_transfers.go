@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/big"
+	"sort"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/stellar/go-stellar-sdk/xdr"
@@ -19,6 +20,7 @@ import (
 	mcmstypes "github.com/smartcontractkit/mcms/types"
 
 	aphbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/advanced_pool_hooks"
+	rrbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/ramp_registry"
 	tpoolbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/token_pool"
 	scval "github.com/smartcontractkit/chainlink-stellar/bindings/scval"
 	stellardeployment "github.com/smartcontractkit/chainlink-stellar/deployment"
@@ -26,6 +28,8 @@ import (
 	"github.com/smartcontractkit/chainlink-stellar/deployment/mcmsutil"
 	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	aphops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/advanced_pool_hooks"
+	rrops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/ramp_registry"
+	routerops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/router"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/operations/stellardeps"
 	tarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/token_admin_registry"
 	tpoolops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/token_pool"
@@ -495,6 +499,12 @@ func configureTokenForTransfers(b cldf_ops.Bundle, deps stellardeps.StellarDeps,
 	}
 	batchOps = append(batchOps, rateOps...)
 
+	registryOut, err := syncPoolRampRegistry(b, deps, deployerAddr, ds, input.ChainSelector, poolStrkey, input.RemoteChains)
+	if err != nil {
+		return sequences.OnChainOutput{}, err
+	}
+	batchOps = append(batchOps, registryOut.BatchOps...)
+
 	// TokenAdminRegistry registration (EVM RegisterToken parity).
 	if !input.SkipTokenAdminRegistrySetup {
 		// The changeset passes RegistryAddress in the datastore hex form;
@@ -520,6 +530,107 @@ func configureTokenForTransfers(b cldf_ops.Bundle, deps stellardeps.StellarDeps,
 	}
 
 	return sequences.OnChainOutput{BatchOps: batchOps}, nil
+}
+
+// syncPoolRampRegistry mirrors the Router's OnRamp and OffRamp for each
+// configured remote into the pool's RampRegistry, writing only entries that
+// are missing or differ. The pool rejects a transfer whose ramp the registry
+// does not list (#63 on the pool), and the lane sequence cannot reach the
+// registry. A pool without a registry or router is skipped.
+func syncPoolRampRegistry(
+	b cldf_ops.Bundle, deps stellardeps.StellarDeps, deployerAddr string,
+	ds datastore.DataStore, chainSelector uint64, poolStrkey string,
+	remotes map[uint64]tokens.RemoteChainConfig[[]byte, string],
+) (sequences.OnChainOutput, error) {
+	registryReport, err := cldf_ops.ExecuteOperation(b, tpoolops.GetRampRegistry, deps, tpoolops.GetRampRegistryInput{ContractID: poolStrkey})
+	if err != nil {
+		return sequences.OnChainOutput{}, fmt.Errorf("read RampRegistry of pool %s: %w", poolStrkey, err)
+	}
+	if registryReport.Output == nil {
+		b.Logger.Infow("pool has no RampRegistry; skipping RampRegistry sync", "pool", poolStrkey)
+		return sequences.OnChainOutput{}, nil
+	}
+	routerReport, err := cldf_ops.ExecuteOperation(b, tpoolops.GetRouter, deps, tpoolops.GetRouterInput{ContractID: poolStrkey})
+	if err != nil {
+		return sequences.OnChainOutput{}, fmt.Errorf("read router of pool %s: %w", poolStrkey, err)
+	}
+	if routerReport.Output == nil {
+		b.Logger.Infow("pool has no router; skipping RampRegistry sync", "pool", poolStrkey)
+		return sequences.OnChainOutput{}, nil
+	}
+	registryID, routerID := *registryReport.Output, *routerReport.Output
+
+	remoteSels := make([]uint64, 0, len(remotes))
+	for remoteSel := range remotes {
+		remoteSels = append(remoteSels, remoteSel)
+	}
+	sort.Slice(remoteSels, func(i, j int) bool { return remoteSels[i] < remoteSels[j] })
+
+	routerOffRamps, err := cldf_ops.ExecuteOperation(b, routerops.GetOfframps, deps, routerops.GetOfframpsInput{ContractID: routerID})
+	if err != nil {
+		return sequences.OnChainOutput{}, fmt.Errorf("read offramps of Router %s: %w", routerID, err)
+	}
+	registryOnRamps, err := cldf_ops.ExecuteOperation(b, rrops.GetOnramps, deps, rrops.GetOnrampsInput{ContractID: registryID})
+	if err != nil {
+		return sequences.OnChainOutput{}, fmt.Errorf("read onramps of RampRegistry %s: %w", registryID, err)
+	}
+	registryOffRamps, err := cldf_ops.ExecuteOperation(b, rrops.GetOfframps, deps, rrops.GetOfframpsInput{ContractID: registryID})
+	if err != nil {
+		return sequences.OnChainOutput{}, fmt.Errorf("read offramps of RampRegistry %s: %w", registryID, err)
+	}
+	registeredOnRamp := make(map[uint64]string, len(registryOnRamps.Output))
+	for _, e := range registryOnRamps.Output {
+		registeredOnRamp[e.DestChainSelector] = e.Onramp
+	}
+	registeredOffRamp := make(map[rrbindings.OffRampEntry]bool, len(registryOffRamps.Output))
+	for _, e := range registryOffRamps.Output {
+		registeredOffRamp[e] = true
+	}
+
+	var onRampUpdates []rrbindings.OnRampUpdate
+	var offRampUpdates []rrbindings.OffRampUpdate
+	for _, remoteSel := range remoteSels {
+		onRamp, err := cldf_ops.ExecuteOperation(b, routerops.GetOnramp, deps, routerops.GetOnrampInput{ContractID: routerID, DestChainSelector: remoteSel})
+		if err != nil {
+			return sequences.OnChainOutput{}, fmt.Errorf("read onramp of Router %s for %d: %w", routerID, remoteSel, err)
+		}
+		if onRamp.Output != nil && registeredOnRamp[remoteSel] != *onRamp.Output {
+			onRampUpdates = append(onRampUpdates, rrbindings.OnRampUpdate{DestChainSelector: remoteSel, Onramp: onRamp.Output})
+		}
+		for _, e := range routerOffRamps.Output {
+			if e.SourceChainSelector != remoteSel {
+				continue
+			}
+			if !registeredOffRamp[rrbindings.OffRampEntry{SourceChainSelector: remoteSel, Offramp: e.Offramp}] {
+				offRampUpdates = append(offRampUpdates, rrbindings.OffRampUpdate{SourceChainSelector: remoteSel, Offramp: e.Offramp, Enabled: true})
+			}
+		}
+	}
+	if len(onRampUpdates) == 0 && len(offRampUpdates) == 0 {
+		return sequences.OnChainOutput{}, nil
+	}
+
+	registryRouter, err := newSorobanWriteRouter(b, deps, deployerAddr, ds, chainSelector, registryID, rrops.ContractType)
+	if err != nil {
+		return sequences.OnChainOutput{}, err
+	}
+	if len(onRampUpdates) > 0 {
+		if _, err := registryRouter.route(registryRouter.owner, func() error {
+			_, err := cldf_ops.ExecuteOperation(b, rrops.ApplyOnrampUpdates, deps, rrops.ApplyOnrampUpdatesInput{ContractID: registryID, Updates: onRampUpdates})
+			return err
+		}, "apply_onramp_updates", []xdr.ScVal{scval.StructSliceToScVal(onRampUpdates)}); err != nil {
+			return sequences.OnChainOutput{}, fmt.Errorf("apply onramp updates on RampRegistry %s: %w", registryID, err)
+		}
+	}
+	if len(offRampUpdates) > 0 {
+		if _, err := registryRouter.route(registryRouter.owner, func() error {
+			_, err := cldf_ops.ExecuteOperation(b, rrops.ApplyOfframpUpdates, deps, rrops.ApplyOfframpUpdatesInput{ContractID: registryID, Updates: offRampUpdates})
+			return err
+		}, "apply_offramp_updates", []xdr.ScVal{scval.StructSliceToScVal(offRampUpdates)}); err != nil {
+			return sequences.OnChainOutput{}, fmt.Errorf("apply offramp updates on RampRegistry %s: %w", registryID, err)
+		}
+	}
+	return registryRouter.output()
 }
 
 // poolChainUpdate builds the ChainUpdate for one remote: the pool address in

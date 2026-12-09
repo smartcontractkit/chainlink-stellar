@@ -25,6 +25,7 @@ import (
 	offrampbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/offramp"
 	onrampbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/onramp"
 	routerbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/router"
+	vvrbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/versioned_verifier_resolver"
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
 	stellardeployment "github.com/smartcontractkit/chainlink-stellar/deployment"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/ccip/stellarutil"
@@ -35,6 +36,7 @@ import (
 	onrampops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/onramp"
 	routerops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/router"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/operations/stellardeps"
+	vvrops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/versioned_verifier_resolver"
 )
 
 // ErrBaseExecutionGasCostLowered guards the OnRamp BaseExecutionGasCost: the
@@ -77,12 +79,10 @@ var ErrZeroAddressNotAllowed = errors.New("zero address not allowed")
 // Deliberately NOT done here:
 //   - FeeQuoter gas/token price updates (UpdatePrices): deploy seeds them and
 //     the offchain price updater owns them afterwards (Solana precedent).
-//   - CommitteeVerifier remote chain configs/allowlists/resolver routing:
-//     coalesced defaults here would clobber deploy-time values. The committee
-//     verifier writes this sequence does make are the signature quorums
-//     (applyCommitteeVerifierSignatureQuorums) and the verifier-global
-//     allowed-finality config (applyCommitteeVerifierAllowedFinality, EVM
-//     ConfigureChainForLanes parity).
+//   - Changing an existing CommitteeVerifier remote chain config or resolver
+//     outbound route: applyCommitteeVerifierRemoteWiring only fills missing
+//     entries, so a value raised by hand survives a lane re-run.
+//   - CommitteeVerifier allowlists.
 //   - RampRegistry sync: not reachable from ConfigureChainForLanesInput; would
 //     need a FamilyExtras change in chainlink-ccip (noted as a follow-up).
 //
@@ -323,6 +323,10 @@ func runStellarConfigureChainForLanes(b cldf_ops.Bundle, deps stellardeps.Stella
 		return seq_core.OnChainOutput{}, err
 	}
 
+	if err := applyCommitteeVerifierRemoteWiring(b, deps, routerID, input); err != nil {
+		return seq_core.OnChainOutput{}, err
+	}
+
 	if len(onRampAdds) > 0 || len(offRampAdds) > 0 {
 		if _, err := execStellarCCIPOp(b, deps, routerops.ApplyRampUpdates, routerops.ApplyRampUpdatesInput{
 			ContractID:     routerID,
@@ -447,6 +451,92 @@ func applyCommitteeVerifierAllowedFinality(b cldf_ops.Bundle, deps stellardeps.S
 			AllowedFinalityConfig: desired,
 		}); err != nil {
 			return fmt.Errorf("set allowed finality config on chain %d: %w", input.ChainSelector, err)
+		}
+	}
+	return nil
+}
+
+// applyCommitteeVerifierRemoteWiring writes, per committee verifier and remote
+// chain, the verifier's remote chain config and the resolver's outbound route
+// when either is missing. Without them a send fails on the verifier
+// (RemoteChainNotSupported, #48) or on the resolver. Existing entries are kept.
+func applyCommitteeVerifierRemoteWiring(b cldf_ops.Bundle, deps stellardeps.StellarDeps, routerID string, input ccvadapters.ConfigureChainForLanesInput) error {
+	for _, cvCfg := range input.CommitteeVerifiers {
+		cvID, err := stellarCommitteeVerifierContractID(cvCfg.CommitteeVerifier)
+		if err != nil {
+			return fmt.Errorf("chain %d: %w", input.ChainSelector, err)
+		}
+		resolverID, err := stellarContractIDOfType(cvCfg.CommitteeVerifier, vvrops.ContractType)
+		if err != nil {
+			return fmt.Errorf("chain %d: %w", input.ChainSelector, err)
+		}
+
+		remoteSelectors := make([]uint64, 0, len(cvCfg.RemoteChains))
+		for remoteSelector := range cvCfg.RemoteChains {
+			remoteSelectors = append(remoteSelectors, remoteSelector)
+		}
+		sort.Slice(remoteSelectors, func(i, j int) bool { return remoteSelectors[i] < remoteSelectors[j] })
+
+		remoteConfigs := make([]cvbindings.RemoteChainConfig, 0, len(remoteSelectors))
+		for _, remoteSelector := range remoteSelectors {
+			current, err := execStellarCCIPOp(b, deps, cvops.GetRemoteChainConfig, cvops.GetRemoteChainConfigInput{
+				ContractID:          cvID,
+				RemoteChainSelector: remoteSelector,
+			})
+			if err != nil {
+				return fmt.Errorf("get remote chain config on chain %d remote %d: %w", input.ChainSelector, remoteSelector, err)
+			}
+			if current != nil {
+				continue
+			}
+			remote := cvCfg.RemoteChains[remoteSelector]
+			router := routerID
+			remoteConfigs = append(remoteConfigs, cvbindings.RemoteChainConfig{
+				RemoteChainSelector: remoteSelector,
+				AllowlistEnabled:    remote.AllowlistEnabled,
+				FeeUsdCents:         uint32(remote.FeeUSDCents),
+				GasForVerification:  remote.GasForVerification,
+				PayloadSizeBytes:    uint32(remote.PayloadSizeBytes),
+				Router:              &router,
+			})
+		}
+		if len(remoteConfigs) > 0 {
+			if _, err := execStellarCCIPOp(b, deps, cvops.ApplyRemoteChainCfgUpdates, cvops.ApplyRemoteChainCfgUpdatesInput{
+				ContractID: cvID,
+				Configs:    remoteConfigs,
+			}); err != nil {
+				return fmt.Errorf("apply remote chain configs on chain %d: %w", input.ChainSelector, err)
+			}
+		}
+
+		existingRoutes, err := execStellarCCIPOp(b, deps, vvrops.GetAllOutboundImplementations, vvrops.GetAllOutboundImplementationsInput{
+			ContractID: resolverID,
+		})
+		if err != nil {
+			return fmt.Errorf("get outbound implementations on chain %d: %w", input.ChainSelector, err)
+		}
+		routed := make(map[uint64]bool, len(existingRoutes))
+		for _, route := range existingRoutes {
+			routed[route.DestChainSelector] = true
+		}
+		routes := make([]vvrbindings.OutboundImplementationUpdate, 0, len(remoteSelectors))
+		for _, remoteSelector := range remoteSelectors {
+			if routed[remoteSelector] {
+				continue
+			}
+			verifier := cvID
+			routes = append(routes, vvrbindings.OutboundImplementationUpdate{
+				DestChainSelector: remoteSelector,
+				Verifier:          &verifier,
+			})
+		}
+		if len(routes) > 0 {
+			if _, err := execStellarCCIPOp(b, deps, vvrops.ApplyOutboundImplUpdates, vvrops.ApplyOutboundImplUpdatesInput{
+				ContractID:      resolverID,
+				Implementations: routes,
+			}); err != nil {
+				return fmt.Errorf("apply outbound implementations on chain %d: %w", input.ChainSelector, err)
+			}
 		}
 	}
 	return nil
@@ -897,15 +987,20 @@ func unorderedBytesSliceEqual(a, b [][]byte) bool {
 // stellarCommitteeVerifierContractID extracts the CommitteeVerifier contract ref (skipping the
 // versioned verifier resolver ref) and converts its 0x-hex datastore address to a strkey.
 func stellarCommitteeVerifierContractID(refs []datastore.AddressRef) (string, error) {
+	return stellarContractIDOfType(refs, string(committee_verifier.ContractType))
+}
+
+// stellarContractIDOfType returns the strkey of the first ref of the given type.
+func stellarContractIDOfType(refs []datastore.AddressRef, contractType string) (string, error) {
 	for _, ref := range refs {
-		if ref.Type != datastore.ContractType(committee_verifier.ContractType) {
+		if ref.Type != datastore.ContractType(contractType) {
 			continue
 		}
 		contractID, err := scval.HexToContractStrkey(ref.Address)
 		if err != nil {
-			return "", fmt.Errorf("convert committee verifier address %s to strkey: %w", ref.Address, err)
+			return "", fmt.Errorf("convert %s address %s to strkey: %w", contractType, ref.Address, err)
 		}
 		return contractID, nil
 	}
-	return "", fmt.Errorf("no CommitteeVerifier contract ref in %d resolved refs", len(refs))
+	return "", fmt.Errorf("no %s contract ref in %d resolved refs", contractType, len(refs))
 }

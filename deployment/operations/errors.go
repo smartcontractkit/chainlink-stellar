@@ -24,6 +24,9 @@ const (
 	// SourceSignersNotConfiguredCode is CommitteeVerifier get_signature_config
 	// for a source chain with no signature quorum configured.
 	SourceSignersNotConfiguredCode uint32 = 19
+	// RemoteChainNotSupportedCode is CommitteeVerifier get_remote_chain_config
+	// for a remote chain with no config.
+	RemoteChainNotSupportedCode uint32 = 48
 )
 
 // IsContractErrorCode reports whether err carries the Soroban host's rendering

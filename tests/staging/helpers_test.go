@@ -475,20 +475,25 @@ func hexID(id [32]byte) string {
 }
 
 // extendContractTTLs extends the instance and WASM code entries of every given
-// contract to the network's maximum TTL in one ExtendFootprintTtl transaction
-// paid by the deployer. Without it, an expired (or about-to-expire) WASM code
-// entry makes the RPC node upload a fresh copy into every simulation footprint
-// as it replays the contract, and a send transaction assembled on top of that
-// footprint blows the transaction resource/size limit — simulations then fail
-// opaquely inside the VM with Error(WasmVm, UnexpectedSize). Extending first
-// restores archived entries (auto-restore) and keeps footprints compact.
-// Duplicate contract ids are extended once. Extending is permissionless and a
-// no-op for entries already at the maximum TTL.
+// contract to the network's maximum TTL, paid by the deployer. Without it, an
+// expired (or about-to-expire) WASM code entry makes the RPC node upload a
+// fresh copy into every simulation footprint as it replays the contract, and a
+// send transaction assembled on top of that footprint blows the transaction
+// resource/size limit. Simulations then fail opaquely inside the VM with
+// Error(WasmVm, UnexpectedSize). Extending first restores archived entries
+// (auto-restore) and keeps footprints compact.
+//
+// Each contract gets its own transactions, first to half the maximum and then
+// to the maximum: one transaction for every contract, or one jump to the
+// maximum for a large code entry, costs more than the uint32 fee cap allows.
+// Duplicate contract ids are extended once.
 func extendContractTTLs(t *testing.T, ctx context.Context, deployer *stellardeployment.Deployer, l *zerolog.Logger, contractIDs ...string) {
 	t.Helper()
 
+	maxTTL, err := deployer.MaxEntryTTL(ctx)
+	require.NoError(t, err, "read the network maximum TTL")
+
 	seen := make(map[string]bool, len(contractIDs))
-	var keys []xdr.LedgerKey
 	for _, id := range contractIDs {
 		if seen[id] {
 			continue
@@ -499,15 +504,17 @@ func extendContractTTLs(t *testing.T, ctx context.Context, deployer *stellardepl
 		require.NoError(t, err, "fetch WASM hash of %s", id)
 		instanceKey, err := stellardeployment.ContractInstanceLedgerKey(id)
 		require.NoError(t, err)
-		keys = append(keys, instanceKey, stellardeployment.ContractCodeLedgerKey(wasmHash))
-	}
+		keys := []xdr.LedgerKey{instanceKey, stellardeployment.ContractCodeLedgerKey(wasmHash)}
 
-	liveUntil, err := deployer.ExtendTTLToMax(ctx, keys)
-	require.NoError(t, err, "extend contract TTLs")
-	l.Info().
-		Int("entries", len(keys)).
-		Uints32("liveUntilLedger", liveUntil).
-		Msg("Contract instance and WASM TTLs extended to the network maximum")
+		_, err = deployer.ExtendTTLTo(ctx, keys, maxTTL/2)
+		require.NoError(t, err, "extend TTLs of %s to half the maximum", id)
+		liveUntil, err := deployer.ExtendTTLToMax(ctx, keys)
+		require.NoError(t, err, "extend TTLs of %s to the maximum", id)
+		l.Info().
+			Str("contract", id).
+			Uints32("liveUntilLedger", liveUntil).
+			Msg("Contract instance and WASM TTLs extended to the network maximum")
+	}
 }
 
 // ============================================================

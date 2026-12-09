@@ -6,6 +6,7 @@ import (
 	"github.com/Masterminds/semver/v3"
 	"github.com/stretchr/testify/require"
 
+	chainsel "github.com/smartcontractkit/chain-selectors"
 	fqopstype "github.com/smartcontractkit/chainlink-ccip/chains/evm/deployment/v2_0_0/operations/fee_quoter"
 	"github.com/smartcontractkit/chainlink-ccip/deployment/fees"
 	"github.com/smartcontractkit/chainlink-ccip/deployment/lanes"
@@ -45,6 +46,14 @@ func TestStellarFeeAdapter_GetDefaultTokenTransferFeeConfig(t *testing.T) {
 	// The FeeQuoter rejects per-token configs below
 	// CCIP_LOCK_OR_BURN_V1_RET_BYTES (EVM parity) — the default must clear it.
 	require.GreaterOrEqual(t, cfg.DestBytesOverhead, uint32(32))
+}
+
+func TestStellarFeeAdapter_GetDefaultTokenTransferFeeConfig_DestGasByFamily(t *testing.T) {
+	a := &StellarFeeAdapter{}
+	evm := a.GetDefaultTokenTransferFeeConfig(0, chainsel.ETHEREUM_TESTNET_SEPOLIA.Selector)
+	require.Equal(t, uint32(200_000), evm.DestGasOverhead, "an EVM pool release needs more than 50000 gas")
+	solana := a.GetDefaultTokenTransferFeeConfig(0, chainsel.SOLANA_DEVNET.Selector)
+	require.Equal(t, uint32(50_000), solana.DestGasOverhead)
 }
 
 func TestStellarFeeAdapter_GetDefaultDestChainConfig(t *testing.T) {
