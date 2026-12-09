@@ -9,6 +9,10 @@
 //!   (same role as `onlyRouter` on EVM), plus **source-chain allowlist** matching EVM `validChain(message.sourceChainSelector)`:
 //!   the message's `source_chain_selector` must have been enabled via [`ExampleCcipReceiver::enable_remote_chain`]
 //!   (non-empty `extra_args`); Router/OffRamp lane checks remain the protocol gate — this is defense-in-depth on the app contract.
+//! - **No Router callback from `ccip_receive`**: the Router is on the call stack for the
+//!   whole execution and Soroban bans contract re-entry, so `ccip_send`/`get_fee` trap
+//!   when called from inside it (EVM receivers like PingPongDemo can do this). Store the
+//!   message and send the reply in a separate transaction — see `examples/ping-pong`.
 //! - **Per-chain `RemoteChainConfig`** (`extra_args` + `allowed_finality_config` as `u32`, EVM `bytes4` / FinalityCodec):
 //!   set via [`ExampleCcipReceiver::enable_remote_chain`], read via [`ExampleCcipReceiver::get_remote_chain_config`];
 //!   outbound sends use stored `extra_args` only ([`ExampleCcipReceiver::send_data_pay_fee_token`]).

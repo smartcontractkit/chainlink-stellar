@@ -93,9 +93,12 @@ func (d *DestinationReader) Close() error {
 	return nil
 }
 
-// Ready implements services.Service.
+// Ready implements services.Service. The reader is ready once its execution
+// attempt poller has started and completed the initial backfill of the
+// lookback window; until then an empty GetExecutionAttempts result does not
+// mean no attempts were made.
 func (d *DestinationReader) Ready() error {
-	return nil
+	return d.executionAttemptPoller.Ready()
 }
 
 // HealthReport implements services.Service.
@@ -213,17 +216,18 @@ func (d *DestinationReader) CheckHealth(chain protocol.ChainSelector) error {
 	return nil
 }
 
-// HasHonestAttempt implements chainaccess.DestinationReader. Currently always returns false. Returning false
-// means that the offchain will attempt to submit an execution attempt for this message.
+// HasHonestAttempt implements chainaccess.DestinationReader. Currently always returns the zero
+// check: no honest attempt observed, so the offchain will attempt to submit an execution
+// attempt for this message.
 // TODO: Implement this.
-func (d *DestinationReader) HasHonestAttempt(ctx context.Context, message protocol.Message, verifierResults []protocol.VerifierResult, ccvAddressInfo protocol.CCVAddressInfo) (bool, error) {
-	return false, nil
+func (d *DestinationReader) HasHonestAttempt(ctx context.Context, message protocol.Message, verifierResults []protocol.VerifierResult, ccvAddressInfo protocol.CCVAddressInfo) (chainaccess.HonestAttemptCheck, error) {
+	return chainaccess.HonestAttemptCheck{}, nil
 }
 
-// IsReady implements chainaccess.DestinationReader. Currently always returns true.
-// TODO: Implement this.
-func (d *DestinationReader) IsReady(chain protocol.ChainSelector) bool {
-	return true
+// IsReady implements chainaccess.DestinationReader. It reports whether the
+// execution attempt poller has completed its initial backfill; see Ready.
+func (d *DestinationReader) IsReady(protocol.ChainSelector) bool {
+	return d.Ready() == nil
 }
 
 // contractIDFromCCVAddress parses a Stellar strkey CCV address and returns its

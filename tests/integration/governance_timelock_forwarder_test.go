@@ -178,8 +178,12 @@ func TestGovernanceTimelockForwarder(t *testing.T) {
 		return id
 	}
 
+	const minDelaySec uint64 = 3
+
 	forwarderID := deploy("gov-tl-cre-forwarder", "forwarder.wasm")
-	timelockID := deploy("gov-tl-fwd-timelock", "timelock.wasm")
+	// The v2 timelock grants ADMIN to itself; there is no admin input and no executor role.
+	timelockID := deployConstructed(ctx, t, projectRoot, deployer, deployerKP.Address(), "timelock.wasm",
+		"gov-tl-fwd-timelock", mustCtor(t)(timelockbindings.ConstructorArgs(minDelaySec, []string{proposerKP.Address()}, []string{}, []string{})))
 
 	tlReader := timelockbindings.NewTimelockClient(deployer, timelockID)
 	tlProposer := timelockbindings.NewTimelockClient(proposerDep, timelockID)
@@ -187,17 +191,6 @@ func TestGovernanceTimelockForwarder(t *testing.T) {
 	tlStranger := timelockbindings.NewTimelockClient(strangerDep, timelockID)
 
 	fwd := crebindings.NewForwarderClient(deployer, forwarderID)
-
-	const minDelaySec uint64 = 3
-
-	// The v2 timelock grants ADMIN to itself; there is no admin input and no executor role.
-	if err := tlReader.Initialize(ctx, minDelaySec,
-		[]string{proposerKP.Address()},
-		[]string{},
-		[]string{},
-	); err != nil {
-		t.Fatalf("Timelock Initialize: %v", err)
-	}
 
 	// Deployer-owned forwarder with a baseline DON config (deployer is still owner here).
 	if err := fwd.Initialize(ctx, deployerKP.Address()); err != nil {

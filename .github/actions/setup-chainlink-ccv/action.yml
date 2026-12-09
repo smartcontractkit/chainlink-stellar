@@ -17,8 +17,8 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        REF="c3982fc37fe3ab0c2222e5115df27bddd3e527f8"
-        EXPECTED_SHA="c3982fc37fe3ab0c2222e5115df27bddd3e527f8"
+        REF="c345eb0dad7a6351a08c9e7804f902fdefba983f"
+        EXPECTED_SHA="c345eb0dad7a6351a08c9e7804f902fdefba983f"
         DEST="${GITHUB_WORKSPACE}/../chainlink-ccv"
         git clone --depth 1 https://github.com/smartcontractkit/chainlink-ccv.git "${DEST}" \
           && git -C "${DEST}" fetch --depth 1 origin "${REF}" \

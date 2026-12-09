@@ -1,12 +1,17 @@
-use soroban_sdk::{contractevent, Address, BytesN, Symbol};
+use soroban_sdk::{contractevent, Address, Bytes, BytesN, Symbol, Vec};
 
-use crate::types::{Config, StellarRootMetadata};
+use crate::types::StellarRootMetadata;
 
 /// Emitted when signer configuration is updated (mirrors Solidity `ConfigSet`).
+/// Signer `i` is `signer_addresses[i]` in group `signer_groups[i]`. A list of `Signer`
+/// structs would exceed the 16 KiB event limit above 143 signers.
 #[contractevent(topics = ["mcms_ConfigSet"])]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConfigSetEvent {
-    pub config: Config,
+    pub signer_addresses: Vec<BytesN<32>>,
+    pub signer_groups: Bytes,
+    pub group_quorums: BytesN<32>,
+    pub group_parents: BytesN<32>,
     pub config_version: u64,
     pub is_root_cleared: bool,
 }

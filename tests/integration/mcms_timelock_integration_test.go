@@ -46,46 +46,40 @@ func TestMcmsMerkleTimelockScheduleAndExecute(t *testing.T) {
 		t.Fatalf("chain network id: %v", err)
 	}
 
-	deploy := func(name, wasm string) string {
+	deploy := func(name, wasm string, ctorArgs []xdr.ScVal, err error) string {
 		t.Helper()
+		if err != nil {
+			t.Fatalf("encode %s constructor args: %v", name, err)
+		}
 		salt := deployment.GenerateDeterministicSalt(deployerKP.Address(), name)
 		p := filepath.Join(projectRoot, "target", "wasm32v1-none", "release", wasm)
-		id, err := deployer.DeployContract(ctx, p, salt)
+		id, err := deployer.DeployContractWithArgs(ctx, p, salt, ctorArgs)
 		if err != nil {
 			t.Fatalf("deploy %s: %v", name, err)
 		}
 		return id
 	}
 
-	mcmsID := deploy("mcms-tl-mcms", "mcms.wasm")
-	tlID := deploy("mcms-tl-timelock", "timelock.wasm")
-
-	mcmsClient := mcmsbindings.NewMcmsClient(deployer, mcmsID)
-	tlClient := timelockbindings.NewTimelockClient(deployer, tlID)
-
 	var groupQuorums [32]byte
 	groupQuorums[0] = 1
 	var groupParents [32]byte
-	if err := mcmsClient.Initialize(ctx, deployerKP.Address(), chainNetID,
+	mcmsArgs, err := mcmsbindings.ConstructorArgs(deployerKP.Address(), chainNetID,
 		mcmsbindings.SignerAddresses{Inner: [][32]byte{paddedSigner}},
 		mcmsbindings.SignerGroups{Inner: []uint32{0}},
 		groupQuorums,
 		groupParents,
 		"PROPOSER",
-	); err != nil {
-		t.Fatalf("MCMS Initialize: %v", err)
-	}
+	)
+	mcmsID := deploy("mcms-tl-mcms", "mcms.wasm", mcmsArgs, err)
 
 	const minDelaySec uint64 = 3
 	// The timelock grants ADMIN to itself; MCMS is proposer so MCMS-mediated schedule_batch
 	// authenticates (same logical caller as ManyChainMultiSig calling RBACTimelock on EVM).
-	if err := tlClient.Initialize(ctx, minDelaySec,
-		[]string{mcmsID},
-		[]string{},
-		[]string{},
-	); err != nil {
-		t.Fatalf("Timelock Initialize: %v", err)
-	}
+	tlArgs, err := timelockbindings.ConstructorArgs(minDelaySec, []string{mcmsID}, []string{}, []string{})
+	tlID := deploy("mcms-tl-timelock", "timelock.wasm", tlArgs, err)
+
+	mcmsClient := mcmsbindings.NewMcmsClient(deployer, mcmsID)
+	tlClient := timelockbindings.NewTimelockClient(deployer, tlID)
 
 	configVersion, err := mcmsClient.GetConfigVersion(ctx)
 	if err != nil {

@@ -4,16 +4,16 @@ import (
 	"context"
 	"fmt"
 
-	mcmsbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/mcms"
-
 	"github.com/smartcontractkit/chainlink-stellar/deployment"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/cre"
+	mcmsops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/mcms"
 
 	stellarmcms "github.com/smartcontractkit/mcms/sdk/stellar"
 	"github.com/smartcontractkit/mcms/types"
 )
 
-// DeployMCMS uploads + instantiates the MCMS.
+// DeployMCMS uploads the MCMS Wasm and creates the contract through its
+// constructor in one transaction, then reads back every constructor field.
 func DeployMCMS(
 	ctx context.Context,
 	deployer *deployment.Deployer,
@@ -47,29 +47,26 @@ func DeployMCMS(
 		return "", fmt.Errorf("artifact wasm: %w", err)
 	}
 
-	contractID, err := deployer.DeployContractBytes(ctx, wasm, salt)
+	want := mcmsops.ConstructorInput{
+		Owner:           owner,
+		ChainNetworkID:  chainNetworkID,
+		SignerAddresses: signerAddresses,
+		SignerGroups:    signerGroups,
+		GroupQuorums:    groupQuorums,
+		GroupParents:    groupParents,
+		InstanceLabel:   instanceLabel,
+	}
+	ctorArgs, err := mcmsops.ConstructorArgs(want)
+	if err != nil {
+		return "", fmt.Errorf("encode mcms constructor args: %w", err)
+	}
+
+	contractID, err := deployer.DeployContractBytesWithArgs(ctx, wasm, salt, ctorArgs)
 	if err != nil {
 		return "", fmt.Errorf("deploy mcms wasm: %w", err)
 	}
-
-	client := mcmsbindings.NewMcmsClient(deployer, contractID)
-
-	if err := client.Initialize(
-		ctx,
-		owner,
-		chainNetworkID,
-		signerAddresses,
-		signerGroups,
-		groupQuorums,
-		groupParents,
-		instanceLabel,
-	); err != nil {
-		return "", fmt.Errorf(
-			"initialize mcms %s (owner %s): %w",
-			contractID,
-			owner,
-			err,
-		)
+	if err := mcmsops.VerifyConstructed(ctx, deployer, contractID, want); err != nil {
+		return "", fmt.Errorf("mcms %s constructor state: %w", contractID, err)
 	}
 
 	return contractID, nil

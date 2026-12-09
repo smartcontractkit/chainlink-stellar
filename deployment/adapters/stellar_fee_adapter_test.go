@@ -42,6 +42,9 @@ func TestStellarFeeAdapter_GetDefaultTokenTransferFeeConfig(t *testing.T) {
 	require.True(t, cfg.IsEnabled)
 	require.Greater(t, cfg.MinFeeUSDCents, uint32(0))
 	require.GreaterOrEqual(t, cfg.MaxFeeUSDCents, cfg.MinFeeUSDCents)
+	// The FeeQuoter rejects per-token configs below
+	// CCIP_LOCK_OR_BURN_V1_RET_BYTES (EVM parity) — the default must clear it.
+	require.GreaterOrEqual(t, cfg.DestBytesOverhead, uint32(32))
 }
 
 func TestStellarFeeAdapter_GetDefaultDestChainConfig(t *testing.T) {

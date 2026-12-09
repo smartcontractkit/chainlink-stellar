@@ -10,15 +10,8 @@ import (
 	timelockbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/timelock"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/mcmsutil"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/operations/stellardeps"
+	timelockops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/timelock"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/ownership"
-)
-
-// Timelock role symbols (match contracts/timelock/src/types.rs).
-const (
-	timelockRoleAdmin     = "ADMIN"
-	timelockRoleProposer  = "PROPOSER"
-	timelockRoleCanceller = "CANCELLER"
-	timelockRoleBypasser  = "BYPASSER"
 )
 
 // governanceReader abstracts the on-chain reads a verifier performs, so the verification
@@ -156,7 +149,7 @@ func verifyGovernance(ctx context.Context, r governanceReader, t governanceTopol
 	}
 
 	// 3. Timelock self-administers: ADMIN is the timelock itself.
-	if err := requireRole(ctx, r, t.Timelock, timelockRoleAdmin, t.Timelock, true); err != nil {
+	if err := requireRole(ctx, r, t.Timelock, timelockops.RoleAdmin, t.Timelock, true); err != nil {
 		return err
 	}
 
@@ -165,10 +158,10 @@ func verifyGovernance(ctx context.Context, r governanceReader, t governanceTopol
 		role, account string
 		want          bool
 	}{
-		{timelockRoleProposer, t.Proposer, true},
-		{timelockRoleCanceller, t.Proposer, true},
-		{timelockRoleCanceller, t.Canceller, true},
-		{timelockRoleBypasser, t.Bypasser, true},
+		{timelockops.RoleProposer, t.Proposer, true},
+		{timelockops.RoleCanceller, t.Proposer, true},
+		{timelockops.RoleCanceller, t.Canceller, true},
+		{timelockops.RoleBypasser, t.Bypasser, true},
 	}
 	for _, m := range matrix {
 		if err := requireRole(ctx, r, t.Timelock, m.role, m.account, m.want); err != nil {
@@ -177,7 +170,7 @@ func verifyGovernance(ctx context.Context, r governanceReader, t governanceTopol
 	}
 
 	// 5. No residual deployer authority.
-	for _, role := range []string{timelockRoleAdmin, timelockRoleProposer, timelockRoleCanceller, timelockRoleBypasser} {
+	for _, role := range []string{timelockops.RoleAdmin, timelockops.RoleProposer, timelockops.RoleCanceller, timelockops.RoleBypasser} {
 		if err := requireRole(ctx, r, t.Timelock, role, t.Deployer, false); err != nil {
 			return err
 		}

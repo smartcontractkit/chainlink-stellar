@@ -1,8 +1,15 @@
 package mcms
 
 import (
+	"context"
+	"fmt"
+
 	cldfops "github.com/smartcontractkit/chainlink-deployments-framework/operations"
+	"github.com/stellar/go-stellar-sdk/xdr"
+
+	"github.com/smartcontractkit/chainlink-stellar/bindings"
 	mcmsbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/mcms"
+	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
 
 	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/operations/stellardeps"
@@ -11,38 +18,92 @@ import (
 // ContractType labels MCMS.
 const ContractType = "MCMS"
 
-// Deploy uploads mcms.wasm.
+// Deploy uploads mcms.wasm and creates the contract through its constructor.
 var Deploy = stellarops.NewDeployOperation("mcms:deploy", "Deploys the MCMS Soroban contract from WASM")
 
-// InitializeInput configures MCMS owner, chain network id, and the initial signer config.
-// The on-chain `initialize` applies the signer config atomically (contracts/mcms/src/lib.rs),
-// so no separate set_config is needed for a fresh deploy.
-type InitializeInput struct {
-	ContractID      string                       `json:"contract_id"`
+// ConstructorInput holds the MCMS __constructor arguments: the owner, the
+// network id (SHA-256 of the passphrase), the initial signer config, and the
+// immutable introspection-only role label (e.g. "PROPOSER").
+type ConstructorInput struct {
 	Owner           string                       `json:"owner"`
 	ChainNetworkID  [32]byte                     `json:"chain_network_id"`
 	SignerAddresses mcmsbindings.SignerAddresses `json:"signer_addresses"`
 	SignerGroups    mcmsbindings.SignerGroups    `json:"signer_groups"`
 	GroupQuorums    [32]byte                     `json:"group_quorums"`
 	GroupParents    [32]byte                     `json:"group_parents"`
-	// InstanceLabel is the introspection-only role label (e.g. "PROPOSER"); never an
-	// authorization primitive and never part of leaf hashes.
-	InstanceLabel string `json:"instance_label"`
+	InstanceLabel   string                       `json:"instance_label"`
 }
 
-// Initialize calls MCMS `initialize`.
-var Initialize = cldfops.NewOperation(
-	"mcms:initialize",
-	stellarops.ContractDeploymentVersion,
-	"Initializes MCMS with owner, chain network id, and initial signer config",
-	func(b cldfops.Bundle, d stellardeps.StellarDeps, in InitializeInput) (stellarops.Void, error) {
-		c := mcmsbindings.NewMcmsClient(d.Invoker, in.ContractID)
-		if err := c.Initialize(b.GetContext(), in.Owner, in.ChainNetworkID, in.SignerAddresses, in.SignerGroups, in.GroupQuorums, in.GroupParents, in.InstanceLabel); err != nil {
-			return stellarops.Void{}, err
+// ConstructorArgs encodes the MCMS __constructor arguments.
+func ConstructorArgs(in ConstructorInput) ([]xdr.ScVal, error) {
+	return mcmsbindings.ConstructorArgs(in.Owner, in.ChainNetworkID, in.SignerAddresses, in.SignerGroups, in.GroupQuorums, in.GroupParents, in.InstanceLabel)
+}
+
+// VerifyConstructed reads back every MCMS constructor field of contractID
+// through simulation.
+func VerifyConstructed(ctx context.Context, inv bindings.Invoker, contractID string, want ConstructorInput) error {
+	c := mcmsbindings.NewMcmsClient(inv, contractID)
+	owner, err := c.Owner(ctx)
+	if err != nil {
+		return err
+	}
+	if err := stellarops.RequireOwner(owner, want.Owner); err != nil {
+		return err
+	}
+	// The generated ChainNetworkId submits a transaction, so simulate instead.
+	netVal, err := inv.SimulateContract(ctx, contractID, "chain_network_id", nil)
+	if err != nil {
+		return fmt.Errorf("read chain_network_id: %w", err)
+	}
+	if netVal == nil {
+		return fmt.Errorf("no return value from chain_network_id")
+	}
+	netID, err := scval.Bytes32FromScVal(*netVal)
+	if err != nil {
+		return err
+	}
+	if err := stellarops.RequireField("chain network id", netID, want.ChainNetworkID); err != nil {
+		return err
+	}
+	label, err := c.GetInstanceLabel(ctx)
+	if err != nil {
+		return err
+	}
+	if err := stellarops.RequireField("instance label", label, want.InstanceLabel); err != nil {
+		return err
+	}
+	cfg, err := c.GetConfig(ctx)
+	if err != nil {
+		return err
+	}
+	return requireConfig(cfg, want)
+}
+
+// requireConfig compares get_config with the constructor's signer config. The
+// contract stores signers in input order with their position as index.
+func requireConfig(cfg *mcmsbindings.Config, want ConstructorInput) error {
+	if cfg == nil {
+		return fmt.Errorf("get_config returned no config")
+	}
+	if err := stellarops.RequireField("group quorums", cfg.GroupQuorums, want.GroupQuorums); err != nil {
+		return err
+	}
+	if err := stellarops.RequireField("group parents", cfg.GroupParents, want.GroupParents); err != nil {
+		return err
+	}
+	addrs, groups := want.SignerAddresses.Inner, want.SignerGroups.Inner
+	if len(cfg.Signers) != len(addrs) || len(addrs) != len(groups) {
+		return fmt.Errorf("config has %d signers, expected %d addresses and %d groups", len(cfg.Signers), len(addrs), len(groups))
+	}
+	var index uint32
+	for i, got := range cfg.Signers {
+		if want := (mcmsbindings.Signer{Addr: addrs[i], Group: groups[i], Index: index}); got != want {
+			return fmt.Errorf("signer %d is %+v, expected %+v", i, got, want)
 		}
-		return stellarops.Void{}, nil
-	},
-)
+		index++
+	}
+	return nil
+}
 
 // SetConfigInput configures MCMS signer addresses, group hierarchy, quorums, and clear-root flag.
 type SetConfigInput struct {

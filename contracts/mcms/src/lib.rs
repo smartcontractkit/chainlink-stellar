@@ -25,7 +25,8 @@ use encoding::{
 };
 use events::{ConfigSetEvent, NewRootEvent, OpExecutedEvent};
 use soroban_sdk::{
-    contract, contractimpl, symbol_short, Address, BytesN, Env, InvokeError, Map, Symbol, Val, Vec,
+    contract, contractimpl, symbol_short, Address, Bytes, BytesN, Env, InvokeError, Map, Symbol,
+    Val, Vec,
 };
 
 // --- Storage ---
@@ -87,11 +88,11 @@ impl McmsContract {
         <Self as Ownable>::cancel_ownership_transfer(&env)
     }
 
-    /// Initialize MCMS atomically with owner, Stellar network id (32-byte passphrase hash per
+    /// Constructor. Sets the owner, Stellar network id (32-byte passphrase hash per
     /// `chain-selectors`), the initial signer configuration, and an immutable instance label.
     /// Applying the config here means no deployer needs temporary ownership for `set_config`.
     #[allow(clippy::too_many_arguments)]
-    pub fn initialize(
+    pub fn __constructor(
         env: Env,
         owner: Address,
         chain_network_id: BytesN<32>,
@@ -101,7 +102,6 @@ impl McmsContract {
         group_parents: BytesN<32>,
         instance_label: Symbol,
     ) -> Result<(), McmsError> {
-        <Self as Initializable>::require_not_initialized(&env)?;
         <Self as Ownable>::init_owner(&env, &owner).map_err(McmsError::from)?;
         <Self as Initializable>::init(&env)?;
         env.storage()
@@ -570,8 +570,16 @@ fn apply_config(
         env.storage().persistent().set(&ROOT_META_STORE, &meta);
     }
 
+    let mut group_bytes = Bytes::new(env);
+    for grp in signer_groups.iter() {
+        // Validated above: every group is below NUM_GROUPS (32).
+        group_bytes.push_back(grp as u8);
+    }
     ConfigSetEvent {
-        config: cfg,
+        signer_addresses,
+        signer_groups: group_bytes,
+        group_quorums: cfg.group_quorums,
+        group_parents: cfg.group_parents,
         config_version,
         is_root_cleared: clear_root,
     }
