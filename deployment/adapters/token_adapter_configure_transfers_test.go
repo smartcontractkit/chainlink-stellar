@@ -1,6 +1,7 @@
 package adapters
 
 import (
+	"bytes"
 	"math/big"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	chainsel "github.com/smartcontractkit/chain-selectors"
+	"github.com/stellar/go-stellar-sdk/strkey"
 
 	"github.com/smartcontractkit/chainlink-ccip/deployment/deploy"
 	tokens "github.com/smartcontractkit/chainlink-ccip/deployment/tokens"
@@ -1069,7 +1071,11 @@ func TestRemoteTokenWireBytes(t *testing.T) {
 	}{
 		{name: "evm native passes through", sel: evmSel, token: raw20, want: raw20},
 		{name: "evm zero-padded trims to native", sel: evmSel, token: padded, want: raw20},
-		{name: "stellar native passes through", sel: stellarSel, token: padded, want: padded},
+		{name: "stellar raw id encodes to strkey", sel: stellarSel, token: raw32, want: []byte(strkey.MustEncode(strkey.VersionByteContract, raw32))},
+		{name: "stellar zero-padded id encodes to strkey", sel: stellarSel, token: padded, want: []byte(strkey.MustEncode(strkey.VersionByteContract, padded))},
+		{name: "stellar strkey passes through", sel: stellarSel, token: []byte(strkey.MustEncode(strkey.VersionByteContract, raw32)), want: []byte(strkey.MustEncode(strkey.VersionByteContract, raw32))},
+		{name: "stellar non-strkey 56 errors", sel: stellarSel, token: bytes.Repeat([]byte{0x41}, 56), wantErr: "not a contract strkey"},
+		{name: "stellar wrong length errors", sel: stellarSel, token: raw20, wantErr: "want a 56-byte strkey or a raw 32-byte id"},
 		{name: "non-evm 32-byte native passes through", sel: solanaSel, token: raw32, want: raw32},
 		{name: "non-evm wrong length errors", sel: solanaSel, token: raw20, wantErr: "want the family-native"},
 		{name: "wrong length errors", sel: evmSel, token: make([]byte, 24), wantErr: "want the family-native"},

@@ -592,10 +592,25 @@ func newEVMToStellarEnv(t *testing.T, ctx context.Context) *evmToStellarEnv {
 		}
 		require.NotEmpty(t, offRampID, "Stellar Router %s has no OffRamp for EVM chain %d", cfg.StellarRouterID, cfg.EVMChainSelector)
 	}
-	offRampRaw, err := strkey.Decode(strkey.VersionByteContract, offRampID)
-	require.NoError(t, err)
-	receiverBytes, err := strkey.Decode(strkey.VersionByteContract, cfg.ReceiverID)
-	require.NoError(t, err)
+	// Destination-side wire form, probed from the live lane: 56 = the ASCII
+	// strkey (Option B contracts + lane config); 32 = the pre-upgrade raw id.
+	// The fixtures adapt so the tests run against both environments.
+	destCfg, err := onRamp.GetDestChainConfig(&bind.CallOpts{Context: ctx}, cfg.StellarChainSelector)
+	require.NoError(t, err, "OnRamp getDestChainConfig(%d)", cfg.StellarChainSelector)
+	var offRampRaw, receiverBytes []byte
+	switch destCfg.AddressBytesLength {
+	case 56:
+		offRampRaw = []byte(offRampID)
+		receiverBytes = []byte(cfg.ReceiverID)
+	case 32:
+		offRampRaw, err = strkey.Decode(strkey.VersionByteContract, offRampID)
+		require.NoError(t, err)
+		receiverBytes, err = strkey.Decode(strkey.VersionByteContract, cfg.ReceiverID)
+		require.NoError(t, err)
+	default:
+		t.Fatalf("lane to Stellar has addressBytesLength %d: not configured, or neither the pre-upgrade (32) nor Option B (56) form",
+			destCfg.AddressBytesLength)
+	}
 
 	// These tests submit only EVM transactions, but they simulate Stellar calls
 	// (Router.get_offramps, receiver views) and the OffRamp/executor read the
@@ -1211,12 +1226,16 @@ func checkEVMTokenPool(t *testing.T, ctx context.Context, backend bind.ContractB
 	require.NoError(t, err)
 	require.True(t, supported, "EVM pool %s does not support chain %d", tt.EVMPool.Hex(), remoteSelector)
 
-	stellarToken, err := strkey.Decode(strkey.VersionByteContract, tt.StellarToken)
-	require.NoError(t, err)
+	// The remote-token slot carries the destination-side strkey under the
+	// current tooling; a pool configured before that change still holds the
+	// raw 32-byte id. Accept either across the migration window.
 	remoteToken, err := pool.GetRemoteToken(opts, remoteSelector)
 	require.NoError(t, err, "EVM pool getRemoteToken(%d)", remoteSelector)
-	require.Truef(t, bytes.Equal(stellarToken, remoteToken),
-		"EVM pool's remote token 0x%x != %s (0x%x)", remoteToken, tt.StellarToken, stellarToken)
+	strkeyToken := []byte(tt.StellarToken)
+	rawToken, err := strkey.Decode(strkey.VersionByteContract, tt.StellarToken)
+	require.NoError(t, err)
+	require.Truef(t, bytes.Equal(strkeyToken, remoteToken) || bytes.Equal(rawToken, remoteToken),
+		"EVM pool's remote token 0x%x is neither the strkey %s nor its raw id", remoteToken, tt.StellarToken)
 
 	stellarPool, err := strkey.Decode(strkey.VersionByteContract, tt.StellarPool)
 	require.NoError(t, err)

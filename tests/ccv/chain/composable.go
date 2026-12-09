@@ -13,6 +13,7 @@ import (
 	"github.com/smartcontractkit/chainlink-ccv/build/devenv/cciptestinterfaces"
 	"github.com/smartcontractkit/chainlink-ccv/protocol"
 	routerbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/router"
+	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
 	common "github.com/smartcontractkit/chainlink-stellar/ccv/common"
 )
 
@@ -298,34 +299,53 @@ func (c *Chain) GetExecutorArgs(opts any) (cciptestinterfaces.MessageV3ExecutorA
 }
 
 // GetTokenReceiver implements cciptestinterfaces.MessageV3Destination.
-// Resolves the caller-supplied token receiver (a stellar strkey string or
-// raw 32-byte address) into the wire form the source embeds in its extra
-// args; nil means the default (the message receiver).
+// Resolves the caller-supplied token receiver (an ASCII C…/G… strkey as a
+// string or bytes) into the wire form the source embeds in its extra args;
+// nil or empty means the default (the message receiver).
 func (c *Chain) GetTokenReceiver(opts any) (cciptestinterfaces.MessageV3TokenReceiver, error) {
 	switch v := opts.(type) {
 	case nil:
 		return nil, nil
 	case string:
-		// Contract (C...) or account (G...) receivers: the dest OffRamp
-		// resolves raw 32-byte receivers by ledger existence (contract or
-		// wallet), so either strkey family is valid.
-		version := strkey.VersionByte(strkey.VersionByteContract)
-		if strings.HasPrefix(v, "G") {
-			version = strkey.VersionByteAccountID
+		if err := validateStrkeyReceiver(v); err != nil {
+			return nil, err
 		}
-		raw, err := strkey.Decode(version, v)
-		if err != nil {
-			return nil, fmt.Errorf("decode token receiver strkey %q: %w", v, err)
-		}
-		if len(raw) != 32 {
-			return nil, fmt.Errorf("token receiver %q decodes to %d bytes, want 32", v, len(raw))
-		}
-		return cciptestinterfaces.MessageV3TokenReceiver(raw), nil
+		return cciptestinterfaces.MessageV3TokenReceiver([]byte(v)), nil
 	case []byte:
+		// Empty bytes are the default receiver; anything else must be a valid
+		// strkey — raw 32-byte ids are no longer a wire form (Option B).
+		if len(v) == 0 {
+			return cciptestinterfaces.MessageV3TokenReceiver(v), nil
+		}
+		if len(v) != stellarccip.StellarStrkeyAddressByteLen {
+			return nil, fmt.Errorf("token receiver is %d bytes, want a %d-byte strkey", len(v), stellarccip.StellarStrkeyAddressByteLen)
+		}
+		if err := validateStrkeyReceiver(string(v)); err != nil {
+			return nil, err
+		}
 		return cciptestinterfaces.MessageV3TokenReceiver(v), nil
 	default:
 		return nil, fmt.Errorf("unsupported token receiver params %T", opts)
 	}
+}
+
+// validateStrkeyReceiver checks a C…/G… strkey by its version byte and CRC.
+func validateStrkeyReceiver(s string) error {
+	if len(s) != stellarccip.StellarStrkeyAddressByteLen {
+		return fmt.Errorf("token receiver %q is %d bytes, want %d", s, len(s), stellarccip.StellarStrkeyAddressByteLen)
+	}
+	version := strkey.VersionByte(strkey.VersionByteContract)
+	if strings.HasPrefix(s, "G") {
+		version = strkey.VersionByteAccountID
+	}
+	raw, err := strkey.Decode(version, s)
+	if err != nil {
+		return fmt.Errorf("decode token receiver strkey %q: %w", s, err)
+	}
+	if len(raw) != 32 {
+		return fmt.Errorf("token receiver %q decodes to %d bytes, want 32", s, len(raw))
+	}
+	return nil
 }
 
 // GetTokenArgs implements cciptestinterfaces.MessageV3Destination.

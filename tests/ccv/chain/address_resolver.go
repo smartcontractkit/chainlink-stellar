@@ -8,6 +8,7 @@ import (
 	"github.com/smartcontractkit/chainlink-ccv/protocol"
 	"github.com/smartcontractkit/chainlink-deployments-framework/datastore"
 
+	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
 	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
 )
 
@@ -16,8 +17,9 @@ var _ chainreg.AddressResolver = AddressResolver{}
 // AddressResolver implements [chainreg.AddressResolver] for Stellar chains,
 // resolving tcapi test-case handles (receiver, executor, committee CCV, token)
 // from the CLDF datastore. Datastore rows store raw 32-byte Soroban contract
-// IDs as 0x-prefixed hex, so addresses are returned as raw bytes via
-// protocol.NewUnknownAddressFromHex.
+// IDs as 0x-prefixed hex. Destination-side handles (the receiver) are returned
+// in the Option B wire form — the ASCII C… strkey string bytes; source-side
+// and invocation-form handles (executor, CCV, token) stay raw bytes.
 type AddressResolver struct{}
 
 // resolveRefAddress loads the datastore row for ref and decodes it to a raw address.
@@ -30,17 +32,39 @@ func resolveRefAddress(ds datastore.DataStore, chainSelector uint64, ref stellar
 	return protocol.NewUnknownAddressFromHex(addrRef.Address)
 }
 
+// resolveRefStrkeyAddress loads the datastore row for ref and returns the
+// contract's ASCII strkey string bytes — the Option B destination-side wire
+// form (length-checked against StellarStrkeyAddressByteLen).
+func resolveRefStrkeyAddress(ds datastore.DataStore, chainSelector uint64, ref stellarccip.DatastoreSorobanContractRef, contractName string) (protocol.UnknownAddress, error) {
+	addrRef, err := ref.LookupAddressRef(ds, chainSelector)
+	if err != nil {
+		return protocol.UnknownAddress{}, fmt.Errorf("failed to get %s address for chain selector %d, ContractType: %s, Qualifier: %q: %w",
+			contractName, chainSelector, ref.Type, ref.Qualifier, err)
+	}
+	strkeyID, err := scval.HexToContractStrkey(addrRef.Address)
+	if err != nil {
+		return protocol.UnknownAddress{}, fmt.Errorf("convert %s address %s to contract strkey: %w", contractName, addrRef.Address, err)
+	}
+	if len(strkeyID) != stellarccip.StellarStrkeyAddressByteLen {
+		return protocol.UnknownAddress{}, fmt.Errorf("%s strkey %s is %d bytes, want %d", contractName, strkeyID, len(strkeyID), stellarccip.StellarStrkeyAddressByteLen)
+	}
+	return protocol.UnknownAddress([]byte(strkeyID)), nil
+}
+
 // GetContractReceiver implements [chainreg.AddressResolver].
 // ""/"default" resolves the original unqualified ccip_receiver example
 // contract; any other qualifier resolves the receiver instance the full
 // deploy records under that qualifier (deployed only when the referenced
 // committees exist in the topology — otherwise lookup errors and the
 // requesting test case skips via HavePrerequisites).
+// Receivers are destination-side addresses: returned in the Option B wire
+// form (the ASCII C… strkey string bytes), matching
+// [Chain.GetEOAReceiverAddress] and [Chain.GetTokenReceiver].
 func (AddressResolver) GetContractReceiver(ds datastore.DataStore, chainSelector uint64, qualifier string) (protocol.UnknownAddress, error) {
 	if qualifier != "" && qualifier != "default" {
-		return resolveRefAddress(ds, chainSelector, stellarccip.CCIPReceiverDatastoreRefWithQualifier(qualifier), "ccip receiver")
+		return resolveRefStrkeyAddress(ds, chainSelector, stellarccip.CCIPReceiverDatastoreRefWithQualifier(qualifier), "ccip receiver")
 	}
-	return resolveRefAddress(ds, chainSelector, stellarccip.CCIPReceiverDatastoreRef(), "ccip receiver")
+	return resolveRefStrkeyAddress(ds, chainSelector, stellarccip.CCIPReceiverDatastoreRef(), "ccip receiver")
 }
 
 // GetExecutor implements [chainreg.AddressResolver].

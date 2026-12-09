@@ -32,7 +32,7 @@ use rmn_proxy::{RmnProxyContract, RmnProxyContractClient};
 use rmn_remote::{RmnRemoteContract, RmnRemoteContractClient};
 use soroban_sdk::{
     contract, contractimpl, symbol_short, testutils::Address as _, testutils::Events as _, vec,
-    xdr::ToXdr, Address, Bytes, BytesN, Env, IntoVal, InvokeError, Map, Symbol, TryFromVal,
+    xdr::ToXdr, Address, Bytes, BytesN, Env, IntoVal, InvokeError, Map, String, Symbol, TryFromVal,
     TryIntoVal, Val, Vec,
 };
 
@@ -390,11 +390,31 @@ fn setup_initialized_offramp_for_execute() -> (Env, OffRampContractClient<'stati
     (env, client)
 }
 
-/// Wire-format `offramp_address` bytes: last 32 bytes of the contract's Soroban Address XDR.
+/// Wire-format destination-address bytes (Option B): the ASCII strkey string
+/// of a contract address (`C…`).
 fn offramp_address_field_from_contract(env: &Env, contract: &Address) -> Bytes {
     let xdr = contract.to_xdr(env);
     let start = xdr.len() - 32;
-    xdr.slice(start..xdr.len())
+    let mut hash = [0u8; 32];
+    for i in 0..32u32 {
+        hash[i as usize] = xdr.get(start + i).unwrap();
+    }
+    let sk = stellar_strkey::Contract(hash);
+    Bytes::from_slice(env, sk.to_string().as_bytes())
+}
+
+/// Wire-format destination-address bytes (Option B): the ASCII strkey string
+/// of an account address (`G…`).
+fn account_receiver_field(env: &Env, pubkey: [u8; 32]) -> Bytes {
+    let sk = stellar_strkey::ed25519::PublicKey(pubkey);
+    Bytes::from_slice(env, sk.to_string().as_bytes())
+}
+
+/// Wire-format bytes of a `C…` strkey for a contract id with no ledger entry:
+/// a valid encoding of an undeployed contract.
+fn undeployed_contract_field(env: &Env, hash: [u8; 32]) -> Bytes {
+    let sk = stellar_strkey::Contract(hash);
+    Bytes::from_slice(env, sk.to_string().as_bytes())
 }
 
 /// Register a Stellar Asset Contract whose admin is the mock pool, returning the token
@@ -1181,7 +1201,7 @@ fn test_execute_empty_token_receiver_falls_back_to_message_receiver() {
 }
 
 #[test]
-fn test_execute_token_only_zero_message_receiver_skips_receiver_call_with_receive_gas() {
+fn test_execute_token_only_account_message_receiver_skips_receiver_call() {
     let env = Env::default();
     env.mock_all_auths();
 
@@ -1194,14 +1214,14 @@ fn test_execute_token_only_zero_message_receiver_skips_receiver_call_with_receiv
 
     let rmn_proxy_id = env.register(RmnProxyContract, (&owner, &rmn_remote_id));
 
-    // Mock registry → mock pool.
+    // Mock registry -> mock pool.
     let registry_id = env.register(MockTokenAdminRegistry, ());
     let registry_client = MockTokenAdminRegistryClient::new(&env, &registry_id);
     let pool_id = env.register(MockTokenPool, ());
     let pool_client = MockTokenPoolClient::new(&env, &pool_id);
     registry_client.set_pool(&Address::generate(&env), &pool_id);
 
-    // Mock VVR → mock verifier so `verify_ccv_quorum` passes.
+    // Mock VVR -> mock verifier so `verify_ccv_quorum` passes.
     let verifier_id = env.register(MockVerifier, ());
     let vvr_id = env.register(MockVvr, ());
     let vvr_client = MockVvrClient::new(&env, &vvr_id);
@@ -1220,76 +1240,103 @@ fn test_execute_token_only_zero_message_receiver_skips_receiver_call_with_receiv
     let onramp = sample_onramp_bytes(&env);
     apply_source_lane(&env, &client, router, vvr_id.clone(), onramp.clone(), true);
 
-    // Token-only transfer to a separate token receiver (a throwaway
-    // contract); the MESSAGE receiver is all zeros (the tcapi token-only
-    // convention).
     // Real SAC token administered by the mock pool (NONEVM-6645 delivery check).
     let dest_token_wire = setup_dest_token(&env, &pool_id).1;
 
+    // Token-only transfer to a separate token receiver (a throwaway
+    // contract); the MESSAGE receiver is an account (G... strkey) - accounts
+    // have no code, so nothing is routed to them.
     let token_receiver_contract = env.register(MockVerifier, ());
     let token_receiver = offramp_address_field_from_contract(&env, &token_receiver_contract);
     let mut amount_bytes = [0u8; 32];
     amount_bytes[31] = 100;
-    let token_transfer = CcipTokenTransferV1 {
-        version: MESSAGE_V1_VERSION,
-        amount: BytesN::from_array(&env, &amount_bytes),
-        source_pool_address: Bytes::from_array(&env, &[0x11u8; 20]),
-        source_token_address: Bytes::from_array(&env, &[0x22u8; 20]),
-        dest_token_address: dest_token_wire,
-        token_receiver: token_receiver.clone(),
-        extra_data: Bytes::new(&env),
-    };
-
-    // EVM parity: the zero receiver has no code (OffRamp.sol
-    // `_isTokenOnlyTransfer`), so receive gas alone must NOT trigger the
-    // receiver call — without the non-Wasm skip this traps with
-    // ReceiverDoesNotExist.
-    let msg = CcipMessageV1 {
+    let message_for = |seq: u64, gas: u32, receiver: &Bytes| CcipMessageV1 {
         source_chain_selector: EXEC_TEST_SRC_CHAIN,
         dest_chain_selector: EXEC_TEST_DEST_CHAIN,
-        sequence_number: 1,
+        sequence_number: seq,
         execution_gas_limit: 0,
-        ccip_receive_gas_limit: 200_000,
+        ccip_receive_gas_limit: gas,
         finality: 0,
         ccv_and_executor_hash: BytesN::from_array(&env, &[0u8; 32]),
-        onramp_address: onramp,
+        onramp_address: onramp.clone(),
         offramp_address: offramp_address_field_from_contract(&env, &contract_id),
         sender: Bytes::from_array(&env, &[2u8; 20]),
-        receiver: Bytes::from_array(&env, &[0u8; 32]),
+        receiver: receiver.clone(),
         dest_blob: Bytes::new(&env),
-        token_transfer: token_transfer.to_bytes(&env).unwrap(),
+        token_transfer: CcipTokenTransferV1 {
+            version: MESSAGE_V1_VERSION,
+            amount: BytesN::from_array(&env, &amount_bytes),
+            source_pool_address: Bytes::from_array(&env, &[0x11u8; 20]),
+            source_token_address: Bytes::from_array(&env, &[0x22u8; 20]),
+            dest_token_address: dest_token_wire.clone(),
+            token_receiver: token_receiver.clone(),
+            extra_data: Bytes::new(&env),
+        }
+        .to_bytes(&env)
+        .unwrap(),
         data: Bytes::new(&env),
     };
-    let encoded = msg.to_bytes(&env).unwrap();
-    let message_id = CcipMessageV1::compute_message_id_from_bytes(&env, &encoded);
+
+    let mut key = [0x71u8; 32];
+    key[31] = 9;
+    let (_, account_field) = setup_account_receiver(&env, key);
 
     let ccvs = vec![&env, vvr_id.clone()];
     let verifier_results = vec![&env, Bytes::new(&env)];
+
+    // Token-only to an account receiver (no data, no receive gas): Success,
+    // tokens to the separate token receiver, no receiver call (EVM
+    // `_isTokenOnlyTransfer` EOA parity - accounts have no code).
+    let msg = message_for(1, 0, &account_field);
+    let encoded = msg.to_bytes(&env).unwrap();
+    let message_id = CcipMessageV1::compute_message_id_from_bytes(&env, &encoded);
 
     let res = client.try_execute(&encoded, &ccvs, &verifier_results, &0u32);
     assert!(res.is_ok(), "execute must not trap: {:?}", res.err());
     assert_eq!(
         client.get_execution_state(&message_id),
         MessageExecutionState::Success,
-        "zero-receiver token-only delivery with receive gas must succeed"
+        "token-only delivery to an account message receiver must succeed"
     );
 
-    // The pool released to the separate token receiver, not the zero receiver.
+    // The pool released to the separate token receiver, not the account.
     assert_eq!(
         pool_client.last_receiver(),
         token_receiver_contract,
         "the pool must release to the separate token receiver"
     );
+
+    // EVM parity (`OffRamp.sol:425-426`): receive gas (or data) on an account
+    // receiver is still token-only — the payload is dropped, the tokens
+    // delivered to the separate token receiver.
+    let msg = message_for(2, 200_000, &account_field);
+    let encoded = msg.to_bytes(&env).unwrap();
+    let message_id = CcipMessageV1::compute_message_id_from_bytes(&env, &encoded);
+
+    let res = client.try_execute(&encoded, &ccvs, &verifier_results, &0u32);
+    assert!(res.is_ok(), "execute must not trap: {:?}", res.err());
+    assert_eq!(
+        client.get_execution_state(&message_id),
+        MessageExecutionState::Success,
+        "a payload-bearing message to an account receiver must deliver token-only"
+    );
+    assert_eq!(
+        pool_client.release_count(),
+        2,
+        "the second message must deliver its tokens to the separate token receiver"
+    );
 }
 
-/// A receiver with no code is token-only (EVM `_isTokenOnlyTransfer`): tokens go to the
-/// explicit token receiver and the payload is dropped instead of stranding the message.
+/// Option B: a payload-carrying message to an undeployed `C…` receiver records a
+/// retryable `Failure` BEFORE token movement (deploy-later flows still deliver on
+/// re-execution). The payload was paid for, so it is never silently dropped, and
+/// tokens are never minted before routing is known deliverable.
 #[test]
-fn test_execute_payload_to_non_wasm_receiver_delivers_tokens_token_only() {
+fn test_execute_payload_to_undeployed_contract_receiver_fails_before_tokens() {
     let (env, client, _receiver_client, pool_client, vvr_id, _receiver_contract) = setup_l10_lane();
 
-    // No ledger entry: `executable()` is None, so this receiver has no code.
-    let phantom_receiver = Bytes::from_array(&env, &[0xABu8; 32]);
+    // A `C…` strkey whose contract id has no ledger entry: valid encoding, no code.
+    let phantom_receiver = undeployed_contract_field(&env, [0xABu8; 32]);
     let token_receiver_contract = env.register(MockVerifier, ());
     let (_dest_token, dest_token_wire) = setup_dest_token(&env, &pool_client.address);
 
@@ -1324,28 +1371,35 @@ fn test_execute_payload_to_non_wasm_receiver_delivers_tokens_token_only() {
     let encoded = msg.to_bytes(&env).unwrap();
     let message_id = CcipMessageV1::compute_message_id_from_bytes(&env, &encoded);
 
-    // The view is the relayer's source of truth: token-only CCVs (lane defaults only).
-    let (required, optional, threshold) = client.get_ccvs_for_message(&encoded);
-    assert_eq!(required.len(), 1);
-    assert_eq!(required.get(0).unwrap(), vvr_id);
-    assert_eq!(optional.len(), 0);
-    assert_eq!(threshold, 0);
+    // The view agrees with on-chain classification: this message is NOT
+    // token-only, and the undeployed receiver fails the consult gate
+    // (`ReceiverDoesNotExist`) — the DON sees the same failure `execute` records.
+    match client.try_get_ccvs_for_message(&encoded) {
+        Err(Ok(e)) => assert_eq!(e, CCIPError::ReceiverDoesNotExist),
+        other => panic!(
+            "the view must fail on the undeployed receiver, got {:?}",
+            other
+        ),
+    }
 
     let ccvs = vec![&env, vvr_id.clone()];
     let verifier_results = vec![&env, Bytes::new(&env)];
 
     let res = client.try_execute(&encoded, &ccvs, &verifier_results, &0u32);
     assert!(res.is_ok(), "execute must not trap: {:?}", res.err());
+    // Read the event before any other client call: `env.events()` only holds the
+    // most recent top-level invocation.
+    let code = last_execution_error_code(&env, &client.address);
     assert_eq!(
         client.get_execution_state(&message_id),
-        MessageExecutionState::Success,
-        "a non-Wasm receiver is token-only on both sides; the payload is dropped"
+        MessageExecutionState::Failure,
+        "a payload to an undeployed contract must fail retryably, not deliver token-only"
     );
-    assert_eq!(pool_client.release_count(), 1);
+    assert_eq!(code, CCIPError::ReceiverDoesNotExist as u32);
     assert_eq!(
-        pool_client.last_receiver(),
-        token_receiver_contract,
-        "tokens must go to the explicit token receiver"
+        pool_client.release_count(),
+        0,
+        "no tokens may move before the receiver gate passes"
     );
 }
 
@@ -1355,7 +1409,7 @@ fn test_execute_payload_to_non_wasm_receiver_delivers_tokens_token_only() {
 fn test_execute_payload_to_non_wasm_receiver_empty_token_receiver_records_failure() {
     let (env, client, _receiver_client, pool_client, vvr_id, _receiver_contract) = setup_l10_lane();
 
-    let phantom_receiver = Bytes::from_array(&env, &[0xABu8; 32]);
+    let phantom_receiver = undeployed_contract_field(&env, [0xABu8; 32]);
 
     let mut amount_bytes = [0u8; 32];
     amount_bytes[31] = 100;
@@ -1364,7 +1418,7 @@ fn test_execute_payload_to_non_wasm_receiver_empty_token_receiver_records_failur
         amount: BytesN::from_array(&env, &amount_bytes),
         source_pool_address: Bytes::from_array(&env, &[0x11u8; 20]),
         source_token_address: Bytes::from_array(&env, &[0x22u8; 20]),
-        dest_token_address: Bytes::from_array(&env, &[0xBBu8; 32]),
+        dest_token_address: undeployed_contract_field(&env, [0xBBu8; 32]),
         token_receiver: Bytes::new(&env),
         extra_data: Bytes::new(&env),
     };
@@ -1420,7 +1474,7 @@ fn test_execute_token_receiver_without_deployed_contract_records_failure() {
 
     // A 32-byte token receiver with no ledger entry: decodes to a contract
     // address that has no code.
-    let phantom_receiver = Bytes::from_array(&env, &[0xABu8; 32]);
+    let phantom_receiver = undeployed_contract_field(&env, [0xABu8; 32]);
     let mut amount_bytes = [0u8; 32];
     amount_bytes[31] = 100;
     let token_transfer = CcipTokenTransferV1 {
@@ -1428,7 +1482,7 @@ fn test_execute_token_receiver_without_deployed_contract_records_failure() {
         amount: BytesN::from_array(&env, &amount_bytes),
         source_pool_address: Bytes::from_array(&env, &[0x11u8; 20]),
         source_token_address: Bytes::from_array(&env, &[0x22u8; 20]),
-        dest_token_address: Bytes::from_array(&env, &[0xBBu8; 32]),
+        dest_token_address: undeployed_contract_field(&env, [0xBBu8; 32]),
         token_receiver: phantom_receiver,
         extra_data: Bytes::new(&env),
     };
@@ -1478,7 +1532,7 @@ fn test_execute_token_receiver_without_deployed_contract_records_failure() {
 
 /// Create an on-ledger Stellar account for `pubkey` (host testutils write a
 /// funded ACCOUNT entry directly to storage) and return its `Address` plus the
-/// raw 32-byte public key as wire-format receiver bytes.
+/// account's `G…` strkey string as wire-format receiver bytes.
 fn setup_account_receiver(env: &Env, pubkey: [u8; 32]) -> (Address, Bytes) {
     use alloc::rc::Rc;
     use soroban_sdk::xdr::{
@@ -1516,27 +1570,28 @@ fn setup_account_receiver(env: &Env, pubkey: [u8; 32]) -> (Address, Bytes) {
     let sk = StrkeyEd25519(pubkey);
     (
         Address::from_str(env, sk.to_string().as_str()),
-        Bytes::from_array(env, &pubkey),
+        account_receiver_field(env, pubkey),
     )
 }
 
-/// The receiver resolver classifies typeless 32-byte wire bytes by ledger
-/// existence: a deployed contract at the contract-id interpretation, else an
-/// existing account at the account-pubkey interpretation (EVM EOA parity,
-/// OffRamp.sol:324/426), else `ReceiverDoesNotExist` (retryable). The two
-/// namespaces cannot collide (contract-id hash vs ed25519 pubkey, ≈2^256 each
-/// direction), so the classification is unambiguous.
+/// Option B (`docs/token-receiver-encoding-options.md`): receiver typing comes
+/// from the strkey version byte inside the signed message, never from ledger
+/// existence. `C…` ⇒ contract, `G…` ⇒ account, other strkey kinds rejected,
+/// malformed encodings (CRC/length/charset) rejected — all before quorum,
+/// token movement, or routing.
 #[test]
-fn test_resolve_receiver_contract_account_and_neither() {
+fn test_receiver_from_strkey_bytes_contract_account_and_rejects() {
     use crate::ResolvedReceiver;
 
     let env = Env::default();
     env.mock_all_auths();
 
-    // Deployed contract: resolves through the contract-id interpretation.
+    // `C…` resolves as a contract — deployed or not; existence is not consulted
+    // for typing (the wasm gate for delivery is separate, in
+    // `release_or_mint_single_token`).
     let contract = env.register(MockVerifier, ());
     let contract_field = offramp_address_field_from_contract(&env, &contract);
-    match crate::OffRampContract::resolve_receiver(&env, &contract_field).unwrap() {
+    match crate::OffRampContract::receiver_from_strkey_bytes(&env, &contract_field).unwrap() {
         ResolvedReceiver::Contract(resolved) => assert_eq!(resolved, contract),
         other => panic!(
             "expected a contract receiver, got {:?}",
@@ -1544,12 +1599,12 @@ fn test_resolve_receiver_contract_account_and_neither() {
         ),
     }
 
-    // Existing account: the same 32 bytes carry no contract, so the
-    // account-pubkey interpretation resolves and receives the tokens.
+    // `G…` resolves as an account — funded or not (SEP-41 balances are
+    // keyholder-controlled even before the account exists).
     let mut key = [0x42u8; 32];
     key[31] = 1;
     let (account, account_field) = setup_account_receiver(&env, key);
-    match crate::OffRampContract::resolve_receiver(&env, &account_field).unwrap() {
+    match crate::OffRampContract::receiver_from_strkey_bytes(&env, &account_field).unwrap() {
         ResolvedReceiver::Account(resolved) => assert_eq!(resolved, account),
         other => panic!(
             "expected an account receiver, got {:?}",
@@ -1557,13 +1612,57 @@ fn test_resolve_receiver_contract_account_and_neither() {
         ),
     }
 
-    // Neither exists: retryable failure, so the sender can create the account
-    // or deploy the contract and re-execute.
-    let phantom = Bytes::from_array(&env, &[0xABu8; 32]);
+    // Griefing regression: a keyless account funded at the same 32 bytes as an
+    // intended-but-undeployed contract CANNOT steal the classification — the
+    // `C…` strkey still types the receiver as a contract. Under the removed
+    // existence-based classifier this delivered to the keyless account as
+    // `Success` (permanent loss).
+    let xdr = contract.clone().to_xdr(&env);
+    let mut hash = [0u8; 32];
+    for i in 0..32u32 {
+        hash[i as usize] = xdr.get(xdr.len() - 32 + i).unwrap();
+    }
+    let (_griefed_account, _grief_field) = setup_account_receiver(&env, hash);
+    match crate::OffRampContract::receiver_from_strkey_bytes(&env, &contract_field).unwrap() {
+        ResolvedReceiver::Contract(resolved) => assert_eq!(resolved, contract),
+        other => panic!(
+            "strkey typing must ignore a funded account at the same bytes, got {:?}",
+            matches!(other, ResolvedReceiver::Account(_))
+        ),
+    }
+
+    // Other strkey kinds (muxed account `M…`) are not CCIP receivers.
+    let muxed = "MA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAAAAAAAAACJUQ";
+    let rejected = Bytes::from_slice(&env, muxed.as_bytes());
     assert!(matches!(
-        crate::OffRampContract::resolve_receiver(&env, &phantom),
-        Err(CCIPError::ReceiverDoesNotExist)
+        crate::OffRampContract::receiver_from_strkey_bytes(&env, &rejected),
+        Err(CCIPError::UnsupportedReceiverStrkey)
     ));
+
+    // Malformed encodings: empty, legacy raw-32, and a corrupted CRC.
+    let bad: Vec<Bytes> = vec![
+        &env,
+        Bytes::new(&env),
+        Bytes::from_array(&env, &[0xABu8; 32]),
+        {
+            // Valid `C…` strkey with the final checksum character flipped.
+            let mut s = contract_field.clone();
+            let last = s.get(s.len() - 1).unwrap();
+            let flipped = if last == b'A' { b'B' } else { b'A' };
+            s.set(s.len() - 1, flipped);
+            s
+        },
+    ];
+    for bytes in bad.iter() {
+        assert!(
+            matches!(
+                crate::OffRampContract::receiver_from_strkey_bytes(&env, &bytes.clone()),
+                Err(CCIPError::InvalidReceiverAddress)
+            ),
+            "malformed receiver bytes must be rejected: {:?}",
+            bytes
+        );
+    }
 }
 
 #[test]
@@ -1626,10 +1725,17 @@ fn test_execute_data_message_with_malformed_zero_receiver_is_rejected() {
         data: Bytes::from_array(env, b"payload"),
     };
 
-    // Empty and short all-zero receivers must NOT get the token-only
-    // exception: the receiver consult runs, fails decoding, and the message
-    // records a retryable Failure instead of a silent token-only Success.
-    let malformed: Vec<Bytes> = vec![&env, Bytes::new(&env), Bytes::from_array(&env, &[0u8; 16])];
+    // Empty, short, legacy raw-32, and all-zero receivers must NOT get the
+    // token-only exception: none is a valid strkey, decoding fails
+    // (`InvalidReceiverAddress`), and the message records a retryable Failure
+    // instead of a silent token-only Success. Option B has no zero-receiver
+    // convention — senders must supply a real `C…`/`G…` address.
+    let malformed: Vec<Bytes> = vec![
+        &env,
+        Bytes::new(&env),
+        Bytes::from_array(&env, &[0u8; 16]),
+        Bytes::from_array(&env, &[0u8; 32]),
+    ];
     for (i, receiver) in malformed.iter().enumerate() {
         let msg = data_message(&env, receiver.clone(), i as u64 + 1);
         let encoded = msg.to_bytes(&env).unwrap();
@@ -1638,19 +1744,23 @@ fn test_execute_data_message_with_malformed_zero_receiver_is_rejected() {
         let res = client.try_execute(&encoded, &ccvs, &verifier_results, &0u32);
         assert!(
             res.is_ok(),
-            "execute must record a Failure, not trap, for a malformed zero receiver: {:?}",
+            "execute must record a Failure, not trap, for a malformed receiver: {:?}",
             res.err()
         );
         assert_eq!(
             client.get_execution_state(&message_id),
             MessageExecutionState::Failure,
-            "an empty or short all-zero receiver carrying data must be rejected, not delivered token-only"
+            "an empty, short, raw-32, or all-zero receiver carrying data must be rejected, not delivered token-only"
         );
     }
 
-    // Contrast: the canonical 32-byte zero receiver keeps the EVM-parity
-    // token-only skip (data dropped, no receiver call) — Success.
-    let msg = data_message(&env, Bytes::from_array(&env, &[0u8; 32]), 100);
+    // EVM parity (`OffRamp.sol:425-426`): a payload to a valid `G…` account
+    // receiver is token-only — the data is dropped and the message succeeds;
+    // with no token transfer, nothing is delivered.
+    let mut key = [0x99u8; 32];
+    key[31] = 7;
+    let (_, account_field) = setup_account_receiver(&env, key);
+    let msg = data_message(&env, account_field, 100);
     let encoded = msg.to_bytes(&env).unwrap();
     let message_id = CcipMessageV1::compute_message_id_from_bytes(&env, &encoded);
 
@@ -1659,8 +1769,191 @@ fn test_execute_data_message_with_malformed_zero_receiver_is_rejected() {
     assert_eq!(
         client.get_execution_state(&message_id),
         MessageExecutionState::Success,
-        "the canonical 32-byte zero receiver must keep the token-only exception"
+        "a payload to a G… account must succeed token-only, dropping the data"
     );
+}
+
+// ============================================================
+// Account token receivers: wallet delivery (EVM EOA parity)
+// ============================================================
+
+/// Register a custom SEP-41 BnM token whose admin (primary minter) is the
+/// mock pool, returning its address and wire strkey. Storage-keyed balances:
+/// account holders need no trustline or ledger entry, unlike the SAC fixture.
+fn setup_dest_bnm_token(env: &Env, pool: &Address) -> (Address, Bytes) {
+    let token = env.register(
+        bnm_token::BnmTokenContract,
+        (
+            pool.clone(),
+            String::from_str(env, "Mock BnM"),
+            String::from_str(env, "MBNM"),
+            7u32,
+        ),
+    );
+    let wire = offramp_address_field_from_contract(env, &token);
+    (token, wire)
+}
+
+/// The `Address` an account-receiver wire field decodes to.
+fn account_address_from_pubkey(env: &Env, pubkey: [u8; 32]) -> Address {
+    let sk = stellar_strkey::ed25519::PublicKey(pubkey);
+    Address::from_str(env, sk.to_string().as_str())
+}
+
+/// A 100-unit token transfer onto the given dest token / token receiver.
+fn bnm_token_transfer_field(env: &Env, dest_token_wire: &Bytes, token_receiver: &Bytes) -> Bytes {
+    let mut amount_bytes = [0u8; 32];
+    amount_bytes[31] = 100;
+    CcipTokenTransferV1 {
+        version: MESSAGE_V1_VERSION,
+        amount: BytesN::from_array(env, &amount_bytes),
+        source_pool_address: Bytes::from_array(env, &[0x11u8; 20]),
+        source_token_address: Bytes::from_array(env, &[0x22u8; 20]),
+        dest_token_address: dest_token_wire.clone(),
+        token_receiver: token_receiver.clone(),
+        extra_data: Bytes::new(env),
+    }
+    .to_bytes(env)
+    .unwrap()
+}
+
+/// Token-only delivery to a FUNDED account token receiver: the wallet gets
+/// the tokens, no receiver call, `Success`.
+#[test]
+fn test_execute_delivers_tokens_to_funded_account_token_receiver() {
+    let (env, client, receiver_client, pool_client, vvr_id, receiver_contract) = setup_l10_lane();
+    let (token, token_wire) = setup_dest_bnm_token(&env, &pool_client.address);
+
+    let mut key = [0x5Au8; 32];
+    key[31] = 0x11;
+    let (account, account_field) = setup_account_receiver(&env, key);
+
+    let msg = l10_message(
+        &env,
+        &client.address,
+        &receiver_contract,
+        bnm_token_transfer_field(&env, &token_wire, &account_field),
+        Bytes::new(&env),
+    );
+    let encoded = msg.to_bytes(&env).unwrap();
+    let message_id = CcipMessageV1::compute_message_id_from_bytes(&env, &encoded);
+
+    let ccvs = vec![&env, vvr_id.clone()];
+    let verifier_results = vec![&env, Bytes::new(&env)];
+
+    let res = client.try_execute(&encoded, &ccvs, &verifier_results, &0u32);
+    assert!(res.is_ok(), "execute must not trap: {:?}", res.err());
+    assert_eq!(
+        client.get_execution_state(&message_id),
+        MessageExecutionState::Success,
+        "token-only delivery to a funded account wallet must succeed"
+    );
+    assert_eq!(
+        pool_client.last_receiver(),
+        account,
+        "the wallet must receive"
+    );
+    assert_eq!(
+        soroban_sdk::token::Client::new(&env, &token).balance(&account),
+        100,
+        "the mint must be observable in the wallet's balance"
+    );
+    assert_eq!(
+        receiver_client.receive_count(),
+        0,
+        "token-only: no receiver call"
+    );
+}
+
+/// Token-only delivery to an account with NO ledger entry: still `Success` —
+/// account token receivers carry no existence check. SEP-41 balances live in
+/// the token contract keyed by `Address`; the wallet recovers them by
+/// creating the account later. (Contract receivers differ: undeployed `C…`
+/// fails retryably with `ReceiverDoesNotExist`.)
+#[test]
+fn test_execute_delivers_tokens_to_unfunded_account_token_receiver() {
+    let (env, client, _receiver_client, pool_client, vvr_id, receiver_contract) = setup_l10_lane();
+    let (token, token_wire) = setup_dest_bnm_token(&env, &pool_client.address);
+
+    // No setup_account_receiver: the pubkey has no ACCOUNT ledger entry.
+    let mut key = [0x5Bu8; 32];
+    key[31] = 0x22;
+    let account_field = account_receiver_field(&env, key);
+    let account = account_address_from_pubkey(&env, key);
+
+    let msg = l10_message(
+        &env,
+        &client.address,
+        &receiver_contract,
+        bnm_token_transfer_field(&env, &token_wire, &account_field),
+        Bytes::new(&env),
+    );
+    let encoded = msg.to_bytes(&env).unwrap();
+    let message_id = CcipMessageV1::compute_message_id_from_bytes(&env, &encoded);
+
+    let ccvs = vec![&env, vvr_id.clone()];
+    let verifier_results = vec![&env, Bytes::new(&env)];
+
+    let res = client.try_execute(&encoded, &ccvs, &verifier_results, &0u32);
+    assert!(res.is_ok(), "execute must not trap: {:?}", res.err());
+    assert_eq!(
+        client.get_execution_state(&message_id),
+        MessageExecutionState::Success,
+        "an unfunded wallet must still receive — no existence check on account receivers"
+    );
+    assert_eq!(pool_client.last_receiver(), account);
+    assert_eq!(
+        soroban_sdk::token::Client::new(&env, &token).balance(&account),
+        100
+    );
+}
+
+/// Data + tokens with split destinations: the payload routes to the `C…`
+/// contract receiver while the tokens go to the `G…` wallet token receiver —
+/// two independent destinations in one message.
+#[test]
+fn test_execute_data_to_contract_and_tokens_to_account() {
+    let (env, client, receiver_client, pool_client, vvr_id, receiver_contract) = setup_l10_lane();
+    let (token, token_wire) = setup_dest_bnm_token(&env, &pool_client.address);
+
+    let mut key = [0x5Cu8; 32];
+    key[31] = 0x33;
+    let account_field = account_receiver_field(&env, key);
+    let account = account_address_from_pubkey(&env, key);
+
+    let msg = l10_message(
+        &env,
+        &client.address,
+        &receiver_contract,
+        bnm_token_transfer_field(&env, &token_wire, &account_field),
+        Bytes::from_array(&env, b"split send"),
+    );
+    let encoded = msg.to_bytes(&env).unwrap();
+    let message_id = CcipMessageV1::compute_message_id_from_bytes(&env, &encoded);
+
+    let ccvs = vec![&env, vvr_id.clone()];
+    let verifier_results = vec![&env, Bytes::new(&env)];
+
+    let res = client.try_execute(&encoded, &ccvs, &verifier_results, &0u32);
+    assert!(res.is_ok(), "execute must not trap: {:?}", res.err());
+    assert_eq!(
+        client.get_execution_state(&message_id),
+        MessageExecutionState::Success,
+        "data→contract + tokens→wallet must both deliver"
+    );
+    // Tokens went to the wallet, not the contract receiver.
+    assert_eq!(pool_client.last_receiver(), account);
+    assert_eq!(
+        soroban_sdk::token::Client::new(&env, &token).balance(&account),
+        100
+    );
+    // The payload was routed to the contract receiver.
+    assert_eq!(
+        receiver_client.receive_count(),
+        1,
+        "the contract receiver must be called"
+    );
+    assert_eq!(receiver_client.last_received_message_id(), message_id);
 }
 
 // ============================================================
@@ -3003,40 +3296,49 @@ fn test_execute_drops_reverting_extra_ccv() {
 }
 
 // ============================================================
-// M-2: destination-address decode validation (INV-MSG-8)
+// M-2: destination-address decode validation (Option B strkey decoding)
 // ============================================================
 
 #[test]
-fn test_address_from_token_bytes_raw_32_ok() {
-    // A raw 32-byte Stellar contract hash (no prefix) resolves cleanly.
+fn test_contract_address_from_strkey_bytes_valid_contract_ok() {
+    // A valid `C…` strkey resolves cleanly to a contract `Address`.
+    let env = Env::default();
+    let contract = env.register(MockVerifier, ());
+    let field = offramp_address_field_from_contract(&env, &contract);
+    assert_eq!(
+        OffRampContract::contract_address_from_strkey_bytes(&env, &field).unwrap(),
+        contract
+    );
+}
+
+#[test]
+fn test_contract_address_from_strkey_bytes_account_rejected() {
+    // A `G…` account strkey where a contract is required (routing receiver,
+    // `dest_token_address`) fails with `ReceiverIsAccount` — accounts cannot
+    // implement `ccip_receive` or a token.
+    let env = Env::default();
+    let mut key = [0x11u8; 32];
+    key[31] = 3;
+    let field = account_receiver_field(&env, key);
+    let err = OffRampContract::contract_address_from_strkey_bytes(&env, &field);
+    assert!(
+        matches!(err, Err(CCIPError::ReceiverIsAccount)),
+        "G… where a contract is required must be rejected, got {:?}",
+        err
+    );
+}
+
+#[test]
+fn test_contract_address_from_strkey_bytes_legacy_raw_32_rejected() {
+    // Legacy raw 32-byte receivers (pre-Option B encoding) are not valid: the
+    // strkey decode fails with `InvalidReceiverAddress` instead of guessing a
+    // type — there is no legacy traffic to preserve.
     let env = Env::default();
     let bytes = Bytes::from_array(&env, &[0xABu8; 32]);
-    assert!(OffRampContract::address_from_token_bytes(&env, &bytes).is_ok());
-}
-
-#[test]
-fn test_address_from_token_bytes_zero_padded_prefix_ok() {
-    // A >32-byte input whose dropped prefix is all-zero padding is accepted (EVM ABI-padding parity).
-    let env = Env::default();
-    let mut raw = [0u8; 40];
-    raw[8..].copy_from_slice(&[0xCDu8; 32]);
-    let bytes = Bytes::from_array(&env, &raw);
-    assert!(OffRampContract::address_from_token_bytes(&env, &bytes).is_ok());
-}
-
-#[test]
-fn test_address_from_token_bytes_nonzero_prefix_rejected() {
-    // INV-MSG-8: a dropped prefix that is not all-zero must be rejected rather than silently
-    // discarded (EVM `OnRamp.sol:483` `if (word >> (addressBytesLength*8) != 0) revert`).
-    let env = Env::default();
-    let mut raw = [0u8; 40];
-    raw[0] = 0x01; // non-zero discriminant/prefix
-    raw[8..].copy_from_slice(&[0xCDu8; 32]);
-    let bytes = Bytes::from_array(&env, &raw);
-    let err = OffRampContract::address_from_token_bytes(&env, &bytes);
+    let err = OffRampContract::contract_address_from_strkey_bytes(&env, &bytes);
     assert!(
         matches!(err, Err(CCIPError::InvalidReceiverAddress)),
-        "non-zero prefix must be rejected, got {:?}",
+        "raw 32 bytes must be rejected, got {:?}",
         err
     );
 }

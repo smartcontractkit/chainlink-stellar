@@ -10,6 +10,7 @@ import (
 	"github.com/stellar/go-stellar-sdk/xdr"
 
 	chainsel "github.com/smartcontractkit/chain-selectors"
+	"github.com/stellar/go-stellar-sdk/strkey"
 	tokens "github.com/smartcontractkit/chainlink-ccip/deployment/tokens"
 	sequences "github.com/smartcontractkit/chainlink-ccip/deployment/utils/sequences"
 	ccvadapters "github.com/smartcontractkit/chainlink-ccip/deployment/v2_0_0/adapters"
@@ -674,6 +675,11 @@ func remoteTokenWireBytes(remoteSel uint64, token []byte) ([]byte, error) {
 	if len(token) == 0 {
 		return nil, fmt.Errorf("empty remote token address")
 	}
+	// Stellar remotes store the destination-side strkey form (Option B), not
+	// the raw id; remote POOL entries stay raw (remotePoolWireBytes).
+	if family, err := chainsel.GetSelectorFamily(remoteSel); err == nil && family == chainsel.FamilyStellar {
+		return stellarRemoteTokenStrkey(token)
+	}
 	native, err := remoteFamilyAddressBytesLength(remoteSel)
 	if err != nil {
 		return nil, fmt.Errorf("get chain family for remote chain %d: %w", remoteSel, err)
@@ -685,6 +691,31 @@ func remoteTokenWireBytes(remoteSel uint64, token []byte) ([]byte, error) {
 		return token[32-int(native):], nil
 	}
 	return nil, fmt.Errorf("remote token address is %d bytes, want the family-native %d", len(token), native)
+}
+
+// stellarRemoteTokenStrkey normalizes a Stellar remote token to its contract
+// strkey: a valid strkey passes as-is; a raw (optionally zero-left-padded)
+// 32-byte id is encoded; anything else is an error.
+func stellarRemoteTokenStrkey(token []byte) ([]byte, error) {
+	if len(token) == stellarccip.StellarStrkeyAddressByteLen {
+		if raw, err := strkey.Decode(strkey.VersionByteContract, string(token)); err == nil && len(raw) == 32 {
+			return token, nil
+		}
+		return nil, fmt.Errorf("remote token is %d bytes but not a contract strkey", len(token))
+	}
+	raw := token
+	if len(raw) > 32 && bytes.Trim(raw[:len(raw)-32], "\x00") == nil {
+		raw = raw[len(raw)-32:]
+	}
+	if len(raw) == 32 {
+		sk, err := strkey.Encode(strkey.VersionByteContract, raw)
+		if err != nil {
+			return nil, fmt.Errorf("encode remote token strkey: %w", err)
+		}
+		return []byte(sk), nil
+	}
+	return nil, fmt.Errorf("remote token is %d bytes, want a %d-byte strkey or a raw 32-byte id",
+		len(token), stellarccip.StellarStrkeyAddressByteLen)
 }
 
 // remotePoolWireBytes validates a remote pool address as the remote family's
