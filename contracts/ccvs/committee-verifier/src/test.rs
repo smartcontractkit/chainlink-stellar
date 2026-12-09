@@ -1480,7 +1480,9 @@ fn test_apply_signature_configs_rejects_threshold_exceeding_signers() {
 fn test_apply_signature_configs_rejects_duplicate_signers() {
     let (env, client, _owner, ..) = setup();
 
-    let pk = BytesN::from_array(&env, &[7u8; 32]);
+    let mut pk = [0u8; 32];
+    pk[12..].fill(7);
+    let pk = BytesN::from_array(&env, &pk);
     let mut signers = SorobanVec::new(&env);
     signers.push_back(pk.clone());
     signers.push_back(pk);
@@ -1499,15 +1501,67 @@ fn test_apply_signature_configs_rejects_duplicate_signers() {
 fn test_apply_signature_configs_rejects_unordered_signers() {
     let (env, client, _owner, ..) = setup();
 
-    let hi = BytesN::from_array(&env, &[0xFFu8; 32]);
-    let lo = BytesN::from_array(&env, &[0x00u8; 32]);
+    let mut hi = [0u8; 32];
+    hi[12..].fill(0xFF);
+    let mut lo = [0u8; 32];
+    lo[12..].fill(0x07);
     let mut signers = SorobanVec::new(&env);
-    signers.push_back(hi);
-    signers.push_back(lo);
+    signers.push_back(BytesN::from_array(&env, &hi));
+    signers.push_back(BytesN::from_array(&env, &lo));
 
     let cfg = SignatureQuorumConfig {
         source_chain_selector: 303,
         threshold: 1,
+        signers,
+    };
+
+    client.apply_signature_configs(&vec![&env], &vec![&env, cfg]);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #18)")] // InvalidSignaturePubkey
+fn test_apply_signature_configs_rejects_non_padded_signer() {
+    let (env, client, _owner, ..) = setup();
+
+    // Right-padded encoding of the last signer: sorts ascending, but recovery
+    // only ever yields left-zero-padded identities, so it can never match.
+    let pairs = sorted_signers_from_seeds(&[21, 23]);
+    let mut signers = SorobanVec::new(&env);
+    for (i, (_, addr)) in pairs.iter().enumerate() {
+        let mut entry = *addr;
+        if i == pairs.len() - 1 {
+            entry = [0u8; 32];
+            entry[..20].copy_from_slice(&addr[12..]);
+        }
+        signers.push_back(BytesN::from_array(&env, &entry));
+    }
+
+    let cfg = SignatureQuorumConfig {
+        source_chain_selector: 304,
+        threshold: 2,
+        signers,
+    };
+
+    client.apply_signature_configs(&vec![&env], &vec![&env, cfg]);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #18)")] // InvalidSignaturePubkey
+fn test_apply_signature_configs_rejects_zero_signer() {
+    let (env, client, _owner, ..) = setup();
+
+    // All-zero sorts first, so ordering checks pass; EVM parity rejects it
+    // (SignatureQuorumValidator.sol SignerCannotBeZeroAddress).
+    let pairs = sorted_signers_from_seeds(&[21, 23]);
+    let mut signers = SorobanVec::new(&env);
+    signers.push_back(BytesN::from_array(&env, &[0u8; 32]));
+    for (_, addr) in pairs.iter() {
+        signers.push_back(BytesN::from_array(&env, addr));
+    }
+
+    let cfg = SignatureQuorumConfig {
+        source_chain_selector: 305,
+        threshold: 2,
         signers,
     };
 
