@@ -87,7 +87,7 @@ func (d *Deployer) ExtendTTLToMax(ctx context.Context, keys []xdr.LedgerKey) ([]
 	if len(keys) == 0 {
 		return nil, errors.New("no ledger keys to extend")
 	}
-	maxTTL, err := d.maxEntryTTL(ctx)
+	maxTTL, err := d.MaxEntryTTL(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -111,7 +111,7 @@ func (d *Deployer) ExtendTTLTo(ctx context.Context, keys []xdr.LedgerKey, target
 	if len(keys) == 0 {
 		return nil, errors.New("no ledger keys to extend")
 	}
-	maxTTL, err := d.maxEntryTTL(ctx)
+	maxTTL, err := d.MaxEntryTTL(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +135,7 @@ func (d *Deployer) SimulateExtendTTL(ctx context.Context, keys []xdr.LedgerKey, 
 	if len(keys) == 0 {
 		return 0, false, errors.New("no ledger keys to extend")
 	}
-	maxTTL, err := d.maxEntryTTL(ctx)
+	maxTTL, err := d.MaxEntryTTL(ctx)
 	if err != nil {
 		return 0, false, err
 	}
@@ -282,8 +282,8 @@ func (d *Deployer) buildExtendTransaction(seq int64, extendTo uint32, data xdr.S
 	return tx, nil
 }
 
-// maxEntryTTL reads the network's maximum entry TTL from its state archival settings.
-func (d *Deployer) maxEntryTTL(ctx context.Context) (uint32, error) {
+// MaxEntryTTL reads the network's maximum entry TTL from its state archival settings.
+func (d *Deployer) MaxEntryTTL(ctx context.Context) (uint32, error) {
 	data, err := d.fetchLedgerEntry(ctx, xdr.LedgerKey{
 		Type:          xdr.LedgerEntryTypeConfigSetting,
 		ConfigSetting: &xdr.LedgerKeyConfigSetting{ConfigSettingId: xdr.ConfigSettingIdConfigSettingStateArchival},
