@@ -38,6 +38,9 @@ pub trait SignatureQuorum: SignatureConfigManager<Error = CCIPError> {
     /// Recovered signer addresses must appear in strictly ascending
     /// byte-lexicographic order. This prevents duplicates and makes the
     /// ordering deterministic.
+    ///
+    /// Only the first `threshold` signatures are validated; any trailing
+    /// signatures are ignored, matching EVM SignatureQuorumValidator.
     fn validate_signatures(
         env: &Env,
         key: &Self::DataKey,
@@ -58,7 +61,11 @@ pub trait SignatureQuorum: SignatureConfigManager<Error = CCIPError> {
 
         let mut prev_address: Option<BytesN<32>> = None;
 
-        for sig in signatures.iter() {
+        // EVM parity: SignatureQuorumValidator._validateSignatures validates
+        // only the first `threshold` signatures; trailing extras are ignored
+        // (aggregator/on-chain signer-set skew during a rotation).
+        for i in 0..threshold {
+            let sig = signatures.get(i).ok_or(CCIPError::InvalidSignature)?;
             let (sig_bytes, recovery_id) = decode_compact_sig(&sig);
             let sig = BytesN::<64>::from_array(env, &sig_bytes);
             let recovered_address =

@@ -1647,6 +1647,78 @@ fn test_verify_message_fails_with_unknown_signer() {
 }
 
 #[test]
+fn test_verify_message_ignores_extra_signers_beyond_threshold() {
+    // EVM SignatureQuorumValidator parity: only the first `threshold`
+    // signatures are validated, so a rotation-skew extra signer sorting
+    // beyond the window must not reject an otherwise-quorate result.
+    let (env, client, _owner, ..) = setup();
+
+    let source_chain: u64 = 406;
+    // 4 signers sorted by address; the on-chain set drops the largest.
+    let pairs = sorted_signers_from_seeds(&[151, 157, 163, 167]);
+    let mut onchain = pairs.clone();
+    onchain.pop();
+    let cfg = SignatureQuorumConfig {
+        source_chain_selector: source_chain,
+        threshold: 2,
+        signers: signers_to_soroban_vec(&env, &onchain),
+    };
+    client.apply_signature_configs(&vec![&env], &vec![&env, cfg]);
+
+    let message_hash = BytesN::from_array(&env, &[0x44u8; 32]);
+    let signed_hash = keccak_signed_hash(&env, &message_hash);
+    let signed_bytes: [u8; 32] = signed_hash.to_array();
+
+    // Aggregator sends all four; the extra signer sorts last, beyond the window.
+    let wire = [
+        pairs[0].clone(),
+        pairs[1].clone(),
+        pairs[2].clone(),
+        pairs[3].clone(),
+    ];
+    let sig_payload = signature_payload_valid(&wire, &signed_bytes);
+    let verifier_results = build_verifier_results(&env, &sig_payload);
+
+    client.verify_message(&source_chain, &message_hash, &verifier_results);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #72)")] // UnexpectedSigner
+fn test_verify_message_fails_with_extra_signer_inside_threshold_window() {
+    // EVM parity is positional, not skip-and-continue: an out-of-set signer
+    // among the first `threshold` signatures still rejects the result.
+    let (env, client, _owner, ..) = setup();
+
+    let source_chain: u64 = 407;
+    // 4 signers sorted by address; the on-chain set drops the smallest.
+    let pairs = sorted_signers_from_seeds(&[173, 179, 181, 191]);
+    let mut onchain = pairs.clone();
+    onchain.remove(0);
+    let cfg = SignatureQuorumConfig {
+        source_chain_selector: source_chain,
+        threshold: 2,
+        signers: signers_to_soroban_vec(&env, &onchain),
+    };
+    client.apply_signature_configs(&vec![&env], &vec![&env, cfg]);
+
+    let message_hash = BytesN::from_array(&env, &[0x55u8; 32]);
+    let signed_hash = keccak_signed_hash(&env, &message_hash);
+    let signed_bytes: [u8; 32] = signed_hash.to_array();
+
+    // The extra signer sorts first, inside the first-threshold window.
+    let wire = [
+        pairs[0].clone(),
+        pairs[1].clone(),
+        pairs[2].clone(),
+        pairs[3].clone(),
+    ];
+    let sig_payload = signature_payload_valid(&wire, &signed_bytes);
+    let verifier_results = build_verifier_results(&env, &sig_payload);
+
+    client.verify_message(&source_chain, &message_hash, &verifier_results);
+}
+
+#[test]
 #[should_panic]
 fn test_verify_message_fails_with_invalid_signature() {
     let (env, client, _owner, ..) = setup();
