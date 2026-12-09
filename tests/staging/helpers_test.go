@@ -475,7 +475,7 @@ func hexID(id [32]byte) string {
 }
 
 // extendContractTTLs extends the instance and WASM code entries of every given
-// contract to the network's maximum TTL, paid by the deployer. Without it, an
+// contract to at least half the network's maximum TTL, paid by the deployer. Without it, an
 // expired (or about-to-expire) WASM code entry makes the RPC node upload a
 // fresh copy into every simulation footprint as it replays the contract, and a
 // send transaction assembled on top of that footprint blows the transaction
@@ -483,10 +483,11 @@ func hexID(id [32]byte) string {
 // Error(WasmVm, UnexpectedSize). Extending first restores archived entries
 // (auto-restore) and keeps footprints compact.
 //
-// Each contract gets its own transactions, first to half the maximum and then
-// to the maximum: one transaction for every contract, or one jump to the
-// maximum for a large code entry, costs more than the uint32 fee cap allows.
-// Duplicate contract ids are extended once.
+// Each contract gets its own transaction, and only when its entries have less
+// than half the maximum left, so a run against warm contracts sends nothing.
+// One transaction for every contract, or one jump to the maximum for a large
+// code entry, costs more than the uint32 fee cap allows. Duplicate contract ids
+// are extended once.
 func extendContractTTLs(t *testing.T, ctx context.Context, deployer *stellardeployment.Deployer, l *zerolog.Logger, contractIDs ...string) {
 	t.Helper()
 
@@ -506,14 +507,12 @@ func extendContractTTLs(t *testing.T, ctx context.Context, deployer *stellardepl
 		require.NoError(t, err)
 		keys := []xdr.LedgerKey{instanceKey, stellardeployment.ContractCodeLedgerKey(wasmHash)}
 
-		_, err = deployer.ExtendTTLTo(ctx, keys, maxTTL/2)
+		liveUntil, err := deployer.ExtendTTLTo(ctx, keys, maxTTL/2)
 		require.NoError(t, err, "extend TTLs of %s to half the maximum", id)
-		liveUntil, err := deployer.ExtendTTLToMax(ctx, keys)
-		require.NoError(t, err, "extend TTLs of %s to the maximum", id)
 		l.Info().
 			Str("contract", id).
 			Uints32("liveUntilLedger", liveUntil).
-			Msg("Contract instance and WASM TTLs extended to the network maximum")
+			Msg("Contract instance and WASM TTLs at least half the network maximum")
 	}
 }
 
