@@ -173,7 +173,7 @@ require (
 	github.com/shirou/gopsutil v3.21.11+incompatible // indirect
 	github.com/shopspring/decimal v1.4.0 // indirect
 	github.com/smartcontractkit/chain-selectors v1.0.113 // indirect
-	github.com/smartcontractkit/chainlink-ccip/chains/evm v0.0.0-20261202185810-e22d18a80377 // indirect
+	github.com/smartcontractkit/chainlink-ccip/chains/evm v0.0.0-20261204183626-1e18ebe73a46 // indirect
 	github.com/smartcontractkit/chainlink-common v0.11.2-0.20260917115705-1d3a14a9b049 // indirect
 	github.com/smartcontractkit/chainlink-common/pkg/chipingress v0.0.11-0.20260915184316-2730f1867c92 // indirect
 	github.com/smartcontractkit/chainlink-common/x/config v0.0.0-20260928140953-a9b0d3a04daa // indirect

@@ -10,8 +10,8 @@ require (
 	github.com/prometheus/client_golang v1.24.1
 	github.com/rs/zerolog v1.35.1
 	github.com/smartcontractkit/chain-selectors v1.0.113
-	github.com/smartcontractkit/chainlink-ccip/chains/evm v0.0.0-20261202185810-e22d18a80377
-	github.com/smartcontractkit/chainlink-ccip/deployment v0.0.0-20261202185810-e22d18a80377
+	github.com/smartcontractkit/chainlink-ccip/chains/evm v0.0.0-20261204183626-1e18ebe73a46
+	github.com/smartcontractkit/chainlink-ccip/deployment v0.0.0-20261204183626-1e18ebe73a46
 	github.com/smartcontractkit/chainlink-ccv v0.24.1-0.20261207163649-c345eb0dad7a
 	github.com/smartcontractkit/chainlink-ccv/build/devenv v0.8.1-0.20261207163649-c345eb0dad7a
 	github.com/smartcontractkit/chainlink-ccv/deployment v0.2.0
