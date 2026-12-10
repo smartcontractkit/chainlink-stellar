@@ -1,6 +1,7 @@
 package e2e_tests
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"math/big"
 	"testing"
@@ -176,6 +177,56 @@ func TestEVMToStellarTokenTransfer(t *testing.T) {
 			Msg("Stellar receiver balance delta")
 		require.Equal(t, tokenTransferAmount, stellarDelta.Int64(),
 			"Stellar receiver should gain exactly the scaled transfer amount")
+	})
+
+	t.Run("evm_to_stellar_account_receiver_token_only", func(t *testing.T) {
+		// EVM EOA parity (OffRamp.sol:425-426): a payload to a G… account
+		// receiver is token-only — data dropped, Success. Token delivery to
+		// the account is asserted in integration TestReceiverTypes (the e2e
+		// test token is a SAC, which cannot credit accounts without a
+		// trustline). Under the old fail-closed divergence this stranded.
+		seed := sha256.Sum256([]byte("evm-to-stellar-account-receiver-e2e"))
+		accountReceiver, err := strkey.Encode(strkey.VersionByteAccountID, seed[:])
+		require.NoError(t, err, "encode account receiver strkey")
+
+		sendResult, err := evmChain.SendMessage(ctx, stellarDetails.ChainSelector,
+			cciptestinterfaces.MessageFields{
+				Receiver: []byte(accountReceiver),
+				Data:     []byte("hello to an account"),
+			},
+			cciptestinterfaces.MessageOptions{
+				ExecutionGasLimit: 200_000,
+			},
+			messageV3Version,
+		)
+		require.NoError(t, err, "EVM send should succeed; the receiver is classified on the destination")
+		l.Info().
+			Str("messageID", hex.EncodeToString(sendResult.MessageID[:])).
+			Msg("Payload message sent from EVM to an account receiver")
+
+		messageKey := cciptestinterfaces.MessageEventKey{
+			SeqNum:    uint64(sendResult.Message.SequenceNumber),
+			MessageID: sendResult.MessageID,
+		}
+		_, err = evmChain.ConfirmSendOnSource(ctx, stellarDetails.ChainSelector, messageKey, tokenTransferSentTimeout)
+		require.NoError(t, err)
+
+		defaultAggregatorClient := env.AggregatorClients[devenvcommon.DefaultCommitteeVerifierQualifier]
+		require.NotNil(t, defaultAggregatorClient)
+		testCtx := e2e.NewTestingContext(t, ctx, env.Chains, defaultAggregatorClient, env.IndexerMonitor)
+		_, err = testCtx.AssertMessage(protocol.Bytes32(sendResult.MessageID), e2e.AssertMessageOptions{
+			TickInterval:            1 * time.Second,
+			ExpectedVerifierResults: 1,
+			Timeout:                 tests.WaitTimeout(t),
+			AssertVerifierLogs:      false,
+			AssertExecutorLogs:      false,
+		})
+		require.NoError(t, err)
+
+		execEvent, err := stellarChain.ConfirmExecOnDest(ctx, evmDetails.ChainSelector, messageKey, execTimeout)
+		require.NoError(t, err, "an account-receiver payload must execute token-only, not strand")
+		require.Equalf(t, cciptestinterfaces.ExecutionStateSuccess, execEvent.Event.State,
+			"payload to a G… account must succeed token-only (data dropped), return data: %x", execEvent.Event.ReturnData)
 	})
 }
 

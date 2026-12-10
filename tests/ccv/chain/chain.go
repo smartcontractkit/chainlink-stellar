@@ -169,8 +169,10 @@ func (c *Chain) ChainSelector() uint64 {
 func (c *Chain) GetConnectionProfile(_ *deployment.Environment, selector uint64) (lanes.ChainDefinition, lanes.CommitteeVerifierRemoteChainInput, error) {
 	feeQuoterOverride := stellarFeeQuoterDestChainConfigOverride(selector)
 	chainDef := lanes.ChainDefinition{
-		Selector:                          selector,
-		AddressBytesLength:                stellarccip.StellarAddressByteLen,
+		Selector: selector,
+		// Option B: destination-side Stellar addresses (receivers, token
+		// receivers, dest tokens, the offRamp config bytes) are ASCII strkeys.
+		AddressBytesLength:                stellarccip.StellarStrkeyAddressByteLen,
 		BaseExecutionGasCost:              100_000,
 		FeeQuoterDestChainConfigOverrides: &feeQuoterOverride,
 		DefaultInboundCCVs: []datastore.AddressRef{
@@ -835,11 +837,23 @@ func (c *Chain) fundViaFriendbot(friendbotURL, address string) error {
 
 // FundAddresses implements cciptestinterfaces.CCIP17Configuration.
 // Funds addresses with native Stellar Lumens (XLM).
-// Addresses that are not exactly 32 bytes (ed25519 public keys) are silently skipped.
+// Addresses that are not valid account keys are silently skipped: a raw
+// 32-byte ed25519 public key, or the Option B typed form — an ASCII G… strkey.
 func (c *Chain) FundAddresses(ctx context.Context, input *blockchain.Input, addresses []protocol.UnknownAddress, nativeAmount *big.Int) error {
 	c.logger.Debug().Int("numAddresses", len(addresses)).Msg("Attempting to fund Stellar addresses")
 
 	for _, addr := range addresses {
+		// Option B: typed G… strkey form decodes to the raw key for funding.
+		if len(addr) == stellarccip.StellarStrkeyAddressByteLen {
+			raw, err := strkey.Decode(strkey.VersionByteAccountID, string(addr))
+			if err != nil || len(raw) != 32 {
+				c.logger.Debug().
+					Int("addressLen", len(addr)).
+					Msg("Skipping non-account strkey address in FundAddresses")
+				continue
+			}
+			addr = raw
+		}
 		if len(addr) != stellarccip.StellarAddressByteLen {
 			c.logger.Debug().
 				Int("addressLen", len(addr)).
@@ -887,19 +901,19 @@ func (c *Chain) ExposeMetrics(ctx context.Context, source, dest uint64) ([]strin
 }
 
 // GetEOAReceiverAddress implements cciptestinterfaces.CCIP17.
-// On Stellar, CCIP receivers must be deployed Wasm contracts (the OffRamp
-// checks executable() on the receiver address). This returns the address of
-// the ccip_receiver_example contract deployed during DeployContractsForSelector.
+// On Stellar, arbitrary-message receivers must be deployed Wasm contracts (the
+// OffRamp routes `ccip_receive` only to Wasm contracts). This returns the
+// ccip_receiver_example contract's address in the Option B wire form: its ASCII
+// strkey string bytes (destination-side encoding).
 // TODO: check if this assumption is always correct or if it only applies to arbitrary messages?
 func (c *Chain) GetEOAReceiverAddress() (protocol.UnknownAddress, error) {
 	if c.receiverContractID == "" {
 		return protocol.UnknownAddress{}, fmt.Errorf("ccip_receiver contract not deployed; run DeployContractsForSelector first")
 	}
-	rawBytes, err := strkey.Decode(strkey.VersionByteContract, c.receiverContractID)
-	if err != nil {
-		return protocol.UnknownAddress{}, fmt.Errorf("failed to decode receiver contract address: %w", err)
+	if len(c.receiverContractID) != stellarccip.StellarStrkeyAddressByteLen {
+		return protocol.UnknownAddress{}, fmt.Errorf("receiver contract id %q is not a strkey-length address", c.receiverContractID)
 	}
-	return protocol.UnknownAddress(rawBytes), nil
+	return protocol.UnknownAddress([]byte(c.receiverContractID)), nil
 }
 
 // GetExpectedNextSequenceNumber implements cciptestinterfaces.CCIP17.
@@ -1089,6 +1103,17 @@ func (c *Chain) ConfirmExecOnDest(ctx context.Context, from uint64, key cciptest
 	}, nil
 }
 
+// GetExecutionStateByMessageID returns the OffRamp's execution state for a
+// message. E2E tests use it to assert a message is never executed by the
+// automatic pipeline (state stays Untouched) — e.g. an undeployed receiver,
+// whose CCV-gathering view fails closed so the executor never submits.
+func (c *Chain) GetExecutionStateByMessageID(ctx context.Context, messageID protocol.Bytes32) (offrampbindings.MessageExecutionState, error) {
+	if c.offRampClient == nil {
+		return 0, fmt.Errorf("OffRamp client not initialized")
+	}
+	return c.offRampClient.GetExecutionState(ctx, [32]byte(messageID))
+}
+
 // GetMaxDataBytes implements cciptestinterfaces.CCIP17.
 // Gets the maximum data size for a CCIP message to the specified remote chain.
 func (c *Chain) GetMaxDataBytes(ctx context.Context, remoteChainSelector uint64) (uint32, error) {
@@ -1224,12 +1249,29 @@ func (c *Chain) GetSenderAddress() (protocol.UnknownAddress, error) {
 }
 
 // GetTokenBalance implements cciptestinterfaces.CCIP17.
-// Gets the balance of a token for a raw 32-byte holder address. Raw
-// addresses carry no account-vs-contract tag: the account-encoded read
-// of a contract holder errors on SAC tokens (missing trustline entry)
-// or silently returns 0 on custom tokens (BnM balance is unwrap_or(0)),
-// so a non-positive account read is retried with the contract encoding.
+// Gets a token balance for a holder address, which may arrive in either
+// form: the Option B destination-side form (the ASCII C…/G… strkey string
+// bytes — used directly, the strkey type is authoritative) or a legacy raw
+// 32-byte key. Raw addresses carry no account-vs-contract tag: the
+// account-encoded read of a contract holder errors on SAC tokens (missing
+// trustline entry) or silently returns 0 on custom tokens (BnM balance is
+// unwrap_or(0)), so a non-positive account read is retried with the contract
+// encoding.
 func (c *Chain) GetTokenBalance(ctx context.Context, address, tokenAddress protocol.UnknownAddress) (*big.Int, error) {
+	// Option B: a typed strkey holder is read directly — no dual encoding.
+	if len(address) == stellarccip.StellarStrkeyAddressByteLen {
+		holderStrkey := string(address)
+		for _, version := range []strkey.VersionByte{strkey.VersionByteAccountID, strkey.VersionByteContract} {
+			if raw, err := strkey.Decode(version, holderStrkey); err == nil && len(raw) == 32 {
+				return c.GetTokenBalanceForAddress(ctx, holderStrkey, tokenAddress)
+			}
+		}
+		return nil, fmt.Errorf("holder address is %d bytes but not a strkey", len(address))
+	}
+	if len(address) != 32 {
+		return nil, fmt.Errorf("holder address must be a strkey (%d bytes) or a raw key (32), got %d",
+			stellarccip.StellarStrkeyAddressByteLen, len(address))
+	}
 	acctStrkey, err := strkey.Encode(strkey.VersionByteAccountID, []byte(address))
 	if err != nil {
 		return nil, fmt.Errorf("encode account holder address: %w", err)
@@ -1781,9 +1823,17 @@ func (c *Chain) TransferNative(ctx context.Context, from, to protocol.UnknownAdd
 	if !bytes.Equal(deployerRaw, []byte(from)) {
 		return fmt.Errorf("address %x is not a configured account in this environment", []byte(from))
 	}
-	toStr, err := strkey.Encode(strkey.VersionByteAccountID, []byte(to))
-	if err != nil {
-		return fmt.Errorf("encode destination account: %w", err)
+	// Option B: the recipient may arrive as an ASCII G… strkey (typed
+	// destination-side form) or a legacy raw 32-byte key.
+	toStr := string(to)
+	if len(toStr) != stellarccip.StellarStrkeyAddressByteLen {
+		var err error
+		toStr, err = strkey.Encode(strkey.VersionByteAccountID, []byte(to))
+		if err != nil {
+			return fmt.Errorf("encode destination account: %w", err)
+		}
+	} else if raw, err := strkey.Decode(strkey.VersionByteAccountID, toStr); err != nil || len(raw) != 32 {
+		return fmt.Errorf("destination %s is not a valid account strkey", toStr)
 	}
 	var stroops int64
 	if amount == nil {

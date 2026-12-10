@@ -53,6 +53,36 @@ var ApplyOfframpUpdates = cldfops.NewOperation(
 	},
 )
 
+// GetOnrampsInput identifies a RampRegistry on-ramp map read.
+type GetOnrampsInput struct {
+	ContractID string `json:"contract_id"`
+}
+
+// GetOnramps reads RampRegistry `get_onramps`.
+var GetOnramps = cldfops.NewOperation(
+	"ramp-registry:get-onramps",
+	stellarops.ContractDeploymentVersion,
+	"Reads the RampRegistry on-ramp map",
+	func(b cldfops.Bundle, d stellardeps.StellarDeps, in GetOnrampsInput) ([]rrbindings.OnRampEntry, error) {
+		return rrbindings.NewRampRegistryClient(d.Invoker, in.ContractID).GetOnramps(b.GetContext())
+	},
+)
+
+// GetOfframpsInput identifies a RampRegistry off-ramp map read.
+type GetOfframpsInput struct {
+	ContractID string `json:"contract_id"`
+}
+
+// GetOfframps reads RampRegistry `get_offramps`.
+var GetOfframps = cldfops.NewOperation(
+	"ramp-registry:get-offramps",
+	stellarops.ContractDeploymentVersion,
+	"Reads the RampRegistry off-ramp map",
+	func(b cldfops.Bundle, d stellardeps.StellarDeps, in GetOfframpsInput) ([]rrbindings.OffRampEntry, error) {
+		return rrbindings.NewRampRegistryClient(d.Invoker, in.ContractID).GetOfframps(b.GetContext())
+	},
+)
+
 // TransferOwnershipInput starts two-step ownership transfer.
 type TransferOwnershipInput struct {
 	ContractID string `json:"contract_id"`

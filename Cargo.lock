@@ -1266,6 +1266,7 @@ dependencies = [
 name = "offramp"
 version = "0.0.0"
 dependencies = [
+ "bnm-token",
  "ccvs-committee-verifier",
  "ccvs-versioned-verifier-resolver",
  "common-authorization",

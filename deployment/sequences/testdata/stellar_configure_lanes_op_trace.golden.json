@@ -214,6 +214,47 @@
     }
   },
   {
+    "id": "committee-verifier:get-remote-chain-config",
+    "input": {
+      "contract_id": "CADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA7M3",
+      "remote_chain_selector": 16015286601757825753
+    }
+  },
+  {
+    "id": "committee-verifier:apply-remote-chain-cfg-updates",
+    "input": {
+      "contract_id": "CADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA7M3",
+      "configs": [
+        {
+          "AllowlistEnabled": false,
+          "FeeUsdCents": 3,
+          "GasForVerification": 75000,
+          "PayloadSizeBytes": 390,
+          "RemoteChainSelector": 16015286601757825753,
+          "Router": "CAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABDQF"
+        }
+      ]
+    }
+  },
+  {
+    "id": "versioned-verifier-resolver:get-all-outbound-implementations",
+    "input": {
+      "contract_id": "CADQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAO6C"
+    }
+  },
+  {
+    "id": "versioned-verifier-resolver:apply-outbound-impl-updates",
+    "input": {
+      "contract_id": "CADQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAO6C",
+      "implementations": [
+        {
+          "DestChainSelector": 16015286601757825753,
+          "Verifier": "CADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA7M3"
+        }
+      ]
+    }
+  },
+  {
     "id": "router:apply-ramp-updates",
     "input": {
       "contract_id": "CAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABDQF",

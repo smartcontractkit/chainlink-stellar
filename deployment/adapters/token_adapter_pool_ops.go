@@ -5,8 +5,6 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"math"
-	"math/big"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -28,6 +26,7 @@ import (
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
 	stellardeployment "github.com/smartcontractkit/chainlink-stellar/deployment"
 	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
+	"github.com/smartcontractkit/chainlink-stellar/deployment/ccip/stellarutil"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/mcmsutil"
 	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	aphops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/advanced_pool_hooks"
@@ -436,11 +435,11 @@ func normalizePoolRefType(ref datastore.AddressRef) datastore.AddressRef {
 // rejected before any write: a truncated limit would apply on chain (directly
 // or via proposal) as a different limit than the one requested.
 func rateLimiterConfigToBinding(cfg tokens.RateLimiterConfig) (tpoolbindings.RateLimitConfig, error) {
-	capacity, err := bigIntToU128(cfg.Capacity)
+	capacity, err := stellarutil.U128FromBigInt(cfg.Capacity)
 	if err != nil {
 		return tpoolbindings.RateLimitConfig{}, fmt.Errorf("capacity: %w", err)
 	}
-	rate, err := bigIntToU128(cfg.Rate)
+	rate, err := stellarutil.U128FromBigInt(cfg.Rate)
 	if err != nil {
 		return tpoolbindings.RateLimitConfig{}, fmt.Errorf("rate: %w", err)
 	}
@@ -449,23 +448,6 @@ func rateLimiterConfigToBinding(cfg tokens.RateLimiterConfig) (tpoolbindings.Rat
 		Capacity:  capacity,
 		Rate:      rate,
 	}, nil
-}
-
-// bigIntToU128 converts a big.Int to the U128 hi/lo form, rejecting negative
-// values and values above 2^128-1.
-func bigIntToU128(v *big.Int) (scval.U128, error) {
-	if v == nil {
-		return scval.U128{}, nil
-	}
-	if v.Sign() < 0 {
-		return scval.U128{}, fmt.Errorf("negative amount %s", v.String())
-	}
-	if v.BitLen() > 128 {
-		return scval.U128{}, fmt.Errorf("amount %s exceeds the 128-bit limit", v.String())
-	}
-	lo := new(big.Int).And(v, new(big.Int).SetUint64(math.MaxUint64))
-	hi := new(big.Int).Rsh(v, 64)
-	return scval.U128(xdr.UInt128Parts{Hi: xdr.Uint64(hi.Uint64()), Lo: xdr.Uint64(lo.Uint64())}), nil
 }
 
 // cllTimelockStrkey resolves the CLL-qualifier RBACTimelock strkey from the

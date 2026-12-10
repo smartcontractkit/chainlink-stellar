@@ -82,6 +82,31 @@ var GetSignatureConfig = cldfops.NewOperation(
 	},
 )
 
+// GetRemoteChainConfigInput identifies a Committee Verifier remote chain config read.
+type GetRemoteChainConfigInput struct {
+	ContractID          string `json:"contract_id"`
+	RemoteChainSelector uint64 `json:"remote_chain_selector"`
+}
+
+// GetRemoteChainConfig reads Committee Verifier `get_remote_chain_config`. It
+// returns (nil, nil) for a remote chain with no config (RemoteChainNotSupported, #48).
+var GetRemoteChainConfig = cldfops.NewOperation(
+	"committee-verifier:get-remote-chain-config",
+	stellarops.ContractDeploymentVersion,
+	"Reads the Committee Verifier config for one remote chain",
+	func(b cldfops.Bundle, d stellardeps.StellarDeps, in GetRemoteChainConfigInput) (*cvbindings.RemoteChainConfig, error) {
+		c := cvbindings.NewCommitteeVerifierClient(d.Invoker, in.ContractID)
+		out, err := c.GetRemoteChainConfig(b.GetContext(), in.RemoteChainSelector)
+		if err != nil {
+			if stellarops.IsContractErrorCode(err, stellarops.RemoteChainNotSupportedCode) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		return out, nil
+	},
+)
+
 // GetAllowedFinalityConfigInput identifies a Committee Verifier allowed-finality read.
 type GetAllowedFinalityConfigInput struct {
 	ContractID string `json:"contract_id"`

@@ -149,9 +149,23 @@ impl SignatureConfigManager for CommitteeVerifierContract {
             return Err(CCIPError::InvalidSignatureThreshold);
         }
 
+        // EVM parity: signers are native `address` there with an explicit
+        // zero-address rejection (SignatureQuorumValidator.sol:165). Recovery
+        // always yields a left-zero-padded identity, so any other encoding can
+        // never match and would silently block quorum for the source chain.
+        let signers = &config.signers;
+        for i in 0..signers.len() {
+            let arr = signers
+                .get(i)
+                .ok_or(CCIPError::InvalidSignaturePubkey)?
+                .to_array();
+            if arr[..12] != [0u8; 12] || arr == [0u8; 32] {
+                return Err(CCIPError::InvalidSignaturePubkey);
+            }
+        }
+
         // Signers must be strictly ascending: rejects duplicates and makes the
         // set deterministic (mirrors the ordering enforced in verification).
-        let signers = &config.signers;
         let mut j = 1u32;
         while j < signers.len() {
             let prev = signers
