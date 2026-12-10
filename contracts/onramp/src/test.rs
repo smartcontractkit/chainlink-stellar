@@ -1335,7 +1335,7 @@ mod mock_pool {
             _token_args: Bytes,
         ) -> Result<LockOrBurnOut, CCIPError> {
             Ok(LockOrBurnOut {
-                dest_token_address: Bytes::new(&env),
+                dest_token_address: Bytes::from_array(&env, &[0x22u8; 20]),
                 dest_token_amount: input.amount,
                 dest_pool_data: Bytes::new(&env),
             })
@@ -1410,7 +1410,7 @@ mod mock_pool {
                 .instance()
                 .set(&CAPTURED_LOCK_OR_BURN_RECEIVER_KEY, &input.receiver);
             Ok(LockOrBurnOut {
-                dest_token_address: Bytes::new(&env),
+                dest_token_address: Bytes::from_array(&env, &[0x22u8; 20]),
                 dest_token_amount: input.amount,
                 dest_pool_data: Bytes::new(&env),
             })
@@ -1476,7 +1476,7 @@ mod mock_pool {
             _token_args: Bytes,
         ) -> Result<LockOrBurnOut, CCIPError> {
             Ok(LockOrBurnOut {
-                dest_token_address: Bytes::new(&env),
+                dest_token_address: Bytes::from_array(&env, &[0x22u8; 20]),
                 dest_token_amount: input.amount,
                 dest_pool_data: Bytes::new(&env),
             })
@@ -1550,7 +1550,7 @@ mod mock_pool {
             _token_args: Bytes,
         ) -> Result<LockOrBurnOut, CCIPError> {
             Ok(LockOrBurnOut {
-                dest_token_address: Bytes::new(&env),
+                dest_token_address: Bytes::from_array(&env, &[0x22u8; 20]),
                 dest_token_amount: input.amount,
                 dest_pool_data: Bytes::new(&env),
             })
@@ -1638,9 +1638,72 @@ mod mock_pool {
                 data.push_back(0xABu8);
             }
             Ok(LockOrBurnOut {
-                dest_token_address: Bytes::new(&env),
+                dest_token_address: Bytes::from_array(&env, &[0x22u8; 20]),
                 dest_token_amount: input.amount,
                 dest_pool_data: data,
+            })
+        }
+
+        pub fn is_supported_token(_env: Env, _token: Address) -> Result<bool, CCIPError> {
+            Ok(true)
+        }
+
+        pub fn get_required_ccvs(
+            env: Env,
+            _local_token: Address,
+            _remote_chain_selector: u64,
+            _amount: i128,
+            _requested_finality: u32,
+            _extra_data: Bytes,
+            _direction: MessageDirection,
+        ) -> Result<PoolRequiredCCVs, CCIPError> {
+            Ok(PoolRequiredCCVs {
+                ccvs: Vec::new(&env),
+                include_defaults: true,
+            })
+        }
+    }
+
+    /// A mock pool whose `lock_or_burn` returns a 32-byte left-padded
+    /// `dest_token_address` — the shape a misconfigured remote-token entry
+    /// (EVM chain, abi-encoded form) produces. The OnRamp must reject it on
+    /// send (EVM `_validateDestChainAddress(poolReturnData.destTokenAddress)`,
+    /// OnRamp.sol:778) instead of locking the sender's tokens into a message
+    /// the EVM OffRamp can never execute (OffRamp.sol:320-322, != 20 bytes).
+    #[contract]
+    pub struct MockPoolPaddedDestToken;
+
+    #[contractimpl]
+    impl MockPoolPaddedDestToken {
+        pub fn get_fee(
+            _env: Env,
+            _dest_chain_selector: u64,
+            _amount: i128,
+            _requested_finality: u32,
+            _token_args: Bytes,
+        ) -> Result<PoolFeeResult, CCIPError> {
+            Ok(PoolFeeResult {
+                fee_usd_cents: 0,
+                dest_gas_overhead: 0,
+                dest_bytes_overhead: 0,
+                token_fee_bps: 0,
+                is_enabled: false,
+            })
+        }
+
+        pub fn lock_or_burn(
+            env: Env,
+            _caller: Address,
+            input: LockOrBurnIn,
+            _requested_finality: u32,
+            _token_args: Bytes,
+        ) -> Result<LockOrBurnOut, CCIPError> {
+            let mut padded = [0u8; 32];
+            padded[12..].copy_from_slice(&[0x22u8; 20]);
+            Ok(LockOrBurnOut {
+                dest_token_address: Bytes::from_array(&env, &padded),
+                dest_token_amount: input.amount,
+                dest_pool_data: Bytes::new(&env),
             })
         }
 
@@ -5636,6 +5699,26 @@ fn test_ccip_send_accepts_dest_pool_data_equal_to_overhead() {
         want,
         "equal-length dest_pool_data must be accepted (EVM strict `>` parity)"
     );
+}
+
+/// EVM parity (OnRamp.sol:778): the pool-returned `dest_token_address` must
+/// match the destination's `address_bytes_length` on send, like the token
+/// receiver. A wrong-length remote-token config (e.g. 32-byte padded for a
+/// 20-byte EVM dest) would otherwise lock the sender's tokens into a message
+/// the destination can never execute (EVM OffRamp requires exactly 20 bytes,
+/// OffRamp.sol:320-322).
+#[test]
+#[should_panic(expected = "Error(Contract, #43)")] // InvalidDestChainAddress
+fn test_ccip_send_rejects_wrong_length_dest_token_address() {
+    let mut lane = setup_token_transfer_lane_with_pool(None);
+
+    let mock_pool_id = lane.env.register(mock_pool::MockPoolPaddedDestToken, ());
+    lane.mock_pool_id = Some(mock_pool_id.clone());
+    rebind_pool_to_mock(&lane, &mock_pool_id);
+
+    // `lock_or_burn` returns a 32-byte padded dest token (≠ 20) ⇒ the send
+    // reverts atomically before the message is emitted.
+    let _ = lane.send();
 }
 
 // ============================================================

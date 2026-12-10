@@ -1034,6 +1034,13 @@ impl OnRampContract {
             // (default) case reduces to `message.receiver`, already validated.
             Self::validate_dest_address(&dest_config, &effective_token_receiver)?;
 
+            // EVM also validates the pool-returned dest token address
+            // (`_validateDestChainAddress(poolReturnData.destTokenAddress, ...)`,
+            // OnRamp.sol:778). A wrong-length remote token config would otherwise
+            // lock/burn the sender's tokens into a message no destination can
+            // execute (EVM OffRamp requires exactly 20 bytes).
+            Self::validate_dest_address(&dest_config, &lock_result.dest_token_address)?;
+
             // Cross-family wire convention for source addresses (EVM
             // TokenPool ChainUpdate: addresses are "ABI encoded in the case
             // of a remote EVM chain"; Solana sends `.to_bytes()` raw): the
