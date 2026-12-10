@@ -638,7 +638,9 @@ impl OnRampContract {
     ) -> Result<(), CCIPError> {
         if message.extra_args.len() == 0 && message.data.len() > 0 {
             let fq = FeeQuoterClient::new(env, fee_quoter);
-            extra_args.gas_limit = fq.get_dest_chain_config(&dest_chain_selector).default_tx_gas_limit;
+            extra_args.gas_limit = fq
+                .get_dest_chain_config(&dest_chain_selector)
+                .default_tx_gas_limit;
         }
         Ok(())
     }
