@@ -35,7 +35,6 @@ import (
 )
 
 var _ tokens.TokenAdapter = (*StellarTokenAdapter)(nil)
-var _ tokens.DestTokenBytesProvider = (*StellarTokenAdapter)(nil)
 
 // StellarTokenAdapter implements tokens.TokenAdapter for Stellar token pools.
 // Pool deployment is handled by the deploy sequences below (shared
