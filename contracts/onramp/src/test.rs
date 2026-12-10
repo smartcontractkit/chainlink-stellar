@@ -3182,13 +3182,15 @@ fn test_ccip_send_emits_token_pool_receipt_before_executor_and_network_fee() {
     // H-5 / INV-SRC-5: the on-wire `execution_gas_limit` must include the pool's
     // `dest_gas_overhead` (75_000 here) on top of the CCV gas (0, the mock
     // verifier returns no dest gas) and the lane's `base_execution_gas_cost`
-    // (200_000), mirroring EVM `OnRamp._getReceipts` L1009/1055/1065
-    // (CCV gas → pool gas → executor gas). Without this, an auto-executed token
-    // transfer advertises and is priced for less gas than `release_or_mint`
-    // requires, stranding the destination call with an out-of-gas revert.
+    // (200_000), plus the receive gas limit — with empty `extra_args` on a
+    // message carrying data this resolves to the FeeQuoter's
+    // `default_tx_gas_limit` (200_000) instead of 0, mirroring EVM
+    // `OnRamp._getReceipts` L1009/1055/1065 (CCV gas → pool gas → executor gas
+    // → user gas). Without this, an auto-executed message advertises and is
+    // priced for less gas than the receiver call requires, stranding it.
     assert_eq!(
-        decoded.execution_gas_limit, 275_000,
-        "execution_gas_limit must include the pool dest_gas_overhead (75_000) + base_execution_gas_cost (200_000)"
+        decoded.execution_gas_limit, 475_000,
+        "execution_gas_limit must include pool dest_gas_overhead (75_000) + base_execution_gas_cost (200_000) + default_tx_gas_limit (200_000)"
     );
 
     let token_transfer = CcipTokenTransferV1::from_bytes(&env, &decoded.token_transfer)
@@ -5719,6 +5721,90 @@ fn test_ccip_send_rejects_wrong_length_dest_token_address() {
     // `lock_or_burn` returns a 32-byte padded dest token (≠ 20) ⇒ the send
     // reverts atomically before the message is emitted.
     let _ = lane.send();
+}
+
+// ============================================================
+// Empty extra args: default receive gas limit (EVM parity)
+// ============================================================
+
+/// EVM parity (FeeQuoter.sol:511-513 via OnRamp `resolveLegacyArgs`): a message
+/// carrying data and empty extra args must resolve its receive gas limit from
+/// the FeeQuoter's `default_tx_gas_limit` (200_000 in this lane) — not 0,
+/// which no destination could auto-execute.
+#[test]
+fn test_ccip_send_empty_extra_args_data_message_uses_default_gas_limit() {
+    let lane = setup_token_transfer_lane_with_pool(None);
+    let env = &lane.env;
+
+    let (_, encoded) = lane.send_with_extra_args(Bytes::new(env));
+    let decoded = CcipMessageV1::from_bytes(env, &encoded).expect("decode encoded message");
+    assert_eq!(
+        decoded.ccip_receive_gas_limit, 200_000,
+        "empty extra args on a data message must resolve to the FeeQuoter default_tx_gas_limit"
+    );
+}
+
+/// A token-only message (no data) with empty extra args keeps receive gas 0 —
+/// pure-token transfers invoke no receiver callback, so the default must not
+/// apply (deliberate divergence from EVM, which classifies empty-args sends as
+/// non-pure; Stellar has no legacy formats to fold in).
+#[test]
+fn test_ccip_send_empty_extra_args_token_only_keeps_zero_gas_limit() {
+    let lane = setup_token_transfer_lane_with_pool(None);
+    let env = &lane.env;
+
+    let mut token_amounts: Vec<TokenAmount> = Vec::new(env);
+    token_amounts.push_back(TokenAmount {
+        token: lane.transfer_token.clone(),
+        amount: 1_000_000,
+    });
+    let message = StellarToAnyMessage {
+        receiver: Bytes::from_array(env, &[0x33u8; 20]),
+        data: Bytes::new(env),
+        token_amounts,
+        fee_token: lane.fee_token.clone(),
+        extra_args: Bytes::new(env),
+    };
+    let required_fee = lane
+        .router_client
+        .get_fee(&lane.evm_chain_selector, &message);
+    lane.fee_token_sac.mint(&lane.sender, &(required_fee * 2));
+    lane.transfer_token_sac.mint(&lane.sender, &1_000_000);
+    lane.router_client
+        .ccip_send(&lane.sender, &lane.evm_chain_selector, &message);
+
+    let encoded = encoded_message_from_last_onramp_event(env, &lane.onramp_id);
+    let decoded = CcipMessageV1::from_bytes(env, &encoded).expect("decode encoded message");
+    assert_eq!(
+        decoded.ccip_receive_gas_limit, 0,
+        "token-only with empty extra args keeps gas 0 (no receiver callback)"
+    );
+}
+
+/// An explicit `gas_limit: 0` in V3 extra args on a data message is the
+/// sender's manual-execution choice and must never be overridden by the
+/// FeeQuoter default (EVM: explicit 0 in decoded args stays 0).
+#[test]
+fn test_ccip_send_explicit_zero_gas_limit_stands() {
+    let lane = setup_token_transfer_lane_with_pool(None);
+    let env = &lane.env;
+
+    let extra_args = GenericExtraArgsV3 {
+        gas_limit: 0,
+        block_confirmations: 0,
+        ccvs: Vec::new(env),
+        ccv_args: Vec::new(env),
+        executor: GenericExtraArgsV3::use_default_executor_address(env),
+        executor_args: Bytes::new(env),
+        token_receiver: Bytes::new(env),
+        token_args: Bytes::new(env),
+    };
+    let (_, encoded) = lane.send_with_extra_args(extra_args.to_xdr(env));
+    let decoded = CcipMessageV1::from_bytes(env, &encoded).expect("decode encoded message");
+    assert_eq!(
+        decoded.ccip_receive_gas_limit, 0,
+        "explicit gas_limit 0 in V3 args must stand (manual execution choice)"
+    );
 }
 
 // ============================================================
