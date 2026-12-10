@@ -2,6 +2,7 @@ package adapters
 
 import (
 	"context"
+	"math/big"
 	"testing"
 
 	"github.com/stellar/go-stellar-sdk/strkey"
@@ -62,6 +63,18 @@ func TestValidateGasPricesForLanes(t *testing.T) {
 		inv = stubDestGasPrice(t, inv, fq, 8, scval.U128{})
 		err := validateGasPricesForLanes(context.Background(), stellardeps.StellarDeps{Invoker: inv}, 42, fqBytes, remoteChainsForGasPrice(8))
 		require.ErrorContains(t, err, "no gas price for destination chain 8")
+	})
+
+	t.Run("unpriced remote with an input price passes", func(t *testing.T) {
+		t.Parallel()
+		inv := operationstest.NewRecordingInvoker()
+		inv = stubDestGasPrice(t, inv, fq, 8, scval.U128{})
+		priced := remoteChainsForGasPrice(8)
+		remote := priced[8]
+		remote.FeeQuoterDestChainConfig.USDPerUnitGas = big.NewInt(100_000_000_000_000)
+		priced[8] = remote
+		err := validateGasPricesForLanes(context.Background(), stellardeps.StellarDeps{Invoker: inv}, 42, fqBytes, priced)
+		require.NoError(t, err)
 	})
 
 	t.Run("read error propagates", func(t *testing.T) {

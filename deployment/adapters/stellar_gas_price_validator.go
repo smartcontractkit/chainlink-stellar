@@ -12,6 +12,7 @@ import (
 
 	fqbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/fee_quoter"
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
+	"github.com/smartcontractkit/chainlink-stellar/deployment/ccip/stellarutil"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/operations/stellardeps"
 )
 
@@ -27,9 +28,8 @@ var _ ccvadapters.GasPriceValidator = (*StellarChainFamilyAdapter)(nil)
 // time instead of at the first send; the deploy seeds one price per remote,
 // and the offchain price updater owns them afterwards.
 //
-// The lane input's USDPerUnitGas override is deliberately ignored, matching
-// the sequence: the stellar ConfigureChainForLanes never writes prices (the
-// updater owns them), so only the on-chain state can satisfy the check.
+// A zero on-chain price passes when the lane input carries a non-zero
+// USDPerUnitGas, because StellarConfigureChainForLanes seeds it from there.
 func (a *StellarChainFamilyAdapter) ValidateGasPricesForLanes(
 	e cldf.Environment,
 	chainSelector uint64,
@@ -57,6 +57,12 @@ func validateGasPricesForLanes(
 	}
 	client := fqbindings.NewFeeQuoterClient(deps.Invoker, fqStrkey)
 	for _, remote := range slices.Sorted(maps.Keys(remoteChains)) {
+		if inputPrice := remoteChains[remote].FeeQuoterDestChainConfig.USDPerUnitGas; inputPrice != nil && inputPrice.Sign() > 0 {
+			if _, err := stellarutil.U128FromBigInt(inputPrice); err != nil {
+				return fmt.Errorf("usdPerUnitGas for destination chain %d: %w", remote, err)
+			}
+			continue
+		}
 		price, err := client.GetDestChainGasPrice(ctx, remote)
 		if err != nil {
 			return fmt.Errorf(

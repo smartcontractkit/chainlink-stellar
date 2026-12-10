@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"sort"
 	"strings"
 
@@ -74,12 +75,16 @@ var ErrZeroAddressNotAllowed = errors.New("zero address not allowed")
 //     NoExecutionAddress parity.
 //   - FeeQuoter configs already enabled on chain are left alone unless the
 //     input's OverrideExistingConfig is set, protecting deploy-time pricing.
+//   - A remote's FeeQuoter gas price is written from the input's USDPerUnitGas
+//     only when the on-chain price is zero. A Stellar-only deploy seeds prices
+//     only for the remotes it knew, so a later remote starts at zero.
 //   - Source OnRamp entries that are empty or all-zero are rejected
 //     (ErrZeroAddressNotAllowed) instead of being written verbatim.
 //
 // Deliberately NOT done here:
-//   - FeeQuoter gas/token price updates (UpdatePrices): deploy seeds them and
-//     the offchain price updater owns them afterwards (Solana precedent).
+//   - Replacing a non-zero FeeQuoter gas price, or any token price: the
+//     offchain price updater owns them. EVM rewrites a differing gas price
+//     unless USDPerUnitGasDefaultOnly is set; Stellar always behaves as if set.
 //   - Changing an existing CommitteeVerifier remote chain config or resolver
 //     outbound route: applyCommitteeVerifierRemoteWiring only fills missing
 //     entries, so a value raised by hand survives a lane re-run.
@@ -110,13 +115,13 @@ var StellarConfigureChainForLanes = cldf_ops.NewSequence(
 		if err != nil {
 			return seq_core.OnChainOutput{}, fmt.Errorf("stellar deployer from chain: %w", err)
 		}
-		return runStellarConfigureChainForLanes(b, stellardeps.FromDeployer(dep), input)
+		return runStellarConfigureChainForLanes(b, stellardeps.FromDeployer(dep), dep.SignerAddress(), input)
 	},
 )
 
 // runStellarConfigureChainForLanes is the sequence body, extracted so tests
 // can drive it with a recording invoker instead of a live chain.
-func runStellarConfigureChainForLanes(b cldf_ops.Bundle, deps stellardeps.StellarDeps, input ccvadapters.ConfigureChainForLanesInput) (seq_core.OnChainOutput, error) {
+func runStellarConfigureChainForLanes(b cldf_ops.Bundle, deps stellardeps.StellarDeps, priceUpdater string, input ccvadapters.ConfigureChainForLanesInput) (seq_core.OnChainOutput, error) {
 	// Local contract IDs arrive as raw 32-byte contract IDs (the adapter's
 	// toStellarAddressBytes); the operations take strkey C… IDs. The OnRamp
 	// arrives in its 40-byte message wire form instead (adapter
@@ -175,6 +180,7 @@ func runStellarConfigureChainForLanes(b cldf_ops.Bundle, deps stellardeps.Stella
 	offRampArgs := make([]offrampbindings.SourceChainConfigArgs, 0, len(remoteSelectors))
 	onRampArgs := make([]onrampbindings.DestChainConfigArgs, 0, len(remoteSelectors))
 	fqArgs := make([]fqbindings.DestChainConfigArgs, 0, len(remoteSelectors))
+	gasPriceSeeds := make([]fqbindings.GasPriceUpdate, 0, len(remoteSelectors))
 	onRampAdds := make([]routerbindings.OnRampEntry, 0, len(remoteSelectors))
 	offRampAdds := make([]routerbindings.OffRampEntry, 0, len(remoteSelectors))
 	executorArgsByContract := make(map[string][]executorbindings.RemoteChainConfigArgs)
@@ -226,6 +232,11 @@ func runStellarConfigureChainForLanes(b cldf_ops.Bundle, deps stellardeps.Stella
 		// FeeQuoter dest chain config: when OverrideExistingConfig is false, an
 		// already-enabled config is left alone to protect deploy-time parameters.
 		fqArgs, err = maybeFeeQuoterDestChainConfigArg(b, deps, feeQuoterID, remoteSelector, remoteConfig, fqArgs)
+		if err != nil {
+			return seq_core.OnChainOutput{}, fmt.Errorf("remote chain %d: %w", remoteSelector, err)
+		}
+
+		gasPriceSeeds, err = maybeSeedGasPrice(b, deps, feeQuoterID, remoteSelector, remoteConfig.FeeQuoterDestChainConfig.USDPerUnitGas, gasPriceSeeds)
 		if err != nil {
 			return seq_core.OnChainOutput{}, fmt.Errorf("remote chain %d: %w", remoteSelector, err)
 		}
@@ -306,6 +317,16 @@ func runStellarConfigureChainForLanes(b cldf_ops.Bundle, deps stellardeps.Stella
 			Configs:    fqArgs,
 		}); err != nil {
 			return seq_core.OnChainOutput{}, fmt.Errorf("failed to apply dest chain configs to FeeQuoter(%s): %w", feeQuoterID, err)
+		}
+	}
+
+	if len(gasPriceSeeds) > 0 {
+		if _, err := execStellarCCIPOp(b, deps, fqops.UpdatePrices, fqops.UpdatePricesInput{
+			ContractID:   feeQuoterID,
+			Updater:      priceUpdater,
+			PriceUpdates: fqbindings.PriceUpdates{GasPriceUpdates: gasPriceSeeds},
+		}); err != nil {
+			return seq_core.OnChainOutput{}, fmt.Errorf("failed to seed gas prices on FeeQuoter(%s): %w", feeQuoterID, err)
 		}
 	}
 
@@ -808,11 +829,38 @@ func maybeFeeQuoterDestChainConfigArg(
 	}), nil
 }
 
+// maybeSeedGasPrice appends the lane input's gas price for remoteSelector only
+// when the FeeQuoter has none. A non-zero on-chain price is never replaced: the
+// offchain price updater owns it.
+func maybeSeedGasPrice(
+	b cldf_ops.Bundle,
+	deps stellardeps.StellarDeps,
+	feeQuoterID string,
+	remoteSelector uint64,
+	usdPerUnitGas *big.Int,
+	seeds []fqbindings.GasPriceUpdate,
+) ([]fqbindings.GasPriceUpdate, error) {
+	if usdPerUnitGas == nil || usdPerUnitGas.Sign() <= 0 {
+		return seeds, nil
+	}
+	price, err := stellarutil.U128FromBigInt(usdPerUnitGas)
+	if err != nil {
+		return nil, fmt.Errorf("usdPerUnitGas: %w", err)
+	}
+	current, err := fqbindings.NewFeeQuoterClient(deps.Invoker, feeQuoterID).GetDestChainGasPrice(b.GetContext(), remoteSelector)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get gas price for remote chain selector %d from FeeQuoter(%s): %w", remoteSelector, feeQuoterID, err)
+	}
+	if current != nil && current.Value != (scval.U128{}) {
+		return seeds, nil
+	}
+	return append(seeds, fqbindings.GasPriceUpdate{DestChainSelector: remoteSelector, UsdPerUnitGas: price}), nil
+}
+
 // fillFeeQuoterOverridesFromCurrent fills nil override fields from the current
 // on-chain values so a partial update never zeroes an unset field.
 // ChainFamilySelector has no Soroban FeeQuoter binding field, and
-// USDPerUnitGas is deliberately unmapped (prices are owned by the offchain
-// updater; see the sequence doc comment).
+// USDPerUnitGas is seeded separately by maybeSeedGasPrice.
 func fillFeeQuoterOverridesFromCurrent(
 	desired ccvadapters.FeeQuoterDestChainConfigOverrides,
 	cur fqbindings.DestChainConfig,
