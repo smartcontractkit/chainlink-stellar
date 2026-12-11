@@ -208,10 +208,11 @@ ETH back to the treasury after the test (`sweepEphemeralETH`, registered via
 Sepolia sender funded by the zero-privilege ETH treasury (secret
 `STAGING_EVM_TREASURY_PRIVATE_KEY`), whose leftover ETH sweeps back after
 every test — the treasury's net consumption is only the ephemeral senders'
-gas. `TestStagingEVMToStellarTokenTransfer` skips in ephemeral mode: the
-Sepolia `stgBnM` token has no faucet and cannot be pre-funded for a generated
-key, so it needs a non-ephemeral run with a persistent EVM sender that
-already holds the token (see Prerequisites #3).
+gas. `TestStagingEVMToStellarTokenTransfer` funds its ephemeral EVM sender
+over the lane itself when the token has no faucet: the test drips `stgBnM` on
+Stellar, sends it to the ephemeral EVM sender's address, then sends those
+tokens back to Stellar (see `bootstrapEVMTokenViaLane` in helpers_test.go) —
+so CI also covers the Stellar→EVM token leg on that pair.
 
 Ephemeral-mode env vars (see `staging.env.example`): `STAGING_EPHEMERAL` and
 `STAGING_FEE_TOKEN_FUND_WHOLE` (default 10 whole fee tokens) are all the
@@ -220,10 +221,11 @@ for environments whose fee token is not the devenv FEE SAC (a treasury key
 holding that token), and `STAGING_EVM_TREASURY_PRIVATE_KEY` /
 `STAGING_EVM_FUND_ETH` (default 0.1 ETH) apply to the EVM direction.
 
-Known limitation: `TestStagingEVMToStellarTokenTransfer` **skips** in ephemeral
-mode — the Sepolia `stgBnM` token has no faucet and cannot be pre-funded for a
-generated key, so that test needs a non-ephemeral run with a persistent EVM
-sender that already holds the token (see Prerequisites #3).
+Note: `TestStagingEVMToStellarTokenTransfer` runs in ephemeral mode too — when
+the token has no faucet, its ephemeral EVM sender is funded over the lane
+(Stellar drip → Stellar→EVM send to the sender, then the tokens go back in the
+test's own EVM→Stellar send). A non-ephemeral run with a persistent funded
+sender remains the cheaper path when one is available.
 
 ## Fast transfer finality (EVM → Stellar)
 
