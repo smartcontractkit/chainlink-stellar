@@ -570,6 +570,18 @@ func (d *Deployer) SimulateContract(ctx context.Context, contractID string, func
 	// If the simulation indicates expired persistent ledger entries, restore
 	// them first, then re-simulate so the read returns fresh data. The restore
 	// is a write, so it takes the same submission lock as every other write.
+	// A read-only simulation pays nothing for entries the invocation would
+	// restore itself; only a RestorePreamble costs the signer, so only it is
+	// screened.
+	if policy, ok := RestorePolicyFromContext(ctx); ok && simResult.RestorePreamble != nil {
+		keys, err := archivedKeys(protocolrpc.SimulateTransactionResponse{RestorePreamble: simResult.RestorePreamble})
+		if err != nil {
+			return nil, fmt.Errorf("restore policy: %w", err)
+		}
+		if err := d.screenArchivedKeys(ctx, policy, keys); err != nil {
+			return nil, err
+		}
+	}
 	if d.autoRestore && simResult.RestorePreamble != nil {
 		d.submitMu.Lock()
 		defer d.submitMu.Unlock()
@@ -809,10 +821,37 @@ func (d *Deployer) buildSimulateAndSubmitOnce(ctx context.Context, sourceAccount
 		return nil, "", fmt.Errorf("simulation error: %s (events: %v)", simResult.Error, simResult.EventsXDR)
 	}
 
-	// If the simulation indicates expired persistent ledger entries, restore
-	// them first, then rebuild and re-simulate the original transaction.
-	if d.autoRestore && simResult.RestorePreamble != nil {
-		if err := d.restoreFootprint(ctx, *simResult.RestorePreamble); err != nil {
+	// Restoration is paid by the signer whoever owns the entries. Under a
+	// RestorePolicy every archived entry — a RestorePreamble or entries the
+	// invocation would restore itself — is screened, and the permitted ones
+	// are restored up front so the invocation carries no restoration cost.
+	// Without a policy only a RestorePreamble is acted on.
+	var restore *protocolrpc.RestorePreamble
+	policy, hasPolicy := RestorePolicyFromContext(ctx)
+	if hasPolicy {
+		keys, err := archivedKeys(simResult)
+		if err != nil {
+			return nil, "", fmt.Errorf("restore policy: %w", err)
+		}
+		if len(keys) > 0 {
+			if err := d.screenArchivedKeys(ctx, policy, keys); err != nil {
+				return nil, "", err
+			}
+			if d.autoRestore {
+				preamble, err := d.simulateRestore(ctx, keys)
+				if err != nil {
+					return nil, "", fmt.Errorf("failed to restore expired ledger entries: %w", err)
+				}
+				restore = &preamble
+			}
+		}
+	} else if d.autoRestore && simResult.RestorePreamble != nil {
+		restore = simResult.RestorePreamble
+	}
+
+	// Restore first, then rebuild and re-simulate the original transaction.
+	if restore != nil {
+		if err := d.restoreFootprint(ctx, *restore); err != nil {
 			return nil, "", fmt.Errorf("failed to restore expired ledger entries: %w", err)
 		}
 
@@ -858,6 +897,15 @@ func (d *Deployer) buildSimulateAndSubmitOnce(ctx context.Context, sourceAccount
 			// RestorePreamble; a second one means an RPC inconsistency — fail
 			// so the caller retries from a clean state.
 			return nil, "", fmt.Errorf("simulation after restore still requires another restore: unexpected second RestorePreamble")
+		}
+		if hasPolicy {
+			keys, err := archivedKeys(simResult)
+			if err != nil {
+				return nil, "", fmt.Errorf("restore policy: %w", err)
+			}
+			if len(keys) > 0 {
+				return nil, "", fmt.Errorf("simulation after restore still reports %d archived entries", len(keys))
+			}
 		}
 	}
 
@@ -1189,9 +1237,32 @@ func (d *Deployer) resourceFeeBump(minResourceFee int64) int64 {
 	return bump
 }
 
+// ErrResourceFeeCapExceeded marks a transaction refused before signing
+// because its declared resource fee is above the WithMaxResourceFee cap.
+// Nothing was submitted; *ResourceFeeCapExceededError carries the details.
+var ErrResourceFeeCapExceeded = errors.New("resource fee cap exceeded")
+
+// ResourceFeeCapExceededError is returned when a transaction's final declared
+// resource fee (including bumps and retry scaling) is above the configured
+// cap. It matches ErrResourceFeeCapExceeded via errors.Is.
+type ResourceFeeCapExceededError struct {
+	// Fee is the resource fee the transaction would have declared, in stroops.
+	Fee int64
+	// Cap is the configured maximum, in stroops.
+	Cap int64
+}
+
+func (e *ResourceFeeCapExceededError) Error() string {
+	return fmt.Sprintf("resource fee %d stroops exceeds configured cap %d stroops", e.Fee, e.Cap)
+}
+
+func (e *ResourceFeeCapExceededError) Unwrap() error { return ErrResourceFeeCapExceeded }
+
+// checkResourceFee enforces the WithMaxResourceFee cap on the final declared
+// resource fee, before the transaction is signed.
 func (d *Deployer) checkResourceFee(fee xdr.Int64) error {
 	if d.maxResourceFee > 0 && int64(fee) > d.maxResourceFee {
-		return fmt.Errorf("resource fee %d stroops exceeds configured cap %d stroops", int64(fee), d.maxResourceFee)
+		return &ResourceFeeCapExceededError{Fee: int64(fee), Cap: d.maxResourceFee}
 	}
 	return nil
 }

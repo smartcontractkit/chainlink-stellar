@@ -96,11 +96,12 @@ func buildStellarDestConfigs(
 	// Seed from Stellar TOML transmitter_configs / destination_reader_configs.
 	for sel, tc := range stellarFileCfg.TransmitterConfigs {
 		out[sel] = destinationConfig{
-			offRampContractID:   tc.OffRampContractID,
-			rmnRemoteContractID: tc.RMNRemoteAddress,
-			stateChangedTopic:   tc.CCIPStateChangedTopic,
-			keyName:             common.StellarTransmitterKeyName,
-			maxResourceFee:      tc.MaxResourceFee,
+			offRampContractID:       tc.OffRampContractID,
+			rmnRemoteContractID:     tc.RMNRemoteAddress,
+			stateChangedTopic:       tc.CCIPStateChangedTopic,
+			keyName:                 common.StellarTransmitterKeyName,
+			maxResourceFee:          tc.MaxResourceFee,
+			trustedRestoreContracts: tc.TrustedRestoreContracts,
 		}
 	}
 	for sel, drCfg := range stellarFileCfg.DestinationReaderConfigs {

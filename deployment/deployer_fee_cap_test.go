@@ -2,6 +2,7 @@ package deployment
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -78,6 +79,7 @@ func TestAssembleTransaction_ResourceFeeCap(t *testing.T) {
 			}, time.Now().Add(time.Minute), tc.attempt, tc.budgetExceeded)
 			if tc.wantErr {
 				require.ErrorContains(t, err, "exceeds configured cap")
+				require.ErrorIs(t, err, ErrResourceFeeCapExceeded)
 				return
 			}
 			require.NoError(t, err)
@@ -125,9 +127,45 @@ func TestRestoreFootprint_ResourceFeeCap(t *testing.T) {
 			})
 			if tc.wantErr {
 				require.ErrorContains(t, err, "exceeds configured cap")
+				require.ErrorIs(t, err, ErrResourceFeeCapExceeded)
 				return
 			}
 			require.NoError(t, err)
 		})
 	}
+}
+
+// A capped fee must stop the invocation before anything is signed or
+// submitted, and must not be retried.
+func TestBuildAndSubmitTransaction_ResourceFeeCapRejects(t *testing.T) {
+	var simCount, sendCount atomic.Int32
+	mock := &mockRPC{
+		SimulateTransactionFn: func(context.Context, protocolrpc.SimulateTransactionRequest) (protocolrpc.SimulateTransactionResponse, error) {
+			simCount.Add(1)
+			// Real simulations echo MinResourceFee in the transaction data.
+			dataXDR, err := xdr.MarshalBase64(xdr.SorobanTransactionData{ResourceFee: 1_000_000})
+			require.NoError(t, err)
+			return protocolrpc.SimulateTransactionResponse{
+				TransactionDataXDR: dataXDR,
+				MinResourceFee:     1_000_000,
+			}, nil
+		},
+		SendTransactionFn: func(context.Context, protocolrpc.SendTransactionRequest) (protocolrpc.SendTransactionResponse, error) {
+			sendCount.Add(1)
+			return protocolrpc.SendTransactionResponse{Status: "PENDING", Hash: "h"}, nil
+		},
+	}
+	d := newTestDeployer(t, mock)
+	WithMaxResourceFee(500_000)(d)
+	src, err := d.getSourceAccount(context.Background())
+	require.NoError(t, err)
+
+	_, _, err = d.buildAndSubmitTransaction(context.Background(), src, testInvokeOp(d.signer.Address()))
+
+	var capErr *ResourceFeeCapExceededError
+	require.ErrorAs(t, err, &capErr)
+	require.EqualValues(t, 500_000, capErr.Cap)
+	require.Greater(t, capErr.Fee, capErr.Cap)
+	require.EqualValues(t, 1, simCount.Load(), "rejection is terminal, not retried")
+	require.EqualValues(t, 0, sendCount.Load(), "nothing may be submitted")
 }
