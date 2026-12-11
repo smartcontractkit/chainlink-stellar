@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -550,6 +551,68 @@ func TestFetchMessageSentEvents(t *testing.T) {
 		require.Error(t, err)
 		_, err = reader.FetchMessageSentEvents(context.Background(), 1, 1<<33)
 		require.Error(t, err)
+	})
+}
+
+func TestFetchBelowRetentionWindow(t *testing.T) {
+	t.Run("checkpoint below the oldest retained ledger reports a distinct unhealthy state", func(t *testing.T) {
+		// The node's retention window has moved past the checkpoint: getEvents
+		// rejects the start ledger, and every retry fails the same way.
+		reader, _ := newFakeSourceReader(t, 2000, 2100)
+
+		_, err := reader.FetchMessageSentEvents(context.Background(), 1000, 1099)
+		require.ErrorContains(t, err, "below the RPC's oldest retained ledger 2000")
+		require.ErrorContains(t, err, "admin rebuild")
+
+		healthy := reader.Healthy()
+		require.ErrorContains(t, healthy, "oldest retained ledger 2000")
+	})
+
+	t.Run("a fetch error inside the window stays transient and healthy", func(t *testing.T) {
+		reader, f := newFakeSourceReader(t, 10, 2000)
+		f.Override = func(n int, _ protocolrpc.GetEventsRequest) (protocolrpc.GetEventsResponse, error, bool) {
+			return protocolrpc.GetEventsResponse{}, errors.New("rpc timeout"), true
+		}
+
+		_, err := reader.FetchMessageSentEvents(context.Background(), 1000, 1099)
+		require.ErrorContains(t, err, "failed to fetch CCIPMessageSent events")
+		require.NotContains(t, err.Error(), "oldest retained ledger")
+		require.NoError(t, reader.Healthy())
+	})
+
+	t.Run("an in-window fetch does not clear a stalled checkpoint's latch", func(t *testing.T) {
+		// Regression: the recovery path fetches bounded in-window ranges through
+		// this same reader while the main loop keeps failing from a checkpoint
+		// below the floor; those successes must not mask the stall.
+		reader, f := newFakeSourceReader(t, 2000, 2100)
+		f.Add(makeMessageSentEventInfo(t, 2050, 1, "tx"))
+
+		_, err := reader.FetchMessageSentEvents(context.Background(), 1000, 1099)
+		require.ErrorContains(t, err, "below the RPC's oldest retained ledger")
+
+		events, err := reader.FetchMessageSentEvents(context.Background(), 2050, 2100)
+		require.NoError(t, err)
+		assert.Equal(t, []protocol.SequenceNumber{1}, seqNums(events))
+		require.ErrorContains(t, reader.Healthy(), "oldest retained ledger 2000",
+			"an in-window fetch from another origin must not clear the stall")
+	})
+
+	t.Run("the latch decays after the TTL without a re-classification", func(t *testing.T) {
+		// Any recovery (admin rebuild, or a wrong classification that stops
+		// recurring) stops re-arming the latch; it must not hold Healthy forever.
+		// The deadline is stamped at classification time, so shorten the TTL
+		// before the fetch that arms it.
+		reader, _ := newFakeSourceReader(t, 2000, 2100)
+		orig := stallTTL
+		stallTTL = 100 * time.Millisecond
+		defer func() { stallTTL = orig }()
+
+		_, err := reader.FetchMessageSentEvents(context.Background(), 1000, 1099)
+		require.ErrorContains(t, err, "below the RPC's oldest retained ledger")
+		require.Error(t, reader.Healthy())
+
+		time.Sleep(150 * time.Millisecond)
+		require.NoError(t, reader.Healthy(), "a latch past its TTL with no re-classification must expire")
 	})
 }
 

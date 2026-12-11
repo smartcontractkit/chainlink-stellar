@@ -40,6 +40,7 @@ type RPCClient interface {
 	GetLedgers(ctx context.Context, req protocolrpc.GetLedgersRequest) (protocolrpc.GetLedgersResponse, error)
 	GetLatestLedger(ctx context.Context) (protocolrpc.GetLatestLedgerResponse, error)
 	GetFeeStats(ctx context.Context) (protocolrpc.GetFeeStatsResponse, error)
+	GetHealth(ctx context.Context) (protocolrpc.GetHealthResponse, error)
 }
 
 // Chain is the Stellar chain service interface.
