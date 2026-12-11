@@ -37,10 +37,12 @@ var _ chainaccess.SourceHealthReporter = (*SourceReader)(nil)
 // Healthy implements chainaccess.SourceHealthReporter. A checkpoint below the
 // RPC's oldest retained ledger is permanent without operator action: messages
 // that left the window cannot be re-read, so recovery needs the admin rebuild
-// op — auto-clamping would silently attest an incomplete range.
+// op — auto-clamping would silently attest an incomplete range. The latch
+// decays after stallTTL without a re-classification, so a rebuilt checkpoint
+// does not hold the reader unhealthy forever.
 func (s *SourceReader) Healthy() error {
-	if floor := s.retentionFloor.Load(); floor != 0 {
-		return fmt.Errorf("source reader checkpoint is below the RPC's oldest retained ledger %d; recover via the verifier admin rebuild op, and size the RPC history-retention window to the verifier's maximum downtime", floor)
+	if u := s.stallUntil.Load(); u != 0 && time.Now().UnixNano() < u {
+		return fmt.Errorf("source reader checkpoint is below the RPC's oldest retained ledger %d; recover via the verifier admin rebuild op, and size the RPC history-retention window to the verifier's maximum downtime", s.stallFloor.Load())
 	}
 	return nil
 }
@@ -84,10 +86,19 @@ type SourceReader struct {
 	// latestSeen is the highest ledger reported as latest by any RPC call, so
 	// a toBlock=0 fetch never scans short of a ledger the caller already saw.
 	latestSeen atomic.Uint32
-	// retentionFloor is the RPC's oldest retained ledger when the checkpoint
-	// has fallen below it (0 otherwise); Healthy reports it distinctly.
-	retentionFloor atomic.Uint32
+	// stallFloor/stallUntil latch a below-retention classification. Set only
+	// when a fetch classifies below the node's oldest retained ledger and
+	// decayed via stallTTL: a live stall re-arms every poll cycle, and only
+	// recovery (classification stops happening) lets it lapse. Unrelated
+	// in-window fetches (e.g. the recovery path's ranges) never touch it.
+	stallFloor atomic.Uint32
+	stallUntil atomic.Int64
 }
+
+// stallTTL is how long a below-retention classification outlives its last
+// occurrence. Well above the verifier's poll interval, so a live stall never
+// lapses. Package var for tests.
+var stallTTL = 10 * time.Minute
 
 // NewSourceReaderWithClient constructs a Stellar source reader with a RPC client.
 func NewSourceReaderWithClient(
@@ -169,15 +180,17 @@ func (s *SourceReader) FetchMessageSentEvents(ctx context.Context, fromBlock, to
 	res, err := eventsfetcher.FetchRange(ctx, s.client, []protocolrpc.EventFilter{filter}, fromLedger, toLedger, eventsfetcher.Options{})
 	if err != nil {
 		// A checkpoint below the node's retention floor fails every fetch the
-		// same way; classify it so Healthy can report it as a permanent stall
-		// rather than a transient poll error.
+		// same way; latch the condition so Healthy can report it as a permanent
+		// stall rather than a transient poll error. The latch only decays
+		// (stallTTL) — successful fetches never clear it, so in-window ranges
+		// fetched by the recovery path cannot mask a stalled checkpoint.
 		if h, herr := s.client.GetHealth(ctx); herr == nil && fromLedger < h.OldestLedger {
-			s.retentionFloor.Store(h.OldestLedger)
+			s.stallFloor.Store(h.OldestLedger)
+			s.stallUntil.Store(time.Now().Add(stallTTL).UnixNano())
 			return nil, fmt.Errorf("checkpoint ledger %d is below the RPC's oldest retained ledger %d (history-retention window exhausted; admin rebuild required): %w", fromLedger, h.OldestLedger, err)
 		}
 		return nil, fmt.Errorf("failed to fetch CCIPMessageSent events: %w", err)
 	}
-	s.retentionFloor.Store(0)
 
 	results := make([]protocol.MessageSentEvent, 0, len(res.Events))
 	for _, e := range res.Events {
