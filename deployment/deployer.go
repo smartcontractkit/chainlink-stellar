@@ -202,8 +202,6 @@ type Deployer struct {
 	// is provably unconsumed). Read-only paths (simulations, ledger reads)
 	// do not take it.
 	submitMu sync.Mutex
-	// accountSequence tracks the current on-chain sequence number.
-	accountSequence int64
 	// autoRestore controls automatic RestoreFootprint handling for expired
 	// persistent ledger entries. True by default.
 	autoRestore bool
@@ -235,7 +233,6 @@ func NewDeployerWithSigner(rpcClient *rpcclient.Client, networkPassphrase string
 		rpcClient:         rpcClient,
 		networkPassphrase: networkPassphrase,
 		signer:            signer,
-		accountSequence:   -1,
 		autoRestore:       true,
 		feeBumpFactor:     1.25,
 		txnTimeBound:      defaultTxnTimeBound,
@@ -653,10 +650,11 @@ func (d *Deployer) SimulateContract(ctx context.Context, contractID string, func
 	return &scVal, nil
 }
 
-// getSourceAccount fetches the current account sequence from the network.
-// Write paths must hold submitMu before calling it: the read is only safe
-// against same-process collisions when no sibling transaction is between
-// its own fetch and confirmation.
+// getSourceAccount fetches the current account sequence from the network and
+// returns it without storing any shared state, so unlocked read-only callers
+// (simulations) cannot race a locked writer. Write paths must still hold
+// submitMu: a stale sequence is only safe when no sibling transaction is
+// between its own fetch and confirmation.
 func (d *Deployer) getSourceAccount(ctx context.Context) (*txnbuild.SimpleAccount, error) {
 	accountKey := xdr.LedgerKey{
 		Type: xdr.LedgerEntryTypeAccount,
@@ -695,25 +693,20 @@ func (d *Deployer) getSourceAccount(ctx context.Context) (*txnbuild.SimpleAccoun
 		return nil, fmt.Errorf("failed to get ledger entries after %d attempts: %w", maxAttempts, lastErr)
 	}
 
-	if len(resp.Entries) == 0 {
-		d.accountSequence = 0
-	} else {
-		entryXDR, ok := getLedgerEntryXDR(resp.Entries[0])
-		if !ok || entryXDR == "" {
-			d.accountSequence = 0
-		} else {
+	var seq int64
+	if len(resp.Entries) > 0 {
+		if entryXDR, ok := getLedgerEntryXDR(resp.Entries[0]); ok && entryXDR != "" {
 			var entry xdr.LedgerEntryData
 			if err := xdr.SafeUnmarshalBase64(entryXDR, &entry); err != nil {
 				return nil, fmt.Errorf("failed to unmarshal account entry: %w", err)
 			}
-			account := entry.MustAccount()
-			d.accountSequence = int64(account.SeqNum)
+			seq = int64(entry.MustAccount().SeqNum)
 		}
 	}
 
 	return &txnbuild.SimpleAccount{
 		AccountID: d.signer.Address(),
-		Sequence:  d.accountSequence,
+		Sequence:  seq,
 	}, nil
 }
 
