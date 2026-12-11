@@ -288,6 +288,7 @@ dependencies = [
  "common-error",
  "common-guard",
  "common-helpers",
+ "common-interfaces",
  "common-signature",
  "k256",
  "rmn_proxy",
