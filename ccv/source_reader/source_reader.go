@@ -30,6 +30,21 @@ const minStellarLedger = uint32(7)
 // Compile-time check to ensure we satisfy the chainaccess.SourceReader interface.
 var _ chainaccess.SourceReader = (*SourceReader)(nil)
 
+// Compile-time check to ensure we satisfy the chainaccess.SourceHealthReporter
+// interface, so the verifier's readiness reports the reader's own health.
+var _ chainaccess.SourceHealthReporter = (*SourceReader)(nil)
+
+// Healthy implements chainaccess.SourceHealthReporter. A checkpoint below the
+// RPC's oldest retained ledger is permanent without operator action: messages
+// that left the window cannot be re-read, so recovery needs the admin rebuild
+// op — auto-clamping would silently attest an incomplete range.
+func (s *SourceReader) Healthy() error {
+	if floor := s.retentionFloor.Load(); floor != 0 {
+		return fmt.Errorf("source reader checkpoint is below the RPC's oldest retained ledger %d; recover via the verifier admin rebuild op, and size the RPC history-retention window to the verifier's maximum downtime", floor)
+	}
+	return nil
+}
+
 // RPCClient defines the interface for Stellar RPC client methods used by SourceReader.
 // This interface allows for mocking in unit tests.
 type RPCClient interface {
@@ -39,6 +54,8 @@ type RPCClient interface {
 	GetLedgers(ctx context.Context, req protocolrpc.GetLedgersRequest) (protocolrpc.GetLedgersResponse, error)
 	// GetEvents returns contract events matching the specified filters.
 	GetEvents(ctx context.Context, req protocolrpc.GetEventsRequest) (protocolrpc.GetEventsResponse, error)
+	// GetHealth returns the node's ledger retention window.
+	GetHealth(ctx context.Context) (protocolrpc.GetHealthResponse, error)
 }
 
 // Compile-time check to ensure rpcclient.Client satisfies our interface.
@@ -67,6 +84,9 @@ type SourceReader struct {
 	// latestSeen is the highest ledger reported as latest by any RPC call, so
 	// a toBlock=0 fetch never scans short of a ledger the caller already saw.
 	latestSeen atomic.Uint32
+	// retentionFloor is the RPC's oldest retained ledger when the checkpoint
+	// has fallen below it (0 otherwise); Healthy reports it distinctly.
+	retentionFloor atomic.Uint32
 }
 
 // NewSourceReaderWithClient constructs a Stellar source reader with a RPC client.
@@ -148,8 +168,16 @@ func (s *SourceReader) FetchMessageSentEvents(ctx context.Context, fromBlock, to
 	}
 	res, err := eventsfetcher.FetchRange(ctx, s.client, []protocolrpc.EventFilter{filter}, fromLedger, toLedger, eventsfetcher.Options{})
 	if err != nil {
+		// A checkpoint below the node's retention floor fails every fetch the
+		// same way; classify it so Healthy can report it as a permanent stall
+		// rather than a transient poll error.
+		if h, herr := s.client.GetHealth(ctx); herr == nil && fromLedger < h.OldestLedger {
+			s.retentionFloor.Store(h.OldestLedger)
+			return nil, fmt.Errorf("checkpoint ledger %d is below the RPC's oldest retained ledger %d (history-retention window exhausted; admin rebuild required): %w", fromLedger, h.OldestLedger, err)
+		}
 		return nil, fmt.Errorf("failed to fetch CCIPMessageSent events: %w", err)
 	}
+	s.retentionFloor.Store(0)
 
 	results := make([]protocol.MessageSentEvent, 0, len(res.Events))
 	for _, e := range res.Events {

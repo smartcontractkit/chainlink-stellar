@@ -553,6 +553,49 @@ func TestFetchMessageSentEvents(t *testing.T) {
 	})
 }
 
+func TestFetchBelowRetentionWindow(t *testing.T) {
+	t.Run("checkpoint below the oldest retained ledger reports a distinct unhealthy state", func(t *testing.T) {
+		// The node's retention window has moved past the checkpoint: getEvents
+		// rejects the start ledger, and every retry fails the same way.
+		reader, _ := newFakeSourceReader(t, 2000, 2100)
+
+		_, err := reader.FetchMessageSentEvents(context.Background(), 1000, 1099)
+		require.ErrorContains(t, err, "below the RPC's oldest retained ledger 2000")
+		require.ErrorContains(t, err, "admin rebuild")
+
+		healthy := reader.Healthy()
+		require.ErrorContains(t, healthy, "oldest retained ledger 2000")
+	})
+
+	t.Run("a fetch error inside the window stays transient and healthy", func(t *testing.T) {
+		reader, f := newFakeSourceReader(t, 10, 2000)
+		f.Override = func(n int, _ protocolrpc.GetEventsRequest) (protocolrpc.GetEventsResponse, error, bool) {
+			return protocolrpc.GetEventsResponse{}, errors.New("rpc timeout"), true
+		}
+
+		_, err := reader.FetchMessageSentEvents(context.Background(), 1000, 1099)
+		require.ErrorContains(t, err, "failed to fetch CCIPMessageSent events")
+		require.NotContains(t, err.Error(), "oldest retained ledger")
+		require.NoError(t, reader.Healthy())
+	})
+
+	t.Run("a successful fetch after recovery clears the unhealthy state", func(t *testing.T) {
+		reader, f := newFakeSourceReader(t, 2000, 2100)
+		f.Add(makeMessageSentEventInfo(t, 2050, 1, "tx"))
+
+		_, err := reader.FetchMessageSentEvents(context.Background(), 1000, 1099)
+		require.ErrorContains(t, err, "below the RPC's oldest retained ledger")
+		require.Error(t, reader.Healthy())
+
+		// The admin rebuild rewinds the checkpoint inside the window; the next
+		// fetch succeeds and the reader reports healthy again.
+		events, err := reader.FetchMessageSentEvents(context.Background(), 2050, 2100)
+		require.NoError(t, err)
+		assert.Equal(t, []protocol.SequenceNumber{1}, seqNums(events))
+		require.NoError(t, reader.Healthy())
+	})
+}
+
 func TestLatestAndFinalizedBlockRaisesHighWaterMark(t *testing.T) {
 	lggr := zerolog.Nop()
 	mockClient := mocks.NewMockRPCClient(t)
