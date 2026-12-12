@@ -981,8 +981,29 @@ func (e *evmToStellarEnv) sendAndConfirm(t *testing.T, ctx context.Context, msg 
 	if e.nativeFee() {
 		opts.Value = fee
 	}
-	tx, err := e.router.CcipSend(opts, e.cfg.StellarChainSelector, msg)
-	require.NoError(t, err, "EVM Router.ccipSend")
+	// The public Sepolia gateway's replicas serve inconsistent latest-state
+	// (see balances): a ccipSend estimated against a replica that has not
+	// replayed the approve block yet fails with "ERC20: insufficient
+	// allowance" although the approve is mined (observed: estimation ran the
+	// same second as the approve receipt). Nothing is broadcast on an
+	// estimation failure, so retrying is nonce-safe.
+	var tx *types.Transaction
+	for attempt := 0; ; attempt++ {
+		tx, err = e.router.CcipSend(opts, e.cfg.StellarChainSelector, msg)
+		if err == nil {
+			break
+		}
+		if attempt < 4 && strings.Contains(err.Error(), "insufficient allowance") {
+			e.l.Warn().Err(err).Int("attempt", attempt+1).Msg("ccipSend estimation saw a stale allowance; retrying")
+			select {
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(3 * time.Second):
+			}
+			continue
+		}
+		require.NoError(t, err, "EVM Router.ccipSend")
+	}
 	receipt := e.waitMined(t, ctx, tx, "ccipSend")
 
 	var event *evmonramp.OnRampCCIPMessageSent
