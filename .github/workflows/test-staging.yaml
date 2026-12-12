@@ -24,9 +24,7 @@ name: Staging Tests (testnet)
 # PR branch too) to validate a specific change against staging; the nightly
 # schedule acts as a canary for drift between the deployed environment and
 # the current bindings (e.g. Router ABI changes → MismatchingParameterLen,
-# the STAGING_ROUTER_LEGACY_FEE_ARG situation). EXCEPTION: TEMPORARY push and
-# pull_request triggers exist while the Option B strkey migration is validated
-# — remove them once the direction is confirmed green (see the `on:` block).
+# the STAGING_ROUTER_LEGACY_FEE_ARG situation).
 #
 # One-time setup:
 #   1. Secret (environment `staging`, restricted to main + reviewers — the
@@ -44,19 +42,6 @@ name: Staging Tests (testnet)
 #      override with a provider URL (Alchemy/Infura free tier).
 
 on:
-  # TEMPORARY (remove these triggers before merging the PR): every-commit and
-  # every-PR runs while the Option B strkey migration is verified against the
-  # upgraded staging environment. Real testnet fees per commit; the concurrency
-  # group below serializes runs and never cancels mid-run. Both REQUIRE the
-  # `staging` environment's deployment-branch policy to allow the branch (or
-  # temporarily "All branches"), else the treasury secret is withheld and every
-  # EVM→Stellar test fails at funding. Fork PRs never see the secret either —
-  # these triggers are only meaningful for same-repo branches. A push to an
-  # open PR's branch fires both triggers; the second run just queues.
-  push:
-    branches: [staging-per-commit-check]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
     inputs:
       legacy_fee_arg:
