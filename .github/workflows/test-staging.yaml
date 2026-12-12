@@ -14,8 +14,9 @@ name: Staging Tests (testnet)
 # (secret STAGING_EVM_TREASURY_PRIVATE_KEY — holds testnet ETH only, nothing
 # else), and its leftover ETH sweeps back to the treasury after every test
 # (tests/staging sweepEphemeralETH). TestStagingEVMToStellarTokenTransfer
-# skips in ephemeral mode: the Sepolia stgBnM token has no faucet, so it needs
-# a non-ephemeral run with a pre-funded persistent EVM sender (README).
+# funds its ephemeral EVM sender over the lane when stgBnM has no faucet:
+# drip on Stellar, Stellar→EVM send to the sender, then those tokens go back
+# to Stellar in the test's own send (bootstrapEVMTokenViaLane).
 #
 # NOT PR-triggered on purpose: real testnet fees per run, a shared deployed
 # environment (exact receiver-balance assertions, a global OnRamp message
