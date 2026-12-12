@@ -1,0 +1,105 @@
+package contracttransmitter
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/stellar/go-stellar-sdk/strkey"
+
+	offrampbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/offramp"
+)
+
+// MaxUntrustedRestoreFee is the highest fee, in stroops, the transmitter pays
+// to restore archived entries owned by contracts outside the trusted CCIP set.
+// Receivers (and anything they call) are chosen by the message sender, so any
+// such restore is refused and the message is left for manual execution rather
+// than charged to the transmitter account.
+const MaxUntrustedRestoreFee int64 = 0
+
+// sourceChainTrustTTL bounds how long a lane's Router/CCV set is reused before
+// it is re-read from the OffRamp, so lane reconfiguration is picked up.
+const sourceChainTrustTTL = 5 * time.Minute
+
+// Option configures optional ContractTransmitter behaviour.
+type Option func(*ContractTransmitter) error
+
+// WithTrustedRestoreContracts adds contracts (strkey C...) whose archived
+// entries the transmitter restores as an operating cost, on top of the set it
+// derives from the OffRamp. Use it for contracts outside the OffRamp's config
+// that executes touch, e.g. token pools and tokens.
+func WithTrustedRestoreContracts(contracts []string) Option {
+	return func(ct *ContractTransmitter) error {
+		for _, c := range contracts {
+			if !strkey.IsValidContractAddress(c) {
+				return fmt.Errorf("trusted restore contract %q is not a contract strkey", c)
+			}
+		}
+		ct.trust.extra = append(ct.trust.extra, contracts...)
+		return nil
+	}
+}
+
+type laneTrust struct {
+	contracts []string
+	fetchedAt time.Time
+}
+
+// restoreTrust resolves the CCIP contracts whose archived entries an execute
+// may restore at the transmitter's expense: the OffRamp and RMN Remote, the
+// OffRamp's static config (RMN proxy, TokenAdminRegistry), the source lane's
+// config (Router, default and lane-mandated CCVs), and operator extras. CCVs
+// named in a report are not trusted: the sender or receiver picks them.
+type restoreTrust struct {
+	offramp *offrampbindings.OffRampClient
+	base    []string
+	extra   []string
+	now     func() time.Time
+
+	mu     sync.Mutex
+	static []string // nil until the immutable static config is read
+	lanes  map[uint64]laneTrust
+}
+
+func (r *restoreTrust) contracts(ctx context.Context, sourceChain uint64) ([]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.static == nil {
+		cfg, err := r.offramp.GetStaticConfig(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("read offramp static config: %w", err)
+		}
+		r.static = []string{cfg.RmnProxy, cfg.TokenAdminRegistry}
+	}
+
+	lane, ok := r.lanes[sourceChain]
+	if !ok || r.now().Sub(lane.fetchedAt) >= sourceChainTrustTTL {
+		cfg, err := r.offramp.GetSourceChainConfig(ctx, sourceChain)
+		if err != nil {
+			return nil, fmt.Errorf("read offramp source chain %d config: %w", sourceChain, err)
+		}
+		lane = laneTrust{fetchedAt: r.now()}
+		lane.contracts = append(lane.contracts, cfg.Router)
+		lane.contracts = append(lane.contracts, cfg.DefaultCcvs...)
+		lane.contracts = append(lane.contracts, cfg.LaneMandatedCcvs...)
+		if r.lanes == nil {
+			r.lanes = make(map[uint64]laneTrust)
+		}
+		r.lanes[sourceChain] = lane
+	}
+
+	seen := map[string]struct{}{}
+	var out []string
+	for _, group := range [][]string{r.base, r.static, lane.contracts, r.extra} {
+		for _, c := range group {
+			if _, dup := seen[c]; dup || !strkey.IsValidContractAddress(c) {
+				continue
+			}
+			seen[c] = struct{}{}
+			out = append(out, c)
+		}
+	}
+	return out, nil
+}

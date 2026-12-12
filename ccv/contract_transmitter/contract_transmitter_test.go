@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math/big"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
+	"github.com/stellar/go-stellar-sdk/strkey"
 	"github.com/stellar/go-stellar-sdk/xdr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -16,6 +19,9 @@ import (
 
 	"github.com/smartcontractkit/chainlink-ccv/executor"
 	"github.com/smartcontractkit/chainlink-ccv/protocol"
+	"github.com/smartcontractkit/chainlink-stellar/bindings"
+	offrampbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/offramp"
+	"github.com/smartcontractkit/chainlink-stellar/deployment"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/ccip/stellarutil"
 	"github.com/smartcontractkit/chainlink-stellar/relayer/mocks"
 )
@@ -66,6 +72,7 @@ func TestConvertAndWriteMessageToChain(t *testing.T) {
 
 	t.Run("successful transmission", func(t *testing.T) {
 		mockInvoker := mocks.NewMockInvoker(t)
+		defaultConfigReads(t, mockInvoker)
 
 		var capturedContractID, capturedFuncName string
 		var capturedArgs []xdr.ScVal
@@ -122,6 +129,7 @@ func TestConvertAndWriteMessageToChain(t *testing.T) {
 
 	t.Run("empty CCVs and CCVData", func(t *testing.T) {
 		mockInvoker := mocks.NewMockInvoker(t)
+		defaultConfigReads(t, mockInvoker)
 
 		var capturedArgs []xdr.ScVal
 		mockInvoker.On("InvokeContract", mock.Anything, mock.AnythingOfType("string"), mock.AnythingOfType("string"), mock.Anything).
@@ -156,6 +164,7 @@ func TestConvertAndWriteMessageToChain(t *testing.T) {
 
 	t.Run("message encoding error returns ErrMessageEncoding", func(t *testing.T) {
 		mockInvoker := mocks.NewMockInvoker(t)
+		defaultConfigReads(t, mockInvoker)
 
 		ct, err := NewContractTransmitterWithClient(mockInvoker, offRampID, "statechanged", "RMNREMOTE", lggr)
 		require.NoError(t, err)
@@ -175,6 +184,7 @@ func TestConvertAndWriteMessageToChain(t *testing.T) {
 
 	t.Run("invoker error is propagated", func(t *testing.T) {
 		mockInvoker := mocks.NewMockInvoker(t)
+		defaultConfigReads(t, mockInvoker)
 
 		invokeErr := errors.New("soroban rpc unavailable")
 		mockInvoker.On("InvokeContract", mock.Anything, mock.AnythingOfType("string"), mock.AnythingOfType("string"), mock.Anything).
@@ -198,6 +208,7 @@ func TestConvertAndWriteMessageToChain(t *testing.T) {
 
 	t.Run("invoker receives the correct contract ID", func(t *testing.T) {
 		mockInvoker := mocks.NewMockInvoker(t)
+		defaultConfigReads(t, mockInvoker)
 
 		customOffRampID := "CDXHXQJHQVFBPHKBYB73MA5KZAWWHBXWZRKQJDTY4ZYR3GYQHXADOKEP"
 		var capturedID string
@@ -350,5 +361,167 @@ func TestConvertVerifierBlobToEIP2098(t *testing.T) {
 		_, err := ConvertVerifierBlobToEIP2098(blob)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "not a multiple of")
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Restore policy
+// ---------------------------------------------------------------------------
+
+// Valid contract strkeys for the trusted-set tests.
+const (
+	testOffRamp  = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+	testReceiver = "CADQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAO6C"
+)
+
+var testRMNRemote = strkey.MustEncode(strkey.VersionByteContract, append([]byte{0x20}, make([]byte, 31)...))
+
+// expectConfigReads mocks the OffRamp config reads the transmitter performs to
+// resolve its trusted restore set. Optional so paths that never reach execute
+// do not fail on unmet expectations.
+func expectConfigReads(t *testing.T, m *mocks.MockInvoker, static offrampbindings.StaticConfig, lane offrampbindings.SourceChainConfig) {
+	t.Helper()
+	staticVal, err := static.ToScVal()
+	require.NoError(t, err)
+	laneVal, err := lane.ToScVal()
+	require.NoError(t, err)
+	m.On("SimulateContract", mock.Anything, mock.Anything, "get_static_config", mock.Anything).Return(&staticVal, nil).Maybe()
+	m.On("SimulateContract", mock.Anything, mock.Anything, "get_source_chain_config", mock.Anything).Return(&laneVal, nil).Maybe()
+}
+
+func defaultConfigReads(t *testing.T, m *mocks.MockInvoker) {
+	t.Helper()
+	expectConfigReads(t, m, offrampbindings.StaticConfig{RmnProxy: contractStrkey(t, 0x10), TokenAdminRegistry: contractStrkey(t, 0x11)},
+		offrampbindings.SourceChainConfig{Router: contractStrkey(t, 0x12)})
+}
+
+func contractStrkey(t *testing.T, b byte) string {
+	t.Helper()
+	raw := make([]byte, 32)
+	raw[0] = b
+	s, err := strkey.Encode(strkey.VersionByteContract, raw)
+	require.NoError(t, err)
+	return s
+}
+
+func mustCreateMessageWithReceiver(t *testing.T, receiver []byte) protocol.Message {
+	t.Helper()
+	msg, err := protocol.NewMessage(1, 2, 100, testAddress(0x01), testAddress(0x02), 1, 300000, 300000,
+		protocol.Bytes32{}, testAddress(0x03), receiver, []byte{}, []byte("x"), nil)
+	require.NoError(t, err)
+	return *msg
+}
+
+func TestConvertAndWriteMessageToChain_RestorePolicy(t *testing.T) {
+	lggr := testLogger()
+	report := func(t *testing.T) protocol.AbstractAggregatedReport {
+		return protocol.AbstractAggregatedReport{Message: mustCreateMessageWithReceiver(t, []byte(testReceiver))}
+	}
+
+	t.Run("trusted set is derived from the offramp, never the receiver or report CCVs", func(t *testing.T) {
+		m := mocks.NewMockInvoker(t)
+		rmnProxy, tar, router := contractStrkey(t, 0x10), contractStrkey(t, 0x11), contractStrkey(t, 0x12)
+		defCCV, laneCCV, extra := contractStrkey(t, 0x13), contractStrkey(t, 0x14), contractStrkey(t, 0x15)
+		expectConfigReads(t, m,
+			offrampbindings.StaticConfig{RmnProxy: rmnProxy, TokenAdminRegistry: tar},
+			offrampbindings.SourceChainConfig{Router: router, DefaultCcvs: []string{defCCV}, LaneMandatedCcvs: []string{laneCCV}})
+		var policy deployment.RestorePolicy
+		var found bool
+		m.On("InvokeContract", mock.Anything, testOffRamp, "execute", mock.Anything).
+			Run(func(args mock.Arguments) {
+				policy, found = deployment.RestorePolicyFromContext(args.Get(0).(context.Context))
+			}).
+			Return((*xdr.ScVal)(nil), nil).Once()
+
+		ct, err := NewContractTransmitterWithClient(m, testOffRamp, "statechanged", testRMNRemote, lggr,
+			WithTrustedRestoreContracts([]string{extra}))
+		require.NoError(t, err)
+		r := report(t)
+		r.CCVS = []protocol.UnknownAddress{testAddress(0xAA)}
+		r.CCVData = [][]byte{{0x01}}
+		require.NoError(t, ct.ConvertAndWriteMessageToChain(context.Background(), r))
+
+		require.True(t, found)
+		assert.ElementsMatch(t, []string{testOffRamp, testRMNRemote, rmnProxy, tar, router, defCCV, laneCCV, extra}, policy.TrustedContracts)
+		assert.NotContains(t, policy.TrustedContracts, testReceiver)
+		assert.Zero(t, policy.MaxUntrustedResourceFee)
+	})
+
+	t.Run("config reads are cached", func(t *testing.T) {
+		m := mocks.NewMockInvoker(t)
+		staticVal, err := offrampbindings.StaticConfig{RmnProxy: contractStrkey(t, 0x10), TokenAdminRegistry: contractStrkey(t, 0x11)}.ToScVal()
+		require.NoError(t, err)
+		laneVal, err := offrampbindings.SourceChainConfig{Router: contractStrkey(t, 0x12)}.ToScVal()
+		require.NoError(t, err)
+		m.On("SimulateContract", mock.Anything, mock.Anything, "get_static_config", mock.Anything).Return(&staticVal, nil).Once()
+		m.On("SimulateContract", mock.Anything, mock.Anything, "get_source_chain_config", mock.Anything).Return(&laneVal, nil).Twice()
+		m.On("InvokeContract", mock.Anything, mock.Anything, "execute", mock.Anything).Return((*xdr.ScVal)(nil), nil).Times(3)
+
+		ct, err := NewContractTransmitterWithClient(m, testOffRamp, "statechanged", testRMNRemote, lggr)
+		require.NoError(t, err)
+		now := time.Now()
+		ct.trust.now = func() time.Time { return now }
+
+		require.NoError(t, ct.ConvertAndWriteMessageToChain(context.Background(), report(t)))
+		require.NoError(t, ct.ConvertAndWriteMessageToChain(context.Background(), report(t)))
+		now = now.Add(sourceChainTrustTTL) // lane config expires; static config never does
+		require.NoError(t, ct.ConvertAndWriteMessageToChain(context.Background(), report(t)))
+	})
+
+	t.Run("config read failure is retryable and skips execute", func(t *testing.T) {
+		m := mocks.NewMockInvoker(t)
+		m.On("SimulateContract", mock.Anything, mock.Anything, "get_static_config", mock.Anything).
+			Return((*xdr.ScVal)(nil), errors.New("rpc down")).Once()
+
+		ct, err := NewContractTransmitterWithClient(m, testOffRamp, "statechanged", testRMNRemote, lggr)
+		require.NoError(t, err)
+		err = ct.ConvertAndWriteMessageToChain(context.Background(), report(t))
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, executor.ErrMessageRejectedByTransmitter)
+	})
+
+	t.Run("invalid trusted contract option", func(t *testing.T) {
+		_, err := NewContractTransmitterWithClient(mocks.NewMockInvoker(t), testOffRamp, "statechanged", testRMNRemote, lggr,
+			WithTrustedRestoreContracts([]string{"GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7"}))
+		require.ErrorContains(t, err, "not a contract strkey")
+	})
+
+	rejections := map[string]struct {
+		err  error
+		also error
+	}{
+		"untrusted restore": {
+			err:  &deployment.UntrustedRestoreError{Owners: []string{testReceiver}, Entries: 1},
+			also: bindings.ErrExternalArchivedBlocked,
+		},
+		"resource fee cap": {
+			err:  fmt.Errorf("failed to assemble transaction: %w", &deployment.ResourceFeeCapExceededError{Fee: 3_000_000_000, Cap: DefaultMaxResourceFee}),
+			also: deployment.ErrResourceFeeCapExceeded,
+		},
+	}
+	for name, tc := range rejections {
+		t.Run(name+" is rejected by the transmitter", func(t *testing.T) {
+			m := mocks.NewMockInvoker(t)
+			defaultConfigReads(t, m)
+			m.On("InvokeContract", mock.Anything, mock.Anything, "execute", mock.Anything).Return((*xdr.ScVal)(nil), tc.err).Once()
+
+			ct, err := NewContractTransmitterWithClient(m, testOffRamp, "statechanged", testRMNRemote, lggr)
+			require.NoError(t, err)
+			err = ct.ConvertAndWriteMessageToChain(context.Background(), report(t))
+			assert.ErrorIs(t, err, executor.ErrMessageRejectedByTransmitter)
+			assert.ErrorIs(t, err, tc.also)
+		})
+	}
+
+	t.Run("other execute failures stay retryable", func(t *testing.T) {
+		m := mocks.NewMockInvoker(t)
+		defaultConfigReads(t, m)
+		m.On("InvokeContract", mock.Anything, mock.Anything, "execute", mock.Anything).Return((*xdr.ScVal)(nil), errors.New("rpc down")).Once()
+
+		ct, err := NewContractTransmitterWithClient(m, testOffRamp, "statechanged", testRMNRemote, lggr)
+		require.NoError(t, err)
+		err = ct.ConvertAndWriteMessageToChain(context.Background(), report(t))
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, executor.ErrMessageRejectedByTransmitter)
 	})
 }
