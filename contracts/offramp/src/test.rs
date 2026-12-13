@@ -1327,9 +1327,6 @@ fn test_execute_token_only_account_message_receiver_skips_receiver_call() {
     );
 }
 
-/// A no-data message with a non-zero gas limit to a receiver that is not a
-/// CCIP receiver (undeployed contract, SAC, or missing consult symbol) delivers
-/// token-only against the pool and lane verifiers.
 #[test]
 fn test_execute_token_only_with_gas_to_non_receivers_delivers_tokens() {
     let env = Env::default();
@@ -1368,7 +1365,6 @@ fn test_execute_token_only_with_gas_to_non_receivers_delivers_tokens() {
     let onramp = sample_onramp_bytes(&env);
     apply_source_lane(&env, &client, router, vvr_id.clone(), onramp.clone(), true);
 
-    // Real SAC token administered by the mock pool; also a receiver with no CCIP interface.
     let (sac_address, dest_token_wire) = setup_dest_token(&env, &pool_id);
 
     let token_receiver_contract = env.register(MockVerifier, ());
@@ -1444,8 +1440,6 @@ fn test_execute_token_only_with_gas_to_non_receivers_delivers_tokens() {
     );
 }
 
-/// A receiver that rejects the consult with a typed error must record a Failure and
-/// release nothing; only a trap or a missing consult symbol falls back to token-only.
 #[test]
 fn test_execute_typed_receiver_config_error_records_failure() {
     let (env, client, receiver_client, pool_client, vvr_id, receiver_contract) = setup_l10_lane();
@@ -3798,7 +3792,6 @@ impl TestReceiver {
             .set(&Symbol::new(&env, "shouldfail"), &should_fail);
     }
 
-    /// Make the offramp consult return a typed error (receiver rejects the message).
     pub fn set_config_error(env: Env, fail: bool) {
         env.storage()
             .instance()

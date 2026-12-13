@@ -63,8 +63,6 @@ enum ResolvedReceiver {
     Account(Address),
 }
 
-/// Delivery mode for a message the cheap classifier left open. A receiver that cannot be
-/// consulted makes a data-less message token-only; nothing is dropped, so it still delivers.
 enum MessageDelivery {
     TokenOnly,
     Route {
@@ -441,7 +439,6 @@ impl OffRampContract {
         static_config: &StaticConfig,
         _gas_limit_override: u32,
     ) -> Result<(), CCIPError> {
-        // EVM `_isTokenOnlyTransfer`: cheap classification; the quorum settles delivery once.
         let is_token_only = Self::is_token_only_transfer(env, message)?;
 
         // --- CCV Verification ---
@@ -473,7 +470,6 @@ impl OffRampContract {
         };
 
         // --- Message Routing ---
-        // EVM `_isTokenOnlyTransfer`: token-only messages never call the receiver.
         if route_receiver {
             let routing_result = Self::route_verified_message(
                 env,
@@ -565,9 +561,6 @@ impl OffRampContract {
         }
     }
 
-    /// EVM `_isTokenOnlyTransfer` cheap arms: no payload, or an account receiver.
-    /// A contract receiver is settled by `get_ccvs_for_message_internal`, which
-    /// treats one it cannot consult as token-only for a data-less message.
     fn is_token_only_transfer(env: &Env, message: &CcipMessageV1) -> Result<bool, CCIPError> {
         let no_payload = message.data.is_empty() && message.ccip_receive_gas_limit == 0;
         match Self::receiver_from_strkey_bytes(env, &message.receiver)? {
@@ -641,7 +634,6 @@ impl OffRampContract {
         Ok(flattened)
     }
 
-    /// Token-only required set: pool-required plus lane-mandated, with lane defaults folded in.
     fn token_only_required_ccvs(
         env: &Env,
         message: &CcipMessageV1,
@@ -665,9 +657,6 @@ impl OffRampContract {
         Ok(required)
     }
 
-    /// EVM `OffRamp.getCCVsForMessage` view: the CCV triple on-chain `execute` enforces, so
-    /// the DON gathers exactly the verified set. Includes the token-only fallback for a
-    /// receiver that cannot be consulted.
     pub fn get_ccvs_for_message(
         env: Env,
         encoded_message: Bytes,
@@ -698,15 +687,8 @@ impl OffRampContract {
         }
     }
 
-    /// Consult the receiver once for delivery and CCV config. A data-less message whose
-    /// receiver is not consultable delivers token-only; other failures stay retryable.
-    ///
-    /// Purity: Soroban has no `staticcall`, so the consult is a writable call. Non-Wasm receivers
-    /// are never invoked, Soroban rolls back a trapping call's writes, and this runs in
-    /// `verify_ccv_quorum` before token release, so a rejected message moves no tokens. Accepted
-    /// residual: a receiver that returns config and writes storage keeps those writes if the
-    /// message is then rejected. It is the sender-chosen destination, already trusted with
-    /// `ccip_receive`.
+    /// Purity: Soroban has no `staticcall`, so this consult can write. It runs before token release
+    /// and a trap rolls back, so only a config-returning receiver keeps writes on a rejected message.
     fn get_ccvs_for_message_internal(
         env: &Env,
         message: &CcipMessageV1,
@@ -715,7 +697,6 @@ impl OffRampContract {
     ) -> Result<MessageDelivery, CCIPError> {
         let receiver = Self::contract_address_from_strkey_bytes(env, &message.receiver)?;
 
-        // No code or no receiver interface: a data-less message delivers token-only (EVM parity).
         match receiver.executable() {
             Some(Executable::Wasm(_)) => {}
             _ if message.data.is_empty() => return Ok(MessageDelivery::TokenOnly),
@@ -762,18 +743,14 @@ impl OffRampContract {
                 optional = opt;
                 optional_threshold = thr;
             }
-            // Decoded Err payload; a typed callee error arrives as InvokeError::Contract below.
             Ok(Ok(Err(e))) => return Err(e),
-            // Typed callee error: the receiver rejected the message; never fall back.
             Err(Ok(InvokeError::Contract(code))) => {
                 return Err(
                     CCIPError::try_from(soroban_sdk::Error::from_contract_error(code))
                         .unwrap_or(CCIPError::ReceiverError),
                 )
             }
-            // Undecodable return value: interface skew, not a missing symbol.
             Ok(Err(_)) => return Err(CCIPError::MessageDecodingError),
-            // Trap, including a missing consult symbol: no data, so deliver token-only.
             Err(Ok(InvokeError::Abort)) if message.data.is_empty() => {
                 return Ok(MessageDelivery::TokenOnly)
             }
@@ -1015,9 +992,6 @@ impl OffRampContract {
         Ok(())
     }
 
-    /// Verify the CCV quorum (EVM `_getCCVsForMessage` + `_ensureCCVQuorumIsReached`). Returns
-    /// whether the receiver must be called; token-only messages, including a data-less message
-    /// whose receiver cannot be consulted, verify only the pool and lane verifiers.
     fn verify_ccv_quorum(
         env: &Env,
         source_chain_selector: u64,
