@@ -63,7 +63,7 @@ func TestReceiverTypes(t *testing.T) {
 
 	// run executes one inbound message with the given receiver/token-receiver
 	// shape and returns its final execution state.
-	run := func(sub string, seq uint64, receiver, tokenReceiver, data []byte) offrampbindings.MessageExecutionState {
+	run := func(sub string, seq uint64, receiver, tokenReceiver, data []byte, gas uint32) offrampbindings.MessageExecutionState {
 		t.Helper()
 		tokenXfer, err := EncodeCcipTokenTransferV1Inbound(releaseAmount, lane.RemotePool, lane.RemoteToken, lane.TokenID, string(tokenReceiver), nil)
 		if err != nil {
@@ -74,7 +74,7 @@ func TestReceiverTypes(t *testing.T) {
 			DestChainSelector:   localChain,
 			SequenceNumber:      seq,
 			ExecutionGasLimit:   0,
-			CcipReceiveGasLimit: 0,
+			CcipReceiveGasLimit: gas,
 			Finality:            0,
 			CcvExecutorHash:     ccvZero,
 			OnRampAddress:       stack.OnRampWire,
@@ -107,7 +107,7 @@ func TestReceiverTypes(t *testing.T) {
 	}
 
 	t.Run("account token receiver delivers", func(t *testing.T) {
-		state := run("account token receiver", 1, stack.ReceiverRaw, []byte(walletAddr), nil)
+		state := run("account token receiver", 1, stack.ReceiverRaw, []byte(walletAddr), nil, 0)
 		if state != offrampbindings.MessageExecutionStateSuccess {
 			t.Fatalf("state = %d, want Success: an account token receiver must receive", state)
 		}
@@ -118,7 +118,7 @@ func TestReceiverTypes(t *testing.T) {
 
 	t.Run("empty token receiver falls back to account message receiver", func(t *testing.T) {
 		before := walletBalance()
-		state := run("fallback", 2, []byte(walletAddr), nil, nil)
+		state := run("fallback", 2, []byte(walletAddr), nil, nil, 0)
 		if state != offrampbindings.MessageExecutionStateSuccess {
 			t.Fatalf("state = %d, want Success: empty token_receiver must fall back to the message receiver", state)
 		}
@@ -129,7 +129,7 @@ func TestReceiverTypes(t *testing.T) {
 
 	t.Run("account receiver with data delivers token-only", func(t *testing.T) {
 		before := walletBalance()
-		state := run("account with data", 3, []byte(walletAddr), []byte(walletAddr), []byte("payload"))
+		state := run("account with data", 3, []byte(walletAddr), []byte(walletAddr), []byte("payload"), 0)
 		if state != offrampbindings.MessageExecutionStateSuccess {
 			t.Fatalf("state = %d, want Success: a payload to an account is token-only (EVM EOA parity)", state)
 		}
@@ -138,15 +138,37 @@ func TestReceiverTypes(t *testing.T) {
 		}
 	})
 
+	t.Run("undeployed contract receiver with gas delivers token-only", func(t *testing.T) {
+		before := walletBalance()
+		state := run("undeployed message receiver", 7, []byte(undeployedC), []byte(walletAddr), nil, 200_000)
+		if state != offrampbindings.MessageExecutionStateSuccess {
+			t.Fatalf("state = %d, want Success: a no-data transfer to a contract with no code is token-only", state)
+		}
+		if got := new(big.Int).Sub(walletBalance(), before); got.Cmp(big.NewInt(releaseAmount)) != 0 {
+			t.Fatalf("wallet balance delta = %s, want %d: the tokens must be delivered", got, releaseAmount)
+		}
+	})
+
+	t.Run("contract without receiver interface with gas delivers token-only", func(t *testing.T) {
+		before := walletBalance()
+		state := run("non-receiver contract", 8, []byte(lane.TokenID), []byte(walletAddr), nil, 200_000)
+		if state != offrampbindings.MessageExecutionStateSuccess {
+			t.Fatalf("state = %d, want Success: a no-data transfer to a contract with no receiver interface is token-only", state)
+		}
+		if got := new(big.Int).Sub(walletBalance(), before); got.Cmp(big.NewInt(releaseAmount)) != 0 {
+			t.Fatalf("wallet balance delta = %s, want %d: the tokens must be delivered", got, releaseAmount)
+		}
+	})
+
 	t.Run("legacy raw 32-byte receiver fails", func(t *testing.T) {
-		state := run("raw 32 receiver", 4, bytes.Repeat([]byte{0xAB}, 32), []byte(walletAddr), nil)
+		state := run("raw 32 receiver", 4, bytes.Repeat([]byte{0xAB}, 32), []byte(walletAddr), nil, 0)
 		if state != offrampbindings.MessageExecutionStateFailure {
 			t.Fatalf("state = %d, want Failure: raw 32-byte ids are not a wire form", state)
 		}
 	})
 
 	t.Run("muxed receiver fails", func(t *testing.T) {
-		state := run("muxed receiver", 5, []byte(receiverTypesMuxed), []byte(walletAddr), nil)
+		state := run("muxed receiver", 5, []byte(receiverTypesMuxed), []byte(walletAddr), nil, 0)
 		if state != offrampbindings.MessageExecutionStateFailure {
 			t.Fatalf("state = %d, want Failure: muxed addresses are not CCIP receivers", state)
 		}
@@ -154,7 +176,7 @@ func TestReceiverTypes(t *testing.T) {
 
 	t.Run("undeployed contract token receiver fails", func(t *testing.T) {
 		before := walletBalance()
-		state := run("undeployed token receiver", 6, stack.ReceiverRaw, []byte(undeployedC), nil)
+		state := run("undeployed token receiver", 6, stack.ReceiverRaw, []byte(undeployedC), nil, 0)
 		if state != offrampbindings.MessageExecutionStateFailure {
 			t.Fatalf("state = %d, want Failure: an undeployed contract cannot receive tokens", state)
 		}

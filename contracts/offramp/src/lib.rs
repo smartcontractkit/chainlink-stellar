@@ -63,6 +63,18 @@ enum ResolvedReceiver {
     Account(Address),
 }
 
+/// Delivery mode for a message the cheap classifier left open. A receiver that cannot be
+/// consulted makes a data-less message token-only; nothing is dropped, so it still delivers.
+enum MessageDelivery {
+    TokenOnly,
+    Route {
+        required: Vec<Address>,
+        optional: Vec<Address>,
+        optional_threshold: u32,
+        allowed_finality: u32,
+    },
+}
+
 // ============================================================
 // Contract
 // ============================================================
@@ -429,12 +441,11 @@ impl OffRampContract {
         static_config: &StaticConfig,
         _gas_limit_override: u32,
     ) -> Result<(), CCIPError> {
-        // EVM `_isTokenOnlyTransfer`, classified once per execution so the quorum and the
-        // routing gate cannot disagree. A malformed receiver fails here, before token movement.
+        // EVM `_isTokenOnlyTransfer`: cheap classification; the quorum settles delivery once.
         let is_token_only = Self::is_token_only_transfer(env, message)?;
 
         // --- CCV Verification ---
-        Self::verify_ccv_quorum(
+        let route_receiver = Self::verify_ccv_quorum(
             env,
             message.source_chain_selector,
             message_id,
@@ -462,10 +473,8 @@ impl OffRampContract {
         };
 
         // --- Message Routing ---
-        // EVM `_isTokenOnlyTransfer`: token-only messages never call the receiver. A
-        // non-Wasm receiver has no code to call, so its payload is dropped and only the
-        // tokens are delivered.
-        if !is_token_only {
+        // EVM `_isTokenOnlyTransfer`: token-only messages never call the receiver.
+        if route_receiver {
             let routing_result = Self::route_verified_message(
                 env,
                 message,
@@ -556,12 +565,9 @@ impl OffRampContract {
         }
     }
 
-    /// EVM `_isTokenOnlyTransfer` on Soroban, Option B: no payload, or an
-    /// account (`G…`) receiver — accounts have no code, so nothing is routed
-    /// (`OffRamp.sol:425-426` EOA parity). A payload to an account is dropped
-    /// and the tokens delivered, exactly as on EVM. A payload to an
-    /// undeployed `C…` contract still fails the wasm gate in
-    /// `get_ccvs_for_message_internal`, before token movement.
+    /// EVM `_isTokenOnlyTransfer` cheap arms: no payload, or an account receiver.
+    /// A contract receiver is settled by `get_ccvs_for_message_internal`, which
+    /// treats one it cannot consult as token-only for a data-less message.
     fn is_token_only_transfer(env: &Env, message: &CcipMessageV1) -> Result<bool, CCIPError> {
         let no_payload = message.data.is_empty() && message.ccip_receive_gas_limit == 0;
         match Self::receiver_from_strkey_bytes(env, &message.receiver)? {
@@ -635,25 +641,33 @@ impl OffRampContract {
         Ok(flattened)
     }
 
-    /// Public read-only view mirroring EVM `OffRamp.getCCVsForMessage(encodedMessage)`. Exists for
-    /// **off-chain** use — the CCV executor/aggregator calls it to gather attestations for exactly
-    /// the CCVs that on-chain `execute` will enforce, so the off-chain report and on-chain quorum
-    /// cannot drift (see C-1: the receiver consult added receiver-required/optional CCVs that the
-    /// old off-chain `GetCCVSForMessage` — lane-mandated + defaults only — never gathered). Calling
-    /// this on-chain is not gas-efficient (it re-runs the receiver/pool consult); the on-chain path
-    /// uses [`Self::get_ccvs_for_message_internal`] directly.
-    ///
-    /// Returns `(required, optional, optional_threshold)`:
-    /// - **token-only** (`data` empty AND `ccip_receive_gas_limit == 0`, or a non-Wasm receiver):
-    ///   `required` = pool-required + lane-mandated (no receiver consult, no "≥1 default" floor —
-    ///   H-10); for a no-token no-op, `required` = lane defaults + lane-mandated. `optional` is
-    ///   empty and `optional_threshold` is 0. Mirrors EVM `_getCCVsForMessage`'s token-only arm, so
-    ///   the DON gathers exactly the CCVs on-chain `execute` enforces.
-    /// - **non-token-only**: identical to what `verify_ccv_quorum` enforces — the receiver's
-    ///   `get_ccvs_and_finality_config` resolved + merged with pool-required + lane-mandated (+ lane
-    ///   defaults via the empty-config sentinel), and the receiver's optional/threshold. (`allowed_finality`
-    ///   is intentionally NOT returned here — EVM's view returns only the CCV triple; finality is
-    ///   enforced on-chain via H-7.)
+    /// Token-only required set: pool-required plus lane-mandated, with lane defaults folded in.
+    fn token_only_required_ccvs(
+        env: &Env,
+        message: &CcipMessageV1,
+        source_config: &SourceChainConfig,
+        static_config: &StaticConfig,
+    ) -> Result<Vec<Address>, CCIPError> {
+        let pool_required = if message.token_transfer.is_empty() {
+            source_config.default_ccvs.clone()
+        } else {
+            Self::get_inbound_pool_required_ccvs(
+                env,
+                message.source_chain_selector,
+                message.finality,
+                &message.token_transfer,
+                static_config,
+                &source_config.default_ccvs,
+            )?
+        };
+        let mut required = pool_required;
+        Self::dedup_append(&mut required, &source_config.lane_mandated_ccvs);
+        Ok(required)
+    }
+
+    /// EVM `OffRamp.getCCVsForMessage` view: the CCV triple on-chain `execute` enforces, so
+    /// the DON gathers exactly the verified set. Includes the token-only fallback for a
+    /// receiver that cannot be consulted.
     pub fn get_ccvs_for_message(
         env: Env,
         encoded_message: Bytes,
@@ -664,92 +678,47 @@ impl OffRampContract {
         let source_config =
             Self::get_source_chain_config_internal(&env, message.source_chain_selector)?;
 
-        // EVM `_isTokenOnlyTransfer` (`OffRamp.sol:426`): no payload, or a receiver with no
-        // code. Shared with `execute` (`is_token_only_transfer`), so the CCV set gathered
-        // here is exactly the set the on-chain quorum enforces.
-        let is_token_only = Self::is_token_only_transfer(&env, &message)?;
-
-        if is_token_only {
-            // Token-only quorum (EVM `_getCCVsForMessage` token-only arm — H-10): no receiver
-            // consult, no "≥1 default" floor. required = pool-required (folds defaults via
-            // `include_defaults`) + lane-mandated; for a no-token no-op, required = lane
-            // defaults + lane-mandated. optional/threshold = 0.
-            let has_tokens = !message.token_transfer.is_empty();
-            let pool_required = if has_tokens {
-                Self::get_inbound_pool_required_ccvs(
-                    &env,
-                    message.source_chain_selector,
-                    message.finality,
-                    &message.token_transfer,
-                    &static_config,
-                    &source_config.default_ccvs,
-                )?
-            } else {
-                source_config.default_ccvs.clone()
-            };
-            let mut required = pool_required;
-            Self::dedup_append(&mut required, &source_config.lane_mandated_ccvs);
-            return Ok((required, Vec::new(&env), 0));
+        let delivery = if Self::is_token_only_transfer(&env, &message)? {
+            MessageDelivery::TokenOnly
+        } else {
+            Self::get_ccvs_for_message_internal(&env, &message, &source_config, &static_config)?
+        };
+        match delivery {
+            MessageDelivery::TokenOnly => Ok((
+                Self::token_only_required_ccvs(&env, &message, &source_config, &static_config)?,
+                Vec::new(&env),
+                0,
+            )),
+            MessageDelivery::Route {
+                required,
+                optional,
+                optional_threshold,
+                ..
+            } => Ok((required, optional, optional_threshold)),
         }
-
-        // Non-token-only with a Wasm receiver: same resolution `verify_ccv_quorum` enforces
-        // (C-1 receiver consult + merge), so off-chain gathering cannot drift from on-chain
-        // enforcement on the only path where the receiver is actually consulted.
-        let (required, optional, threshold, _allowed_finality) =
-            Self::get_ccvs_for_message_internal(&env, &message, &source_config, &static_config)?;
-        Ok((required, optional, threshold))
     }
 
-    /// Resolve the required/optional CCVs and allowed-finality for a **non-token-only**
-    /// message by consulting the receiver, mirroring EVM `OffRamp._getCCVsFromReceiver` +
-    /// the merge in `_getCCVsForMessage`.
+    /// Consult the receiver once for delivery and CCV config. A data-less message whose
+    /// receiver is not consultable delivers token-only; other failures stay retryable.
     ///
-    /// **Wasm-only policy.** Callers classify token-only first (`is_token_only_transfer`), so
-    /// this is reached only for a Wasm receiver; the check below stays as a fail-fast guard.
-    /// For a Wasm receiver, `get_ccvs_and_finality_config` is invoked
-    /// via `try_invoke_contract`; a receiver that *returns* a `CCIPError` has it propagated
-    /// unchanged, and **any other consult failure** (missing symbol / trap / non-convertible
-    /// result) fails the message with `ReceiverError` (recorded as `Failure`, retryable) — it does
-    /// **not** fall back to defaults. EVM splits these two cases (non-V2 ⇒ defaults via the
-    /// `supportsInterface` staticcall that swallows reverts; V2-trap ⇒ revert propagates ⇒
-    /// `Failure`), but Soroban's `InvokeError` cannot distinguish "symbol absent" from "trapped"
-    /// (both are `Abort`) and there is no symbol-presence probe short of invoking, so the two are
-    /// collapsed to the fail branch. Conformant V2 receivers with empty config still receive lane
-    /// defaults via the success-path sentinel in `merge_receiver_ccvs`.
-    ///
-    /// **Purity strategy** (Soroban has no `staticcall`; `try_invoke_contract` is a writable call,
-    /// and `execute` wraps inner errors as `Failure` + outer `Ok`, so a callee's writes can persist
-    /// on a later-rejected message):
-    /// (a) the fail-fast Wasm pre-check below means non-contracts are never invoked;
-    /// (b) this runs inside `verify_ccv_quorum`, which precedes token release in
-    /// `execute_single_message`, so a rejected message moves no tokens — the only possible
-    /// persistent side effect is the receiver's own storage;
-    /// (c) Soroban rolls back a *trapping* invocation's writes, and under this policy a trap also
-    /// fails the message, so a trapping receiver leaves no persisted writes;
-    /// (d) residual, accepted: a malicious *conformant-V2* receiver that successfully returns config
-    /// yet writes storage, where the message is then rejected, persists those writes. This cannot
-    /// be prevented without a Soroban read-only-call primitive; documented as a known chain-specific
-    /// divergence. Trust boundary: the receiver is the sender-chosen destination, already fully
-    /// empowered at delivery (`ccip_receive`), so the marginal exposure is "view-writes on a doomed
-    /// message" only.
-    ///
-    /// Returns `(required, optional, optional_threshold, allowed_finality)`.
+    /// Purity: Soroban has no `staticcall`, so the consult is a writable call. Non-Wasm receivers
+    /// are never invoked, Soroban rolls back a trapping call's writes, and this runs in
+    /// `verify_ccv_quorum` before token release, so a rejected message moves no tokens. Accepted
+    /// residual: a receiver that returns config and writes storage keeps those writes if the
+    /// message is then rejected. It is the sender-chosen destination, already trusted with
+    /// `ccip_receive`.
     fn get_ccvs_for_message_internal(
         env: &Env,
         message: &CcipMessageV1,
         source_config: &SourceChainConfig,
         static_config: &StaticConfig,
-    ) -> Result<(Vec<Address>, Vec<Address>, u32, u32), CCIPError> {
+    ) -> Result<MessageDelivery, CCIPError> {
         let receiver = Self::contract_address_from_strkey_bytes(env, &message.receiver)?;
 
-        // Fail fast: a non-token-only message must be deliverable to a Wasm contract that can
-        // implement `ccip_receive` (and, for CCV consultation, `get_ccvs_and_finality_config`).
-        // Reject before the pool cross-contract call and before invoking the receiver.
-        // Option B: the strkey decode above already rejected accounts
-        // (`ReceiverIsAccount`); `executable()` on a contract address can only
-        // be Wasm / StellarAsset / none here.
+        // No code or no receiver interface: a data-less message delivers token-only (EVM parity).
         match receiver.executable() {
             Some(Executable::Wasm(_)) => {}
+            _ if message.data.is_empty() => return Ok(MessageDelivery::TokenOnly),
             None => return Err(CCIPError::ReceiverDoesNotExist),
             Some(Executable::Account) | Some(Executable::StellarAsset) => {
                 return Err(CCIPError::ReceiverNotWasmContract);
@@ -793,19 +762,30 @@ impl OffRampContract {
                 optional = opt;
                 optional_threshold = thr;
             }
-            // Receiver returned a typed CCIPError ⇒ propagate (do not silently default).
+            // Decoded Err payload; a typed callee error arrives as InvokeError::Contract below.
             Ok(Ok(Err(e))) => return Err(e),
-            // Wasm receiver that is not a V2 CCIP receiver (missing `get_ccvs_and_finality_config`
-            // symbol) or that trapped / returned a non-convertible value. EVM splits "non-V2 ⇒
-            // defaults" from "V2-trap ⇒ Failure", but Soroban's `InvokeError` cannot tell them
-            // apart (both surface as `Abort`) and there is no symbol-presence probe short of
-            // invoking. We fail the message (`Failure`, retryable) —
-            // mirroring EVM's no-catch trap behavior — rather than silently defaulting (which would
-            // also drop `pool_required`, see the purity/pool-merge rationale in the fn doc).
+            // Typed callee error: the receiver rejected the message; never fall back.
+            Err(Ok(InvokeError::Contract(code))) => {
+                return Err(
+                    CCIPError::try_from(soroban_sdk::Error::from_contract_error(code))
+                        .unwrap_or(CCIPError::ReceiverError),
+                )
+            }
+            // Undecodable return value: interface skew, not a missing symbol.
+            Ok(Err(_)) => return Err(CCIPError::MessageDecodingError),
+            // Trap, including a missing consult symbol: no data, so deliver token-only.
+            Err(Ok(InvokeError::Abort)) if message.data.is_empty() => {
+                return Ok(MessageDelivery::TokenOnly)
+            }
             _ => return Err(CCIPError::ReceiverError),
         }
 
-        Ok((required, optional, optional_threshold, allowed_finality))
+        Ok(MessageDelivery::Route {
+            required,
+            optional,
+            optional_threshold,
+            allowed_finality,
+        })
     }
 
     /// Reject within-list duplicate CCVs (EVM `CCVConfigValidation._assertNoDuplicates`). Returns
@@ -1035,27 +1015,9 @@ impl OffRampContract {
         Ok(())
     }
 
-    /// Verify that the CCV quorum is met for a message (EVM `OffRamp._getCCVsForMessage` +
-    /// `_ensureCCVQuorumIsReached`).
-    ///
-    /// **Token-only** messages (`is_token_only_transfer`: no payload, or a non-Wasm receiver)
-    /// mirror EVM `_getCCVsForMessage`'s token-only arm (H-10): the receiver is NOT consulted,
-    /// there is NO "≥1 default CCV" floor, and `required` = pool-required + lane-mandated only
-    /// (defaults enter solely via the pool's `include_defaults` fallback, which
-    /// `get_inbound_pool_required_ccvs` already folds in). A no-token no-op (no data, no gas, no
-    /// tokens) seeds `required` with the lane defaults — EVM achieves this via the receiver arm's
-    /// `address(0)` marker. Optional/threshold are zero. Every required CCV must be supplied
-    /// (`RequiredCCVMissing`); then ONLY the required CCVs are verified — extras supplied by
-    /// the executor are dropped via `build_verify_indices`, so a reverting/slow extra cannot
-    /// grief delivery (M-12 / INV-DST-20).
-    ///
-    /// **Non-token-only** messages consult the receiver (`get_ccvs_for_message`, C-1) for
-    /// required/optional/threshold + allowed-finality, enforce the receiver's finality config
-    /// (H-7), require every required CCV present (`RequiredCCVMissing`), require ≥`optional_threshold`
-    /// optional CCVs present (`OptionalCCVQuorumNotReached`), then verify ONLY the required set
-    /// plus the first `optional_threshold` present optionals — extras are dropped (M-12 /
-    /// INV-DST-20). A Wasm receiver whose consult fails is rejected with `ReceiverError`
-    /// (recorded as `Failure`, retryable); there is no defaults fallback.
+    /// Verify the CCV quorum (EVM `_getCCVsForMessage` + `_ensureCCVQuorumIsReached`). Returns
+    /// whether the receiver must be called; token-only messages, including a data-less message
+    /// whose receiver cannot be consulted, verify only the pool and lane verifiers.
     fn verify_ccv_quorum(
         env: &Env,
         source_chain_selector: u64,
@@ -1066,85 +1028,57 @@ impl OffRampContract {
         source_config: &SourceChainConfig,
         static_config: &StaticConfig,
         is_token_only: bool,
-    ) -> Result<(), CCIPError> {
-        if is_token_only {
-            // === Token-only path (EVM `_getCCVsForMessage` token-only arm — H-10) ===
-            //
-            // EVM `_isTokenOnlyTransfer` ⇒ `_getCCVsForMessage` skips the receiver consult
-            // entirely: no receiver CCVs, no receiver finality, and NO "≥1 default" floor.
-            // required = pool-required + lane-mandated only — defaults enter solely via the
-            // pool's own `include_defaults`/`address(0)` fallback, which
-            // `get_inbound_pool_required_ccvs` already folds in. For a no-token no-op (data
-            // empty, gas 0, no tokens) EVM seeds `[address(0)]` from the receiver arm ⇒ lane
-            // defaults; mirrored here by seeding `required` with `default_ccvs`.
-            //
-            // H-10 fix: the previous code enforced "≥1 default verifies when no lane-mandated
-            // CCVs exist", which wrongly rejected a token-only transfer to a pool that mandates
-            // its own (non-default) CCVs on a lane with no defaults — EVM accepts that. The
-            // required-set model below replaces the floor.
-            let has_tokens = !message.token_transfer.is_empty();
+    ) -> Result<bool, CCIPError> {
+        let delivery = if is_token_only {
+            MessageDelivery::TokenOnly
+        } else {
+            Self::get_ccvs_for_message_internal(env, message, source_config, static_config)?
+        };
 
-            let pool_required = if has_tokens {
-                Self::get_inbound_pool_required_ccvs(
+        match delivery {
+            MessageDelivery::TokenOnly => {
+                let required =
+                    Self::token_only_required_ccvs(env, message, source_config, static_config)?;
+                let verify_indices =
+                    Self::build_verify_indices(env, &required, &Vec::new(env), 0, ccvs)?;
+                Self::verify_ccvs_at(
                     env,
                     source_chain_selector,
+                    message_id,
+                    ccvs,
+                    verifier_results,
+                    &verify_indices,
+                )?;
+                Ok(false)
+            }
+            MessageDelivery::Route {
+                required,
+                optional,
+                optional_threshold,
+                allowed_finality,
+            } => {
+                finality_codec::ensure_requested_finality_allowed(
                     message.finality,
-                    &message.token_transfer,
-                    static_config,
-                    &source_config.default_ccvs,
-                )?
-            } else {
-                // No-token no-op: EVM seeds `[address(0)]` from the receiver arm ⇒ defaults.
-                source_config.default_ccvs.clone()
-            };
-
-            // required = pool-required (or defaults) + lane-mandated, deduped. No optional.
-            let mut required: Vec<Address> = Vec::new(env);
-            Self::dedup_append(&mut required, &pool_required);
-            Self::dedup_append(&mut required, &source_config.lane_mandated_ccvs);
-
-            // Build the exact set to verify (required only; no optional/threshold) and
-            // verify ONLY those — extras supplied by the executor are dropped, so a
-            // reverting/slow extra CCV cannot grief delivery (M-12 / INV-DST-20, EVM
-            // `_ensureCCVQuorumIsReached` ccvsToQuery parity).
-            let verify_indices =
-                Self::build_verify_indices(env, &required, &Vec::new(env), 0, ccvs)?;
-            Self::verify_ccvs_at(
-                env,
-                source_chain_selector,
-                message_id,
-                ccvs,
-                verifier_results,
-                &verify_indices,
-            )?;
-
-            return Ok(());
+                    allowed_finality,
+                )?;
+                let verify_indices = Self::build_verify_indices(
+                    env,
+                    &required,
+                    &optional,
+                    optional_threshold,
+                    ccvs,
+                )?;
+                Self::verify_ccvs_at(
+                    env,
+                    source_chain_selector,
+                    message_id,
+                    ccvs,
+                    verifier_results,
+                    &verify_indices,
+                )?;
+                Ok(true)
+            }
         }
-
-        // === Non-token-only path: consult receiver (C-1) + receiver finality (H-7) ===
-        let (required, optional, optional_threshold, allowed_finality) =
-            Self::get_ccvs_for_message_internal(env, message, source_config, static_config)?;
-
-        // H-7: enforce the receiver's allowed-finality config. This path is reached only for a
-        // Wasm receiver carrying a payload, so `allowed_finality` comes from its consult.
-        finality_codec::ensure_requested_finality_allowed(message.finality, allowed_finality)?;
-
-        // Build the exact set to verify (required + the first `optional_threshold` present
-        // optionals) and verify ONLY those — extras supplied by the executor are dropped, so
-        // a reverting/slow extra CCV cannot grief delivery (M-12 / INV-DST-20, EVM
-        // `_ensureCCVQuorumIsReached` ccvsToQuery parity).
-        let verify_indices =
-            Self::build_verify_indices(env, &required, &optional, optional_threshold, ccvs)?;
-        Self::verify_ccvs_at(
-            env,
-            source_chain_selector,
-            message_id,
-            ccvs,
-            verifier_results,
-            &verify_indices,
-        )?;
-
-        Ok(())
     }
 
     /// Route a verified message through the Router to the receiver contract (EVM `_callReceiver` analogue).

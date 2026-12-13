@@ -1327,6 +1327,176 @@ fn test_execute_token_only_account_message_receiver_skips_receiver_call() {
     );
 }
 
+/// A no-data message with a non-zero gas limit to a receiver that is not a
+/// CCIP receiver (undeployed contract, SAC, or missing consult symbol) delivers
+/// token-only against the pool and lane verifiers.
+#[test]
+fn test_execute_token_only_with_gas_to_non_receivers_delivers_tokens() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let owner = Address::generate(&env);
+
+    let rmn_remote_id = env.register(
+        RmnRemoteContract,
+        (&owner, &soroban_sdk::Vec::<Address>::new(&env)),
+    );
+
+    let rmn_proxy_id = env.register(RmnProxyContract, (&owner, &rmn_remote_id));
+
+    let registry_id = env.register(MockTokenAdminRegistry, ());
+    let registry_client = MockTokenAdminRegistryClient::new(&env, &registry_id);
+    let pool_id = env.register(MockTokenPool, ());
+    let pool_client = MockTokenPoolClient::new(&env, &pool_id);
+    registry_client.set_pool(&Address::generate(&env), &pool_id);
+
+    let verifier_id = env.register(MockVerifier, ());
+    let vvr_id = env.register(MockVvr, ());
+    let vvr_client = MockVvrClient::new(&env, &vvr_id);
+    vvr_client.set_verifier(&verifier_id);
+
+    let static_config = StaticConfig {
+        chain_selector: EXEC_TEST_DEST_CHAIN,
+        rmn_proxy: rmn_proxy_id,
+        token_admin_registry: registry_id,
+    };
+
+    let contract_id = env.register(OffRampContract, (&owner, &static_config));
+    let client = OffRampContractClient::new(&env, &contract_id);
+
+    let router = Address::generate(&env);
+    let onramp = sample_onramp_bytes(&env);
+    apply_source_lane(&env, &client, router, vvr_id.clone(), onramp.clone(), true);
+
+    // Real SAC token administered by the mock pool; also a receiver with no CCIP interface.
+    let (sac_address, dest_token_wire) = setup_dest_token(&env, &pool_id);
+
+    let token_receiver_contract = env.register(MockVerifier, ());
+    let token_receiver = offramp_address_field_from_contract(&env, &token_receiver_contract);
+    let mut amount_bytes = [0u8; 32];
+    amount_bytes[31] = 100;
+    let message_for = |seq: u64, gas: u32, receiver: &Bytes| CcipMessageV1 {
+        source_chain_selector: EXEC_TEST_SRC_CHAIN,
+        dest_chain_selector: EXEC_TEST_DEST_CHAIN,
+        sequence_number: seq,
+        execution_gas_limit: 0,
+        ccip_receive_gas_limit: gas,
+        finality: 0,
+        ccv_and_executor_hash: BytesN::from_array(&env, &[0u8; 32]),
+        onramp_address: onramp.clone(),
+        offramp_address: offramp_address_field_from_contract(&env, &contract_id),
+        sender: Bytes::from_array(&env, &[2u8; 20]),
+        receiver: receiver.clone(),
+        dest_blob: Bytes::new(&env),
+        token_transfer: CcipTokenTransferV1 {
+            version: MESSAGE_V1_VERSION,
+            amount: BytesN::from_array(&env, &amount_bytes),
+            source_pool_address: Bytes::from_array(&env, &[0x11u8; 20]),
+            source_token_address: Bytes::from_array(&env, &[0x22u8; 20]),
+            dest_token_address: dest_token_wire.clone(),
+            token_receiver: token_receiver.clone(),
+            extra_data: Bytes::new(&env),
+        }
+        .to_bytes(&env)
+        .unwrap(),
+        data: Bytes::new(&env),
+    };
+
+    let non_receiver_contract = env.register(MockVerifier, ());
+    let receivers = vec![
+        &env,
+        offramp_address_field_from_contract(&env, &non_receiver_contract),
+        undeployed_contract_field(&env, [0xB4u8; 32]),
+        offramp_address_field_from_contract(&env, &sac_address),
+    ];
+
+    let ccvs = vec![&env, vvr_id.clone()];
+    let verifier_results = vec![&env, Bytes::new(&env)];
+
+    for (i, receiver) in receivers.iter().enumerate() {
+        let msg = message_for(i as u64 + 1, 200_000, &receiver);
+        let encoded = msg.to_bytes(&env).unwrap();
+        let message_id = CcipMessageV1::compute_message_id_from_bytes(&env, &encoded);
+
+        let res = client.try_execute(&encoded, &ccvs, &verifier_results, &0u32);
+        assert!(res.is_ok(), "execute must not trap: {:?}", res.err());
+        assert_eq!(
+            client.get_execution_state(&message_id),
+            MessageExecutionState::Success,
+            "a gas-limit token transfer to a non-receiver must deliver token-only (receiver index {i})"
+        );
+        assert_eq!(
+            pool_client.release_count(),
+            i as u32 + 1,
+            "the tokens must be released for receiver index {i}"
+        );
+
+        let (required, optional, threshold) = client.get_ccvs_for_message(&encoded);
+        assert_eq!(required, ccvs);
+        assert_eq!(optional.len(), 0);
+        assert_eq!(threshold, 0);
+    }
+
+    assert_eq!(
+        pool_client.last_receiver(),
+        token_receiver_contract,
+        "the pool must release to the separate token receiver"
+    );
+}
+
+/// A receiver that rejects the consult with a typed error must record a Failure and
+/// release nothing; only a trap or a missing consult symbol falls back to token-only.
+#[test]
+fn test_execute_typed_receiver_config_error_records_failure() {
+    let (env, client, receiver_client, pool_client, vvr_id, receiver_contract) = setup_l10_lane();
+    receiver_client.set_config_error(&true);
+
+    let (_, token_wire) = setup_dest_bnm_token(&env, &pool_client.address);
+    let token_receiver_contract = env.register(MockVerifier, ());
+    let token_receiver = offramp_address_field_from_contract(&env, &token_receiver_contract);
+
+    let mut msg = l10_message(
+        &env,
+        &client.address,
+        &receiver_contract,
+        bnm_token_transfer_field(&env, &token_wire, &token_receiver),
+        Bytes::new(&env),
+    );
+    msg.ccip_receive_gas_limit = 200_000;
+    let encoded = msg.to_bytes(&env).unwrap();
+    let message_id = CcipMessageV1::compute_message_id_from_bytes(&env, &encoded);
+
+    let ccvs = vec![&env, vvr_id.clone()];
+    let verifier_results = vec![&env, Bytes::new(&env)];
+
+    let res = client.try_execute(&encoded, &ccvs, &verifier_results, &0u32);
+    assert!(res.is_ok(), "execute must not trap: {:?}", res.err());
+    let code = last_execution_error_code(&env, &client.address);
+    assert_eq!(
+        client.get_execution_state(&message_id),
+        MessageExecutionState::Failure,
+        "a typed receiver rejection must fail the message, not deliver token-only"
+    );
+    assert_eq!(
+        code,
+        CCIPError::InvalidConfig as u32,
+        "the receiver's typed error must surface"
+    );
+    assert_eq!(
+        pool_client.release_count(),
+        0,
+        "no tokens may move on a receiver rejection"
+    );
+
+    match client.try_get_ccvs_for_message(&encoded) {
+        Err(Ok(e)) => assert_eq!(e, CCIPError::InvalidConfig),
+        other => panic!(
+            "the view must fail with the receiver's error, got {:?}",
+            other
+        ),
+    }
+}
+
 /// Option B: a payload-carrying message to an undeployed `C…` receiver records a
 /// retryable `Failure` BEFORE token movement (deploy-later flows still deliver on
 /// re-execution). The payload was paid for, so it is never silently dropped, and
@@ -3628,11 +3798,26 @@ impl TestReceiver {
             .set(&Symbol::new(&env, "shouldfail"), &should_fail);
     }
 
+    /// Make the offramp consult return a typed error (receiver rejects the message).
+    pub fn set_config_error(env: Env, fail: bool) {
+        env.storage()
+            .instance()
+            .set(&Symbol::new(&env, "cfgerr"), &fail);
+    }
+
     pub fn get_ccvs_and_finality_config(
         env: Env,
         _source_chain_selector: u64,
         _sender: Bytes,
     ) -> Result<CcvsAndFinalityConfig, CCIPError> {
+        let config_error: bool = env
+            .storage()
+            .instance()
+            .get(&Symbol::new(&env, "cfgerr"))
+            .unwrap_or(false);
+        if config_error {
+            return Err(CCIPError::InvalidConfig);
+        }
         let allowed_finality_config: u32 = env
             .storage()
             .instance()
