@@ -71,13 +71,17 @@ func TestChainListNodeStatuses(t *testing.T) {
 		require.Equal(t, "primary", statuses[0].Name)
 		require.Equal(t, "Undialed", statuses[0].State)
 		require.Contains(t, statuses[0].Config, "primary")
-		require.Contains(t, statuses[0].Config, "http://localhost:8000")
+		// node URLs may carry credentials or API keys, so they are redacted in status output
+		require.NotContains(t, statuses[0].Config, "localhost:8000")
+		require.Contains(t, statuses[0].Config, "xxxxx")
 
 		require.Equal(t, chainsel.STELLAR_TESTNET.ChainID, statuses[1].ChainID)
 		require.Equal(t, "secondary", statuses[1].Name)
 		require.Equal(t, "Undialed", statuses[1].State)
 		require.Contains(t, statuses[1].Config, "secondary")
-		require.Contains(t, statuses[1].Config, "http://localhost:8001")
+		// node URLs may carry credentials or API keys, so they are redacted in status output
+		require.NotContains(t, statuses[1].Config, "localhost:8001")
+		require.Contains(t, statuses[1].Config, "xxxxx")
 	})
 
 	t.Run("paginates configured nodes", func(t *testing.T) {
