@@ -69,6 +69,11 @@ func upgradeContractRef(
 	if err != nil {
 		return evmcontract.WriteOutput{}, fmt.Errorf("upgrade %s: %w", cid, err)
 	}
+	// A wasm without an `upgrade` export is a one-way door: once installed,
+	// the contract can never be upgraded again. Verify before uploading.
+	if err := stellarutil.EnsureWasmExport(wasmPath, "upgrade"); err != nil {
+		return evmcontract.WriteOutput{}, fmt.Errorf("upgrade %s: %w", cid, err)
+	}
 	hash, err := uploader.UploadContractWASM(ctx, wasmPath)
 	if err != nil {
 		return evmcontract.WriteOutput{}, fmt.Errorf("upload wasm for %s: %w", cid, err)
