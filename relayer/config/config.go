@@ -19,8 +19,10 @@ const ChainFamilyName = "stellar"
 
 // Node represents a single Soroban RPC endpoint.
 type Node struct {
-	Name *string       `toml:"Name"`
-	URL  *clconfig.URL `toml:"URL"`
+	Name *string `toml:"Name"`
+	// URL is a SecretURL so that String/MarshalText/GoString and parse errors never expose
+	// userinfo or path/query API keys. Use URL.URL() only where the endpoint is dialed.
+	URL *clconfig.SecretURL `toml:"URL"`
 	// Order is the node priority used as a tiebreak by the multinode selector (lower wins on
 	// equal head). Defaults to 0 when unset.
 	Order *int32 `toml:"Order"`
