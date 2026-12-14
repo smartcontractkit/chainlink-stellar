@@ -403,6 +403,22 @@ var GetRouter = cldfops.NewOperation(
 	},
 )
 
+// GetRampRegistryInput identifies a pool RampRegistry read.
+type GetRampRegistryInput struct {
+	ContractID string `json:"contract_id"`
+}
+
+// GetRampRegistry reads pool `get_ramp_registry`; nil means no registry is set.
+var GetRampRegistry = cldfops.NewOperation(
+	"token-pool:get-ramp-registry",
+	stellarops.ContractDeploymentVersion,
+	"Reads the RampRegistry of a token pool",
+	func(b cldfops.Bundle, d stellardeps.StellarDeps, in GetRampRegistryInput) (*string, error) {
+		c := tpoolbindings.NewTokenPoolClient(d.Invoker, in.ContractID)
+		return c.GetRampRegistry(b.GetContext())
+	},
+)
+
 // GetFeeAdminInput identifies a pool fee-admin read.
 type GetFeeAdminInput struct {
 	ContractID string `json:"contract_id"`

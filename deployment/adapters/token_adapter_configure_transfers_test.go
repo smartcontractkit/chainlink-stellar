@@ -1,6 +1,7 @@
 package adapters
 
 import (
+	"bytes"
 	"math/big"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	chainsel "github.com/smartcontractkit/chain-selectors"
+	"github.com/stellar/go-stellar-sdk/strkey"
 
 	"github.com/smartcontractkit/chainlink-ccip/deployment/deploy"
 	tokens "github.com/smartcontractkit/chainlink-ccip/deployment/tokens"
@@ -19,6 +21,8 @@ import (
 	cldf_ops "github.com/smartcontractkit/chainlink-deployments-framework/operations"
 
 	aphbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/advanced_pool_hooks"
+	rrbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/ramp_registry"
+	routerbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/router"
 	tarbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/token_admin_registry"
 	tpoolbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/token_pool"
 	scval "github.com/smartcontractkit/chainlink-stellar/bindings/scval"
@@ -113,8 +117,11 @@ func stubPoolReads(t *testing.T, inv *operationstest.RecordingInvoker, f configu
 	return stubTarConfig(t, stubTarOwner(inv, f, f.deployer), f, tarbindings.TokenConfig{})
 }
 
-// stubPoolOwner stubs the pool owner and rate-limit admin reads.
+// stubPoolOwner stubs the pool owner and rate-limit admin reads, and a pool
+// with no RampRegistry (later stubs for the same contract+fn override it).
 func stubPoolOwner(inv *operationstest.RecordingInvoker, f configureFixtures, owner string) *operationstest.RecordingInvoker {
+	noRegistry := scval.VoidScVal()
+	inv = inv.WithSimulateResultForContract(f.pool, "get_ramp_registry", &noRegistry)
 	v := scval.AddressToScVal(owner)
 	inv = inv.WithSimulateResultForContract(f.pool, "owner", &v)
 	return inv.WithSimulateResultForContract(f.pool, "get_rate_limit_admin", &v)
@@ -1064,7 +1071,11 @@ func TestRemoteTokenWireBytes(t *testing.T) {
 	}{
 		{name: "evm native passes through", sel: evmSel, token: raw20, want: raw20},
 		{name: "evm zero-padded trims to native", sel: evmSel, token: padded, want: raw20},
-		{name: "stellar native passes through", sel: stellarSel, token: padded, want: padded},
+		{name: "stellar raw id encodes to strkey", sel: stellarSel, token: raw32, want: []byte(strkey.MustEncode(strkey.VersionByteContract, raw32))},
+		{name: "stellar zero-padded id encodes to strkey", sel: stellarSel, token: padded, want: []byte(strkey.MustEncode(strkey.VersionByteContract, padded))},
+		{name: "stellar strkey passes through", sel: stellarSel, token: []byte(strkey.MustEncode(strkey.VersionByteContract, raw32)), want: []byte(strkey.MustEncode(strkey.VersionByteContract, raw32))},
+		{name: "stellar non-strkey 56 errors", sel: stellarSel, token: bytes.Repeat([]byte{0x41}, 56), wantErr: "not a contract strkey"},
+		{name: "stellar wrong length errors", sel: stellarSel, token: raw20, wantErr: "want a 56-byte strkey or a raw 32-byte id"},
 		{name: "non-evm 32-byte native passes through", sel: solanaSel, token: raw32, want: raw32},
 		{name: "non-evm wrong length errors", sel: solanaSel, token: raw20, wantErr: "want the family-native"},
 		{name: "wrong length errors", sel: evmSel, token: make([]byte, 24), wantErr: "want the family-native"},
@@ -1084,4 +1095,107 @@ func TestRemoteTokenWireBytes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestConfigureTokenForTransfers_SyncsRampRegistry covers the pool's
+// RampRegistry sync: the Router's lane ramps for each configured remote are
+// mirrored into the registry when missing, a synced registry is left alone,
+// and a pool without a registry is skipped.
+func TestConfigureTokenForTransfers_SyncsRampRegistry(t *testing.T) {
+	t.Parallel()
+	f := newConfigureFixtures(t)
+	registry := stellarutil.MustGenerateMockContractID("deployer", "cfg-test-ramp-registry")
+	router := stellarutil.MustGenerateMockContractID("deployer", "cfg-test-router")
+	onRamp := stellarutil.MustGenerateMockContractID("deployer", "cfg-test-onramp")
+	offRamp := stellarutil.MustGenerateMockContractID("deployer", "cfg-test-offramp")
+	otherOffRamp := stellarutil.MustGenerateMockContractID("deployer", "cfg-test-other-offramp")
+	const otherRemote = uint64(7)
+
+	input := tokens.ConfigureTokenForTransfersInput{
+		ChainSelector:               42,
+		TokenPoolAddress:            f.poolHex,
+		TokenAddress:                f.tokenHex,
+		PoolType:                    bmpops.ContractType,
+		TokenRef:                    datastore.AddressRef{Address: f.tokenHex},
+		ExistingDataStore:           tarDS(t, f),
+		SkipTokenAdminRegistrySetup: true,
+		RemoteChains: map[uint64]tokens.RemoteChainConfig[[]byte, string]{
+			testRemoteSel: {RemotePool: f.evmRemote, RemoteToken: f.evmRemoteToken, RemoteDecimals: 18},
+		},
+	}
+
+	// configuredLane stubs a pool whose lane to testRemoteSel is already set
+	// up, pointing at the given registry (void when empty), with the Router
+	// routing testRemoteSel through onRamp/offRamp.
+	configuredLane := func(registryID string) *operationstest.RecordingInvoker {
+		inv := stubPoolReads(t, operationstest.NewRecordingInvoker(), f)
+		supported := scval.BoolToScVal(true)
+		inv = inv.WithSimulateResultForContract(f.pool, "is_supported_chain", &supported)
+		remoteToken := scval.BytesToScVal(f.evmRemoteToken)
+		inv = inv.WithSimulateResultForContract(f.pool, "get_remote_token", &remoteToken)
+		remotePools := scval.VecToScVal([]xdr.ScVal{scval.BytesToScVal(common.LeftPadBytes(f.evmRemote, 32))})
+		inv = inv.WithSimulateResultForContract(f.pool, "get_remote_pools", &remotePools)
+		registryVal := scval.VoidScVal()
+		if registryID != "" {
+			registryVal = scval.AddressToScVal(registryID)
+		}
+		inv = inv.WithSimulateResultForContract(f.pool, "get_ramp_registry", &registryVal)
+		routerVal := scval.AddressToScVal(router)
+		inv = inv.WithSimulateResultForContract(f.pool, "get_router", &routerVal)
+		onRampVal := scval.AddressToScVal(onRamp)
+		inv = inv.WithSimulateResultForContract(router, "get_onramp", &onRampVal)
+		routerOffRamps := scval.StructSliceToScVal([]routerbindings.OffRampEntry{
+			{SourceChainSelector: otherRemote, Offramp: otherOffRamp},
+			{SourceChainSelector: testRemoteSel, Offramp: offRamp},
+		})
+		inv = inv.WithSimulateResultForContract(router, "get_offramps", &routerOffRamps)
+		owner := scval.AddressToScVal(f.deployer)
+		return inv.WithSimulateResultForContract(registry, "owner", &owner)
+	}
+	stubRegistry := func(inv *operationstest.RecordingInvoker, onRamps []rrbindings.OnRampEntry, offRamps []rrbindings.OffRampEntry) {
+		on := scval.StructSliceToScVal(onRamps)
+		off := scval.StructSliceToScVal(offRamps)
+		inv.WithSimulateResultForContract(registry, "get_onramps", &on).
+			WithSimulateResultForContract(registry, "get_offramps", &off)
+	}
+
+	t.Run("empty registry gets the Router's lane ramps", func(t *testing.T) {
+		t.Parallel()
+		inv := configuredLane(registry)
+		stubRegistry(inv, nil, nil)
+		_, err := configureTokenForTransfers(operationstest.NewBundle(t), stellardeps.StellarDeps{Invoker: inv}, f.deployer, input)
+		require.NoError(t, err)
+
+		onRampWrites := recordsFor(inv, "apply_onramp_updates")
+		require.Len(t, onRampWrites, 1)
+		require.Equal(t, registry, onRampWrites[0].ContractID)
+		require.Equal(t, scval.StructSliceToScVal([]rrbindings.OnRampUpdate{{DestChainSelector: testRemoteSel, Onramp: &onRamp}}), onRampWrites[0].Args[0])
+
+		offRampWrites := recordsFor(inv, "apply_offramp_updates")
+		require.Len(t, offRampWrites, 1)
+		require.Equal(t, registry, offRampWrites[0].ContractID)
+		require.Equal(t, scval.StructSliceToScVal([]rrbindings.OffRampUpdate{{SourceChainSelector: testRemoteSel, Offramp: offRamp, Enabled: true}}), offRampWrites[0].Args[0])
+	})
+
+	t.Run("synced registry is left alone", func(t *testing.T) {
+		t.Parallel()
+		inv := configuredLane(registry)
+		stubRegistry(inv,
+			[]rrbindings.OnRampEntry{{DestChainSelector: testRemoteSel, Onramp: onRamp}},
+			[]rrbindings.OffRampEntry{{SourceChainSelector: testRemoteSel, Offramp: offRamp}})
+		_, err := configureTokenForTransfers(operationstest.NewBundle(t), stellardeps.StellarDeps{Invoker: inv}, f.deployer, input)
+		require.NoError(t, err)
+		require.Empty(t, recordsFor(inv, "apply_onramp_updates"))
+		require.Empty(t, recordsFor(inv, "apply_offramp_updates"))
+	})
+
+	t.Run("pool without a registry is skipped", func(t *testing.T) {
+		t.Parallel()
+		inv := configuredLane("")
+		_, err := configureTokenForTransfers(operationstest.NewBundle(t), stellardeps.StellarDeps{Invoker: inv}, f.deployer, input)
+		require.NoError(t, err)
+		for _, r := range inv.Records() {
+			require.NotEqual(t, registry, r.ContractID, "no registry call expected, got %s", r.Fn)
+		}
+	})
 }

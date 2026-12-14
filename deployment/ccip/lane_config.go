@@ -11,10 +11,23 @@ import (
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
 )
 
-// StellarAddressByteLen is the canonical length (bytes) for Stellar contract/account IDs in lane configs.
+// StellarAddressByteLen is the length (bytes) of the RAW Stellar contract/account
+// key: the source-side and datastore form (message sender, source pool/token,
+// datastore 0x-hex storage). Destination-side lane-config addresses are strkeys
+// — see StellarStrkeyAddressByteLen.
 const StellarAddressByteLen = 32
 
-// AddressBytesLength returns the expected encoded address length for a CCIP chain selector.
+// StellarStrkeyAddressByteLen is the wire length of a Stellar destination
+// address: the ASCII strkey string (`C…`/`G…`, Option B —
+// docs/token-receiver-encoding-options.md). Lane-config receivers,
+// token receivers, dest tokens, and the OffRamp bytes in a remote OnRamp's
+// DestChainConfig (which must match its `addressBytesLength`) use this form.
+const StellarStrkeyAddressByteLen = 56
+
+// AddressBytesLength returns the expected RAW byte length for a CCIP chain
+// selector's native address as stored in the datastore (Stellar raw key, EVM
+// 20 bytes). Lane-config destination length for Stellar is the strkey form —
+// see StellarStrkeyAddressByteLen.
 func AddressBytesLength(selector uint64) (uint32, error) {
 	family, err := chainsel.GetSelectorFamily(selector)
 	if err != nil {

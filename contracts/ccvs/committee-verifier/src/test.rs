@@ -1773,7 +1773,9 @@ fn test_apply_signature_configs_rejects_threshold_exceeding_signers() {
 fn test_apply_signature_configs_rejects_duplicate_signers() {
     let (env, client, _owner, ..) = setup();
 
-    let pk = BytesN::from_array(&env, &[7u8; 32]);
+    let mut pk = [0u8; 32];
+    pk[12..].fill(7);
+    let pk = BytesN::from_array(&env, &pk);
     let mut signers = SorobanVec::new(&env);
     signers.push_back(pk.clone());
     signers.push_back(pk);
@@ -1792,15 +1794,67 @@ fn test_apply_signature_configs_rejects_duplicate_signers() {
 fn test_apply_signature_configs_rejects_unordered_signers() {
     let (env, client, _owner, ..) = setup();
 
-    let hi = BytesN::from_array(&env, &[0xFFu8; 32]);
-    let lo = BytesN::from_array(&env, &[0x00u8; 32]);
+    let mut hi = [0u8; 32];
+    hi[12..].fill(0xFF);
+    let mut lo = [0u8; 32];
+    lo[12..].fill(0x07);
     let mut signers = SorobanVec::new(&env);
-    signers.push_back(hi);
-    signers.push_back(lo);
+    signers.push_back(BytesN::from_array(&env, &hi));
+    signers.push_back(BytesN::from_array(&env, &lo));
 
     let cfg = SignatureQuorumConfig {
         source_chain_selector: 303,
         threshold: 1,
+        signers,
+    };
+
+    client.apply_signature_configs(&vec![&env], &vec![&env, cfg]);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #18)")] // InvalidSignaturePubkey
+fn test_apply_signature_configs_rejects_non_padded_signer() {
+    let (env, client, _owner, ..) = setup();
+
+    // Right-padded encoding of the last signer: sorts ascending, but recovery
+    // only ever yields left-zero-padded identities, so it can never match.
+    let pairs = sorted_signers_from_seeds(&[21, 23]);
+    let mut signers = SorobanVec::new(&env);
+    for (i, (_, addr)) in pairs.iter().enumerate() {
+        let mut entry = *addr;
+        if i == pairs.len() - 1 {
+            entry = [0u8; 32];
+            entry[..20].copy_from_slice(&addr[12..]);
+        }
+        signers.push_back(BytesN::from_array(&env, &entry));
+    }
+
+    let cfg = SignatureQuorumConfig {
+        source_chain_selector: 304,
+        threshold: 2,
+        signers,
+    };
+
+    client.apply_signature_configs(&vec![&env], &vec![&env, cfg]);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #18)")] // InvalidSignaturePubkey
+fn test_apply_signature_configs_rejects_zero_signer() {
+    let (env, client, _owner, ..) = setup();
+
+    // All-zero sorts first, so ordering checks pass; EVM parity rejects it
+    // (SignatureQuorumValidator.sol SignerCannotBeZeroAddress).
+    let pairs = sorted_signers_from_seeds(&[21, 23]);
+    let mut signers = SorobanVec::new(&env);
+    signers.push_back(BytesN::from_array(&env, &[0u8; 32]));
+    for (_, addr) in pairs.iter() {
+        signers.push_back(BytesN::from_array(&env, addr));
+    }
+
+    let cfg = SignatureQuorumConfig {
+        source_chain_selector: 305,
+        threshold: 2,
         signers,
     };
 
@@ -1933,6 +1987,78 @@ fn test_verify_message_fails_with_unknown_signer() {
     let signed_bytes: [u8; 32] = signed_hash.to_array();
 
     let wire = [outsider[0].clone()];
+    let sig_payload = signature_payload_valid(&wire, &signed_bytes);
+    let verifier_results = build_verifier_results(&env, &sig_payload);
+
+    client.verify_message(&source_chain, &message_hash, &verifier_results);
+}
+
+#[test]
+fn test_verify_message_ignores_extra_signers_beyond_threshold() {
+    // EVM SignatureQuorumValidator parity: only the first `threshold`
+    // signatures are validated, so a rotation-skew extra signer sorting
+    // beyond the window must not reject an otherwise-quorate result.
+    let (env, client, _owner, ..) = setup();
+
+    let source_chain: u64 = 406;
+    // 4 signers sorted by address; the on-chain set drops the largest.
+    let pairs = sorted_signers_from_seeds(&[151, 157, 163, 167]);
+    let mut onchain = pairs.clone();
+    onchain.pop();
+    let cfg = SignatureQuorumConfig {
+        source_chain_selector: source_chain,
+        threshold: 2,
+        signers: signers_to_soroban_vec(&env, &onchain),
+    };
+    client.apply_signature_configs(&vec![&env], &vec![&env, cfg]);
+
+    let message_hash = BytesN::from_array(&env, &[0x44u8; 32]);
+    let signed_hash = keccak_signed_hash(&env, &message_hash);
+    let signed_bytes: [u8; 32] = signed_hash.to_array();
+
+    // Aggregator sends all four; the extra signer sorts last, beyond the window.
+    let wire = [
+        pairs[0].clone(),
+        pairs[1].clone(),
+        pairs[2].clone(),
+        pairs[3].clone(),
+    ];
+    let sig_payload = signature_payload_valid(&wire, &signed_bytes);
+    let verifier_results = build_verifier_results(&env, &sig_payload);
+
+    client.verify_message(&source_chain, &message_hash, &verifier_results);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #72)")] // UnexpectedSigner
+fn test_verify_message_fails_with_extra_signer_inside_threshold_window() {
+    // EVM parity is positional, not skip-and-continue: an out-of-set signer
+    // among the first `threshold` signatures still rejects the result.
+    let (env, client, _owner, ..) = setup();
+
+    let source_chain: u64 = 407;
+    // 4 signers sorted by address; the on-chain set drops the smallest.
+    let pairs = sorted_signers_from_seeds(&[173, 179, 181, 191]);
+    let mut onchain = pairs.clone();
+    onchain.remove(0);
+    let cfg = SignatureQuorumConfig {
+        source_chain_selector: source_chain,
+        threshold: 2,
+        signers: signers_to_soroban_vec(&env, &onchain),
+    };
+    client.apply_signature_configs(&vec![&env], &vec![&env, cfg]);
+
+    let message_hash = BytesN::from_array(&env, &[0x55u8; 32]);
+    let signed_hash = keccak_signed_hash(&env, &message_hash);
+    let signed_bytes: [u8; 32] = signed_hash.to_array();
+
+    // The extra signer sorts first, inside the first-threshold window.
+    let wire = [
+        pairs[0].clone(),
+        pairs[1].clone(),
+        pairs[2].clone(),
+        pairs[3].clone(),
+    ];
     let sig_payload = signature_payload_valid(&wire, &signed_bytes);
     let verifier_results = build_verifier_results(&env, &sig_payload);
 
@@ -2145,4 +2271,129 @@ fn test_upgrade_by_non_owner_rejected() {
     // Caller is not the owner and the owner does not authorize -> reject before
     // the executable is touched.
     client.upgrade(&hash);
+}
+
+// ============================================================
+// RMN curse checks (global + lane) — NONEVM-7322 / OZ L02
+// ============================================================
+
+/// EVM `GLOBAL_CURSE_SUBJECT = 0x01000000000000000000000000000001`.
+const GLOBAL_CURSE_SUBJECT: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+];
+
+/// 16-byte RMN subject for a chain selector (selector in the low 8 bytes), exactly as
+/// `CurseCheckable::require_chain_not_cursed` constructs it.
+fn rmn_subject(env: &Env, chain_selector: u64) -> BytesN<16> {
+    let mut subject = [0u8; 16];
+    subject[8..16].copy_from_slice(&chain_selector.to_be_bytes());
+    BytesN::from_array(env, &subject)
+}
+
+/// Curse `subject` on the RMN Remote behind `rmn_proxy`.
+fn curse_subject(env: &Env, rmn_proxy: &Address, owner: &Address, subject: BytesN<16>) {
+    let rmn_remote = rmn_proxy::RmnProxyContractClient::new(env, rmn_proxy).get_rmn();
+    rmn_remote::RmnRemoteContractClient::new(env, &rmn_remote).curse(owner, &vec![env, subject]);
+}
+
+fn call_forward_to_verifier(
+    env: &Env,
+    client: &CommitteeVerifierContractClient<'static>,
+    dest_chain: u64,
+) {
+    client.forward_to_verifier(
+        &dest_chain,
+        &Address::generate(env),
+        &BytesN::from_array(env, &[0u8; 32]),
+        &Address::generate(env),
+        &0,
+        &Bytes::new(env),
+    );
+}
+
+/// Configure a 2-of-3 quorum for `source_chain` and return `(message_hash, verifier_results)`
+/// that pass `verify_message` absent any curse, so a curse is the only possible failure reason.
+fn valid_verify_inputs(
+    env: &Env,
+    client: &CommitteeVerifierContractClient<'static>,
+    source_chain: u64,
+) -> (BytesN<32>, Bytes) {
+    let pairs = sorted_signers_from_seeds(&[29, 31, 37]);
+    let signers = signers_to_soroban_vec(env, &pairs);
+    let cfg = SignatureQuorumConfig {
+        source_chain_selector: source_chain,
+        threshold: 2,
+        signers,
+    };
+    client.apply_signature_configs(&vec![env], &vec![env, cfg]);
+
+    let message_hash = BytesN::from_array(env, &[0xabu8; 32]);
+    let signed_hash = keccak_signed_hash(env, &message_hash);
+    let signed_bytes: [u8; 32] = signed_hash.to_array();
+    let wire_subset = [pairs[0].clone(), pairs[1].clone()];
+    let sig_payload = signature_payload_valid(&wire_subset, &signed_bytes);
+    (message_hash, build_verifier_results(env, &sig_payload))
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #47)")] // CursedByRMN
+fn test_forward_to_verifier_reverts_when_dest_chain_cursed() {
+    let (env, client, owner, rmn_proxy, _) = setup();
+    let dest_chain: u64 = 12345;
+    curse_subject(&env, &rmn_proxy, &owner, rmn_subject(&env, dest_chain));
+    call_forward_to_verifier(&env, &client, dest_chain);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #47)")] // CursedByRMN
+fn test_forward_to_verifier_reverts_when_globally_cursed() {
+    let (env, client, owner, rmn_proxy, _) = setup();
+    curse_subject(
+        &env,
+        &rmn_proxy,
+        &owner,
+        BytesN::from_array(&env, &GLOBAL_CURSE_SUBJECT),
+    );
+    call_forward_to_verifier(&env, &client, 12345);
+}
+
+#[test]
+fn test_forward_to_verifier_passes_when_other_chain_cursed() {
+    let (env, client, owner, rmn_proxy, _) = setup();
+    curse_subject(&env, &rmn_proxy, &owner, rmn_subject(&env, 99999));
+    call_forward_to_verifier(&env, &client, 12345);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #47)")] // CursedByRMN
+fn test_verify_message_reverts_when_source_chain_cursed() {
+    let (env, client, owner, rmn_proxy, _) = setup();
+    let source_chain: u64 = 400;
+    let (message_hash, verifier_results) = valid_verify_inputs(&env, &client, source_chain);
+    curse_subject(&env, &rmn_proxy, &owner, rmn_subject(&env, source_chain));
+    client.verify_message(&source_chain, &message_hash, &verifier_results);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #47)")] // CursedByRMN
+fn test_verify_message_reverts_when_globally_cursed() {
+    let (env, client, owner, rmn_proxy, _) = setup();
+    let source_chain: u64 = 400;
+    let (message_hash, verifier_results) = valid_verify_inputs(&env, &client, source_chain);
+    curse_subject(
+        &env,
+        &rmn_proxy,
+        &owner,
+        BytesN::from_array(&env, &GLOBAL_CURSE_SUBJECT),
+    );
+    client.verify_message(&source_chain, &message_hash, &verifier_results);
+}
+
+#[test]
+fn test_verify_message_passes_when_other_chain_cursed() {
+    let (env, client, owner, rmn_proxy, _) = setup();
+    let source_chain: u64 = 400;
+    let (message_hash, verifier_results) = valid_verify_inputs(&env, &client, source_chain);
+    curse_subject(&env, &rmn_proxy, &owner, rmn_subject(&env, 401));
+    client.verify_message(&source_chain, &message_hash, &verifier_results);
 }

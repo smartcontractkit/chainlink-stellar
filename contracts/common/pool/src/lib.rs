@@ -487,6 +487,9 @@ pub trait BaseTokenPool {
                     return Err(CCIPError::InvalidConfig);
                 }
             }
+            if chains.contains(update.remote_chain_selector) {
+                return Err(CCIPError::InvalidRemoteChainConfig);
+            }
 
             let config = RemoteChainConfig {
                 remote_pool_addresses: update.remote_pool_addresses.clone(),
@@ -508,16 +511,7 @@ pub trait BaseTokenPool {
                 &update.inbound_rate_limiter_config,
             )?;
 
-            let mut already_listed = false;
-            for c in chains.iter() {
-                if c == update.remote_chain_selector {
-                    already_listed = true;
-                    break;
-                }
-            }
-            if !already_listed {
-                chains.push_back(update.remote_chain_selector);
-            }
+            chains.push_back(update.remote_chain_selector);
 
             ChainConfiguredEvent {
                 remote_chain_selector: update.remote_chain_selector,

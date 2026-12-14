@@ -202,6 +202,8 @@ pub enum CCIPError {
     PolicyEngineDetachReverted = 806,
     UnsupportedSelector = 807,
     ZeroAddressNotAllowed = 808,
+    ReceiverIsAccount = 809,
+    UnsupportedReceiverStrkey = 810,
 }
 #[soroban_sdk::contracterror]
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]

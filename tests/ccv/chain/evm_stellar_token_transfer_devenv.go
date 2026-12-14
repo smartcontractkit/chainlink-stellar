@@ -17,6 +17,7 @@ import (
 	"github.com/smartcontractkit/chainlink-deployments-framework/deployment"
 	cldf_ops "github.com/smartcontractkit/chainlink-deployments-framework/operations"
 	ccvchainprod "github.com/smartcontractkit/chainlink-stellar/ccv/chain"
+	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
 	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
 )
 
@@ -148,11 +149,17 @@ func (c *Chain) configureEVMPoolRemote(
 	if err != nil {
 		return err
 	}
+	// Remote POOL entries stay raw-32 (padded): they authenticate incoming
+	// Stellar→EVM messages whose source_pool_address is the Stellar OnRamp's
+	// raw contract-id form. The remote TOKEN is destination-side — Option B
+	// stores the Stellar token's ASCII strkey, which the EVM OnRamp carries
+	// into dest_token_address (length-checked against addressBytesLength=56
+	// and strkey-decoded by the Stellar OffRamp).
 	remotePoolBytes, err := paddedAddressBytes(stellarPool)
 	if err != nil {
 		return err
 	}
-	remoteTokenBytes, err := paddedAddressBytes(stellarToken)
+	remoteTokenBytes, err := stellarStrkeyAddressBytes(stellarToken)
 	if err != nil {
 		return err
 	}
@@ -268,6 +275,20 @@ func paddedAddressBytes(ref datastore.AddressRef) ([]byte, error) {
 		return nil, fmt.Errorf("decode address %s: %w", ref.Address, err)
 	}
 	return common.LeftPadBytes(raw, 32), nil
+}
+
+// stellarStrkeyAddressBytes returns a datastore Stellar contract's address in
+// the Option B destination-side wire form: its ASCII C… strkey string bytes
+// (length-checked against StellarStrkeyAddressByteLen).
+func stellarStrkeyAddressBytes(ref datastore.AddressRef) ([]byte, error) {
+	strkeyID, err := scval.HexToContractStrkey(ref.Address)
+	if err != nil {
+		return nil, fmt.Errorf("convert %s %q to contract strkey: %w", ref.Type, ref.Qualifier, err)
+	}
+	if len(strkeyID) != stellarccip.StellarStrkeyAddressByteLen {
+		return nil, fmt.Errorf("strkey %s is %d bytes, want %d", strkeyID, len(strkeyID), stellarccip.StellarStrkeyAddressByteLen)
+	}
+	return []byte(strkeyID), nil
 }
 
 func uint64SliceContains(values []uint64, target uint64) bool {

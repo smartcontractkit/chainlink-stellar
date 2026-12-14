@@ -8,6 +8,7 @@ import (
 	"github.com/Masterminds/semver/v3"
 	"github.com/stellar/go-stellar-sdk/strkey"
 
+	chainsel "github.com/smartcontractkit/chain-selectors"
 	fqopstype "github.com/smartcontractkit/chainlink-ccip/chains/evm/deployment/v2_0_0/operations/fee_quoter"
 	"github.com/smartcontractkit/chainlink-ccip/deployment/fees"
 	"github.com/smartcontractkit/chainlink-ccip/deployment/lanes"
@@ -121,7 +122,13 @@ func tokenFeeConfigToArgs(cfg fqbindings.TokenTransferFeeConfig) fees.TokenTrans
 	}
 }
 
-func (a *StellarFeeAdapter) GetDefaultTokenTransferFeeConfig(_, _ uint64) fees.TokenTransferFeeArgs {
+func (a *StellarFeeAdapter) GetDefaultTokenTransferFeeConfig(_, dst uint64) fees.TokenTransferFeeArgs {
+	destGas := uint32(50_000)
+	// An EVM OffRamp gives the pool's releaseOrMint exactly this much gas; a
+	// BnM pool on Sepolia failed NotEnoughGasForCall below 200000.
+	if family, err := chainsel.GetSelectorFamily(dst); err == nil && family == chainsel.FamilyEVM {
+		destGas = 200_000
+	}
 	return fees.TokenTransferFeeArgs{
 		MinFeeUSDCents: 50,
 		MaxFeeUSDCents: 500,
@@ -129,7 +136,7 @@ func (a *StellarFeeAdapter) GetDefaultTokenTransferFeeConfig(_, _ uint64) fees.T
 		// CCIP_LOCK_OR_BURN_V1_RET_BYTES = 32 (EVM parity; matches the
 		// chain-agnostic default in chainlink-ccip).
 		DestBytesOverhead: 32,
-		DestGasOverhead:   50_000,
+		DestGasOverhead:   destGas,
 		DeciBps:           0,
 		IsEnabled:         true,
 	}

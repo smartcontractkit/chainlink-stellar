@@ -20,6 +20,7 @@ import (
 
 	offrampbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/offramp"
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
+	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
 	stellardeployment "github.com/smartcontractkit/chainlink-stellar/deployment"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/mcmsutil"
 	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
@@ -254,15 +255,17 @@ func (a *StellarChainFamilyAdapter) offRampReadDeps(e cldf.Environment, localCha
 
 // offRampContractID resolves the local chain's OffRamp strkey from the datastore.
 func (a *StellarChainFamilyAdapter) offRampContractID(ds datastore.DataStore, chainSelector uint64) (string, error) {
+	// GetOffRampAddress returns the destination-side form: the ASCII strkey
+	// string bytes themselves (Option B) — exactly the `C…` id needed here.
 	offRampBytes, err := a.GetOffRampAddress(ds, chainSelector)
 	if err != nil {
 		return "", fmt.Errorf("resolve OffRamp on chain %d: %w", chainSelector, err)
 	}
-	offRampID, err := scval.BytesToContractStrkey(offRampBytes)
-	if err != nil {
-		return "", fmt.Errorf("offramp address to strkey for chain %d: %w", chainSelector, err)
+	if len(offRampBytes) != stellarccip.StellarStrkeyAddressByteLen {
+		return "", fmt.Errorf("offramp address for chain %d is %d bytes, want a %d-byte strkey",
+			chainSelector, len(offRampBytes), stellarccip.StellarStrkeyAddressByteLen)
 	}
-	return offRampID, nil
+	return string(offRampBytes), nil
 }
 
 // parseOffRampSourceOnRampAddresses decodes the operator-supplied onramps into

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"sort"
@@ -29,14 +30,21 @@ import (
 	offrampbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/offramp"
 	onrampbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/onramp"
 	routerbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/router"
+	vvrbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/versioned_verifier_resolver"
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/ccip/stellarutil"
 	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	cvops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/committee_verifier"
+	fqops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/fee_quoter"
 	onrampops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/onramp"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/operations/operationstest"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/operations/stellardeps"
+	vvrops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/versioned_verifier_resolver"
 )
+
+// lanesUpdater is the FeeQuoter price updater the lane sequence seeds gas
+// prices as.
+const lanesUpdater = "GB2NMVQ34Q5ZBNAHVFKRFHLSVQFRHIU5HWPKAXXPOIW4QY5JZGFSGHQS"
 
 // lanesFixture holds the deterministic contract IDs and remote address
 // encodings shared by the StellarConfigureChainForLanes tests. The remote
@@ -49,6 +57,7 @@ type lanesFixture struct {
 	feeQuoterID   string
 	executorID    string
 	cvID          string
+	resolverID    string
 	remoteOnRamp  []byte
 	remoteOffRamp []byte
 }
@@ -62,6 +71,7 @@ func newLanesFixture(t *testing.T) lanesFixture {
 		feeQuoterID: contractStrkey(t, 0x04),
 		executorID:  contractStrkey(t, 0x05),
 		cvID:        contractStrkey(t, 0x06),
+		resolverID:  contractStrkey(t, 0x07),
 	}
 	f.remoteOnRamp = make([]byte, 32)
 	for i := range f.remoteOnRamp {
@@ -84,6 +94,29 @@ func lanesRawID(t *testing.T, strkeyID string) []byte {
 func lanesHexID(t *testing.T, strkeyID string) string {
 	t.Helper()
 	return "0x" + hex.EncodeToString(lanesRawID(t, strkeyID))
+}
+
+// The local OffRamp arrives from two producers: this repo's lane-config
+// adapter (raw 32-byte id) and the shared lanes framework calling the family
+// adapter's GetOffRampAddress (the Option B strkey form). Both must resolve to
+// the same strkey — the CI failure that motivated this ran the strkey form
+// into the raw-only parser.
+func TestOffRampStrkeyFromWireBytes(t *testing.T) {
+	id := contractStrkey(t, 0x03)
+
+	got, err := offRampStrkeyFromWireBytes(lanesRawID(t, id))
+	require.NoError(t, err)
+	require.Equal(t, id, got, "raw 32-byte form must resolve to the strkey")
+
+	got, err = offRampStrkeyFromWireBytes([]byte(id))
+	require.NoError(t, err)
+	require.Equal(t, id, got, "strkey form must pass through as-is")
+
+	_, err = offRampStrkeyFromWireBytes(bytes.Repeat([]byte{0x03}, 56))
+	require.Error(t, err, "56 bytes that are not a strkey must be rejected")
+
+	_, err = offRampStrkeyFromWireBytes(make([]byte, 40))
+	require.Error(t, err, "other lengths must be rejected")
 }
 
 func lanesBoolPtr(v bool) *bool    { return &v }
@@ -138,13 +171,23 @@ func (f lanesFixture) input(t *testing.T, mutate func(in *ccvadapters.ConfigureC
 			},
 		},
 		CommitteeVerifiers: []ccvadapters.CommitteeVerifierConfig[datastore.AddressRef]{{
-			CommitteeVerifier: []datastore.AddressRef{{
-				Type:          "CommitteeVerifier",
-				Address:       lanesHexID(t, f.cvID),
-				ChainSelector: characterizationSelector,
-			}},
+			CommitteeVerifier: []datastore.AddressRef{
+				{
+					Type:          "CommitteeVerifier",
+					Address:       lanesHexID(t, f.cvID),
+					ChainSelector: characterizationSelector,
+				},
+				{
+					Type:          "CommitteeVerifierResolver",
+					Address:       lanesHexID(t, f.resolverID),
+					ChainSelector: characterizationSelector,
+				},
+			},
 			RemoteChains: map[uint64]ccvadapters.CommitteeVerifierRemoteChainConfig{
 				characterizationRemoteSel: {
+					FeeUSDCents:        3,
+					GasForVerification: 75_000,
+					PayloadSizeBytes:   390,
 					SignatureConfig: ccvadapters.CommitteeVerifierSignatureQuorumConfig{
 						Signers: []string{
 							"0x1111111111111111111111111111111111111111",
@@ -196,7 +239,9 @@ func stubLanesNotConfigured(t *testing.T, inv *operationstest.RecordingInvoker, 
 		WithSimulateErrorForContract(f.onRampID, "get_dest_chain_config", notConfiguredErr(stellarops.DestinationChainNotSupportedCode)).
 		WithSimulateErrorForContract(f.feeQuoterID, "get_dest_chain_config", notConfiguredErr(stellarops.DestinationChainNotEnabledCode)).
 		WithSimulateErrorForContract(f.executorID, "get_dest_chain_config", notConfiguredErr(stellarops.DestinationChainNotEnabledCode)).
-		WithSimulateErrorForContract(f.cvID, "get_signature_config", notConfiguredErr(stellarops.SourceSignersNotConfiguredCode))
+		WithSimulateErrorForContract(f.cvID, "get_signature_config", notConfiguredErr(stellarops.SourceSignersNotConfiguredCode)).
+		WithSimulateErrorForContract(f.cvID, "get_remote_chain_config", notConfiguredErr(stellarops.RemoteChainNotSupportedCode)).
+		WithSimulateResultForContract(f.resolverID, "get_all_outbound_implementations", lanesScVal(t, scval.StructSliceToScVal([]vvrbindings.OutboundImplementationArgs{}), nil))
 }
 
 // lanesDesired returns the on-chain state the sequence is expected to leave
@@ -256,6 +301,19 @@ func (f lanesFixture) lanesDesiredQuorum() cvbindings.SignatureQuorumConfig {
 	}
 }
 
+// lanesDesiredCVRemote returns the committee verifier remote chain config the
+// fixture input writes for the remote chain.
+func (f lanesFixture) lanesDesiredCVRemote() cvbindings.RemoteChainConfig {
+	router := f.routerID
+	return cvbindings.RemoteChainConfig{
+		RemoteChainSelector: characterizationRemoteSel,
+		FeeUsdCents:         3,
+		GasForVerification:  75_000,
+		PayloadSizeBytes:    390,
+		Router:              &router,
+	}
+}
+
 // stubLanesConfigured stubs every lane read with the fixture's desired state,
 // i.e. an already-configured chain.
 func stubLanesConfigured(t *testing.T, inv *operationstest.RecordingInvoker, f lanesFixture) {
@@ -271,7 +329,11 @@ func stubLanesConfigured(t *testing.T, inv *operationstest.RecordingInvoker, f l
 		WithSimulateResultForContract(f.onRampID, "get_dest_chain_config", lanesStructVal(t, onRampCfg)).
 		WithSimulateResultForContract(f.executorID, "get_dest_chain_config", lanesStructVal(t, execCfg)).
 		WithSimulateResultForContract(f.feeQuoterID, "get_dest_chain_config", lanesStructVal(t, fqCfg)).
-		WithSimulateResultForContract(f.cvID, "get_signature_config", lanesStructVal(t, f.lanesDesiredQuorum()))
+		WithSimulateResultForContract(f.cvID, "get_signature_config", lanesStructVal(t, f.lanesDesiredQuorum())).
+		WithSimulateResultForContract(f.cvID, "get_remote_chain_config", lanesStructVal(t, f.lanesDesiredCVRemote())).
+		WithSimulateResultForContract(f.resolverID, "get_all_outbound_implementations", lanesScVal(t, scval.StructSliceToScVal([]vvrbindings.OutboundImplementationArgs{
+			{DestChainSelector: characterizationRemoteSel, Verifier: f.cvID},
+		}), nil))
 }
 
 func lanesBundle(t *testing.T) (cldf_ops.Bundle, *cldf_ops.MemoryReporter) {
@@ -317,7 +379,7 @@ func TestStellarConfigureChainForLanesOpTrace(t *testing.T) {
 	deps := stellardeps.StellarDeps{Invoker: inv}
 
 	b, reporter := lanesBundle(t)
-	_, err := runStellarConfigureChainForLanes(b, deps, f.input(t, nil))
+	_, err := runStellarConfigureChainForLanes(b, deps, lanesUpdater, f.input(t, nil))
 	require.NoError(t, err)
 
 	reports, err := reporter.GetReports()
@@ -356,7 +418,7 @@ func TestStellarConfigureChainForLanesIdempotent(t *testing.T) {
 	b, reporter := lanesBundle(t)
 	// The CV signature quorum is now read-before-write too, so the full input
 	// (verifiers included) must emit nothing but reads on a configured chain.
-	_, err := runStellarConfigureChainForLanes(b, deps, f.input(t, nil))
+	_, err := runStellarConfigureChainForLanes(b, deps, lanesUpdater, f.input(t, nil))
 	require.NoError(t, err)
 
 	ids := lanesOpIDs(t, reporter)
@@ -390,7 +452,7 @@ func TestStellarConfigureChainForLanesAllowedFinality(t *testing.T) {
 		stubCurrentFinality(inv, 0)
 
 		b, reporter := lanesBundle(t)
-		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, f.input(t, withFinality))
+		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, lanesUpdater, f.input(t, withFinality))
 		require.NoError(t, err)
 		require.True(t, lanesHasOp(lanesOpIDs(t, reporter), "committee-verifier:set-allowed-finality-config"),
 			"an on-chain value of 0 with a non-zero desired config must emit the set")
@@ -402,7 +464,7 @@ func TestStellarConfigureChainForLanesAllowedFinality(t *testing.T) {
 		stubCurrentFinality(inv, FamilyDefaultAllowedFinality)
 
 		b, reporter := lanesBundle(t)
-		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, f.input(t, withFinality))
+		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, lanesUpdater, f.input(t, withFinality))
 		require.NoError(t, err)
 		require.False(t, lanesHasOp(lanesOpIDs(t, reporter), "committee-verifier:set-allowed-finality-config"),
 			"a matching on-chain value must not emit the set")
@@ -416,11 +478,148 @@ func TestStellarConfigureChainForLanesAllowedFinality(t *testing.T) {
 		stubLanesNotConfigured(t, inv, f)
 
 		b, reporter := lanesBundle(t)
-		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, f.input(t, nil))
+		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, lanesUpdater, f.input(t, nil))
 		require.NoError(t, err)
 		for _, id := range lanesOpIDs(t, reporter) {
 			require.NotContains(t, id, "allowed-finality", "zero input config must not touch the verifier, got op %s", id)
 		}
+	})
+}
+
+// lanesOpInput decodes the input of the one report with the given op ID, or
+// returns false when the op did not run.
+func lanesOpInput[T any](t *testing.T, reporter *cldf_ops.MemoryReporter, id string) (T, bool) {
+	t.Helper()
+	var out T
+	reports, err := reporter.GetReports()
+	require.NoError(t, err)
+	for _, r := range reports {
+		if r.Def.ID != id {
+			continue
+		}
+		raw, err := json.Marshal(r.Input)
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(raw, &out))
+		return out, true
+	}
+	return out, false
+}
+
+// TestStellarConfigureChainForLanesVerifierRemoteWiring covers the committee
+// verifier remote chain config and the resolver outbound route: both are
+// written from the input when missing, and an existing entry is left alone.
+func TestStellarConfigureChainForLanesVerifierRemoteWiring(t *testing.T) {
+	f := newLanesFixture(t)
+
+	t.Run("missing entries are written from the input", func(t *testing.T) {
+		inv := operationstest.NewRecordingInvoker()
+		stubLanesNotConfigured(t, inv, f)
+
+		b, reporter := lanesBundle(t)
+		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, lanesUpdater, f.input(t, nil))
+		require.NoError(t, err)
+
+		cfg, ok := lanesOpInput[cvops.ApplyRemoteChainCfgUpdatesInput](t, reporter, "committee-verifier:apply-remote-chain-cfg-updates")
+		require.True(t, ok, "missing verifier remote config must be written")
+		require.Equal(t, f.cvID, cfg.ContractID)
+		require.Equal(t, []cvbindings.RemoteChainConfig{f.lanesDesiredCVRemote()}, cfg.Configs)
+
+		route, ok := lanesOpInput[vvrops.ApplyOutboundImplUpdatesInput](t, reporter, "versioned-verifier-resolver:apply-outbound-impl-updates")
+		require.True(t, ok, "missing resolver outbound route must be written")
+		require.Equal(t, f.resolverID, route.ContractID)
+		cvID := f.cvID
+		require.Equal(t, []vvrbindings.OutboundImplementationUpdate{{DestChainSelector: characterizationRemoteSel, Verifier: &cvID}}, route.Implementations)
+	})
+
+	t.Run("existing entries are preserved", func(t *testing.T) {
+		inv := operationstest.NewRecordingInvoker()
+		stubLanesNotConfigured(t, inv, f)
+		handTuned := f.lanesDesiredCVRemote()
+		handTuned.GasForVerification = 120_000
+		otherVerifier := contractStrkey(t, 0x08)
+		inv.
+			WithSimulateResultForContract(f.cvID, "get_remote_chain_config", lanesStructVal(t, handTuned)).
+			WithSimulateResultForContract(f.resolverID, "get_all_outbound_implementations", lanesScVal(t, scval.StructSliceToScVal([]vvrbindings.OutboundImplementationArgs{
+				{DestChainSelector: characterizationRemoteSel, Verifier: otherVerifier},
+			}), nil))
+
+		b, reporter := lanesBundle(t)
+		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, lanesUpdater, f.input(t, nil))
+		require.NoError(t, err)
+
+		ids := lanesOpIDs(t, reporter)
+		require.False(t, lanesHasOp(ids, "committee-verifier:apply-remote-chain-cfg-updates"))
+		require.False(t, lanesHasOp(ids, "versioned-verifier-resolver:apply-outbound-impl-updates"))
+	})
+
+	t.Run("missing resolver ref fails", func(t *testing.T) {
+		inv := operationstest.NewRecordingInvoker()
+		stubLanesNotConfigured(t, inv, f)
+
+		b, _ := lanesBundle(t)
+		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, lanesUpdater, f.input(t, func(in *ccvadapters.ConfigureChainForLanesInput) {
+			in.CommitteeVerifiers[0].CommitteeVerifier = in.CommitteeVerifiers[0].CommitteeVerifier[:1]
+		}))
+		require.ErrorContains(t, err, "CommitteeVerifierResolver")
+	})
+}
+
+// TestStellarConfigureChainForLanesGasPriceSeed covers the FeeQuoter gas price
+// seed: the input price is written only when the on-chain price is zero, so a
+// price the offchain updater set is never replaced.
+func TestStellarConfigureChainForLanesGasPriceSeed(t *testing.T) {
+	f := newLanesFixture(t)
+	inputPrice := big.NewInt(100_000_000_000_000)
+	withInputPrice := func(in *ccvadapters.ConfigureChainForLanesInput) {
+		remote := in.RemoteChains[characterizationRemoteSel]
+		remote.FeeQuoterDestChainConfig.USDPerUnitGas = inputPrice
+		in.RemoteChains[characterizationRemoteSel] = remote
+	}
+	stubGasPrice := func(inv *operationstest.RecordingInvoker, value uint64) {
+		inv.WithSimulateResultForContract(f.feeQuoterID, "get_dest_chain_gas_price",
+			lanesStructVal(t, fqbindings.TimestampedPrice{Timestamp: 1, Value: scval.U128(xdr.UInt128Parts{Lo: xdr.Uint64(value)})}))
+	}
+
+	t.Run("zero price is seeded once from the input", func(t *testing.T) {
+		inv := operationstest.NewRecordingInvoker()
+		stubLanesNotConfigured(t, inv, f)
+		stubGasPrice(inv, 0)
+
+		b, reporter := lanesBundle(t)
+		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, lanesUpdater, f.input(t, withInputPrice))
+		require.NoError(t, err)
+
+		ids := lanesOpIDs(t, reporter)
+		writes := 0
+		for _, id := range ids {
+			if id == "fee-quoter:update-prices" {
+				writes++
+			}
+		}
+		require.Equal(t, 1, writes)
+		in, ok := lanesOpInput[fqops.UpdatePricesInput](t, reporter, "fee-quoter:update-prices")
+		require.True(t, ok)
+		require.Equal(t, fqops.UpdatePricesInput{
+			ContractID: f.feeQuoterID,
+			Updater:    lanesUpdater,
+			PriceUpdates: fqbindings.PriceUpdates{
+				GasPriceUpdates: []fqbindings.GasPriceUpdate{{
+					DestChainSelector: characterizationRemoteSel,
+					UsdPerUnitGas:     scval.U128(xdr.UInt128Parts{Lo: 100_000_000_000_000}),
+				}},
+			},
+		}, in)
+	})
+
+	t.Run("non-zero price is untouched", func(t *testing.T) {
+		inv := operationstest.NewRecordingInvoker()
+		stubLanesNotConfigured(t, inv, f)
+		stubGasPrice(inv, 7)
+
+		b, reporter := lanesBundle(t)
+		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, lanesUpdater, f.input(t, withInputPrice))
+		require.NoError(t, err)
+		require.False(t, lanesHasOp(lanesOpIDs(t, reporter), "fee-quoter:update-prices"))
 	})
 }
 
@@ -437,12 +636,12 @@ func TestStellarConfigureChainForLanesGuards(t *testing.T) {
 		inv.WithSimulateResultForContract(f.routerID, "get_onramp", &current)
 
 		b, _ := lanesBundle(t)
-		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, f.input(t, nil))
+		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, lanesUpdater, f.input(t, nil))
 		require.ErrorContains(t, err, "refusing to overwrite")
 
 		// With the override allowed the same state is accepted.
 		b2, _ := lanesBundle(t)
-		_, err = runStellarConfigureChainForLanes(b2, stellardeps.StellarDeps{Invoker: inv}, f.input(t, func(in *ccvadapters.ConfigureChainForLanesInput) {
+		_, err = runStellarConfigureChainForLanes(b2, stellardeps.StellarDeps{Invoker: inv}, lanesUpdater, f.input(t, func(in *ccvadapters.ConfigureChainForLanesInput) {
 			in.AllowOnrampOverride = true
 		}))
 		require.NoError(t, err)
@@ -458,12 +657,12 @@ func TestStellarConfigureChainForLanesGuards(t *testing.T) {
 		inv.WithSimulateResultForContract(f.onRampID, "get_dest_chain_config", lanesStructVal(t, current))
 
 		b, _ := lanesBundle(t)
-		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, f.input(t, nil))
+		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, lanesUpdater, f.input(t, nil))
 		require.ErrorIs(t, err, ErrBaseExecutionGasCostLowered)
 
 		// With the lowering allowed the same state is accepted.
 		b2, _ := lanesBundle(t)
-		_, err = runStellarConfigureChainForLanes(b2, stellardeps.StellarDeps{Invoker: inv}, f.input(t, func(in *ccvadapters.ConfigureChainForLanesInput) {
+		_, err = runStellarConfigureChainForLanes(b2, stellardeps.StellarDeps{Invoker: inv}, lanesUpdater, f.input(t, func(in *ccvadapters.ConfigureChainForLanesInput) {
 			in.AllowLoweringBaseExecutionGasCost = true
 		}))
 		require.NoError(t, err)
@@ -476,7 +675,7 @@ func TestStellarConfigureChainForLanesGuards(t *testing.T) {
 		// executor is never even read when SkipExecutorConfig is set.
 
 		b, reporter := lanesBundle(t)
-		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, f.input(t, func(in *ccvadapters.ConfigureChainForLanesInput) {
+		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, lanesUpdater, f.input(t, func(in *ccvadapters.ConfigureChainForLanesInput) {
 			rc := in.RemoteChains[characterizationRemoteSel]
 			rc.SkipExecutorConfig = true
 			rc.DefaultExecutor = ""
@@ -511,7 +710,7 @@ func TestStellarConfigureChainForLanesGuards(t *testing.T) {
 				stubLanesNotConfigured(t, inv, f)
 
 				b, _ := lanesBundle(t)
-				_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, f.input(t, func(in *ccvadapters.ConfigureChainForLanesInput) {
+				_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, lanesUpdater, f.input(t, func(in *ccvadapters.ConfigureChainForLanesInput) {
 					rc := in.RemoteChains[characterizationRemoteSel]
 					rc.OnRamps = onRamps
 					in.RemoteChains[characterizationRemoteSel] = rc
@@ -529,7 +728,7 @@ func TestStellarConfigureChainForLanesGuards(t *testing.T) {
 		inv.WithSimulateResultForContract(f.feeQuoterID, "get_dest_chain_config", lanesStructVal(t, fqCfg))
 
 		b, reporter := lanesBundle(t)
-		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, f.input(t, nil))
+		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, lanesUpdater, f.input(t, nil))
 		require.NoError(t, err)
 
 		ids := lanesOpIDs(t, reporter)
@@ -548,7 +747,7 @@ func TestStellarConfigureChainForLanesGuards(t *testing.T) {
 		inv.WithSimulateResultForContract(f.cvID, "get_signature_config", lanesStructVal(t, current))
 
 		b, reporter := lanesBundle(t)
-		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, f.input(t, nil))
+		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, lanesUpdater, f.input(t, nil))
 		require.NoError(t, err)
 
 		reports, err := reporter.GetReports()
@@ -574,7 +773,7 @@ func TestStellarConfigureChainForLanesGuards(t *testing.T) {
 		// An empty SignatureConfig (no signers, zero threshold) means the caller
 		// is not managing the quorum through this sequence — no CV ops at all.
 		b, reporter := lanesBundle(t)
-		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, f.input(t, func(in *ccvadapters.ConfigureChainForLanesInput) {
+		_, err := runStellarConfigureChainForLanes(b, stellardeps.StellarDeps{Invoker: inv}, lanesUpdater, f.input(t, func(in *ccvadapters.ConfigureChainForLanesInput) {
 			rc := in.CommitteeVerifiers[0].RemoteChains[characterizationRemoteSel]
 			rc.SignatureConfig = ccvadapters.CommitteeVerifierSignatureQuorumConfig{}
 			in.CommitteeVerifiers[0].RemoteChains[characterizationRemoteSel] = rc

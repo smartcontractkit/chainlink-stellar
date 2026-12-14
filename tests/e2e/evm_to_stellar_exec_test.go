@@ -2,6 +2,7 @@ package e2e_tests
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"testing"
@@ -14,6 +15,8 @@ import (
 	chainsel "github.com/smartcontractkit/chain-selectors"
 	offrampoperations "github.com/smartcontractkit/chainlink-ccip/chains/evm/deployment/v2_0_0/operations/offramp"
 	ccv "github.com/smartcontractkit/chainlink-ccv/build/devenv"
+	"github.com/stellar/go-stellar-sdk/strkey"
+
 	"github.com/smartcontractkit/chainlink-ccv/build/devenv/cciptestinterfaces"
 	"github.com/smartcontractkit/chainlink-ccv/build/devenv/chainreg"
 	devenvcommon "github.com/smartcontractkit/chainlink-ccv/build/devenv/common"
@@ -36,6 +39,9 @@ const messageV3Version uint8 = 3
 const (
 	evmSentTimeout = 30 * time.Second
 	execTimeout    = 7 * time.Minute
+	// untouchedWaitTimeout bounds how long the never-executed assertion gives
+	// the executor to (wrongly) submit before declaring the message Untouched.
+	untouchedWaitTimeout = 90 * time.Second
 )
 
 // TestEVMToStellarExecutionHappyPath validates the full EVM-to-Stellar CCIP message flow:
@@ -354,8 +360,11 @@ func TestEVMToStellarExecutionCursedSource(t *testing.T) {
 }
 
 // TestEVMToStellarExecutionNonWasmReceiver proves a payload to an undeployed
-// receiver is token-only: the payload is dropped and execution succeeds.
-// Needs `make build` and the devenv; run with -run TestEVMToStellarExecutionNonWasmReceiver.
+// C… receiver is never executed by the automatic pipeline: the executor's
+// CCV-gathering view (get_ccvs_for_message) fails closed on the undeployed
+// receiver, so the executor never submits and the message stays Untouched
+// on-chain (the retryable Failure is reachable only via a direct,
+// permissionless execute). Needs `make build` and the devenv; run with -run TestEVMToStellarExecutionNonWasmReceiver.
 func TestEVMToStellarExecutionNonWasmReceiver(t *testing.T) {
 	configOutputPath := "../env/env-stellar-evm-out.toml"
 
@@ -376,11 +385,13 @@ func TestEVMToStellarExecutionNonWasmReceiver(t *testing.T) {
 	require.NotNil(t, stellarChain, "Stellar chain not found in chains map")
 
 	t.Run("evm_to_stellar_non_wasm_receiver", func(t *testing.T) {
-		// Build a 32-byte receiver that is syntactically valid but does not
-		// correspond to any deployed contract on the Stellar localnet.
-		var fakeReceiver [32]byte
-		copy(fakeReceiver[:], []byte("INVALID_RECEIVER_NO_CONTRACT____"))
-		l.Info().Str("fakeReceiver", hex.EncodeToString(fakeReceiver[:])).Msg("Using undeployed Stellar receiver address")
+		// Option B wire form: a valid C… strkey of a contract id that was
+		// never deployed on the Stellar localnet. It passes the source
+		// OnRamp's 56-byte check; the destination fails closed on it.
+		undeployedSeed := sha256.Sum256([]byte("evm-to-stellar-non-wasm-receiver"))
+		fakeReceiver, err := strkey.Encode(strkey.VersionByteContract, undeployedSeed[:])
+		require.NoError(t, err, "encode undeployed receiver strkey")
+		l.Info().Str("fakeReceiver", fakeReceiver).Msg("Using undeployed Stellar receiver strkey")
 
 		seqNo, err := evmChain.GetExpectedNextSequenceNumber(ctx, stellarDetails.ChainSelector)
 		require.NoError(t, err)
@@ -388,7 +399,7 @@ func TestEVMToStellarExecutionNonWasmReceiver(t *testing.T) {
 
 		sendResult, err := evmChain.SendMessage(ctx, stellarDetails.ChainSelector,
 			cciptestinterfaces.MessageFields{
-				Receiver: fakeReceiver[:],
+				Receiver: []byte(fakeReceiver),
 				Data:     []byte("hello to nowhere"),
 			},
 			cciptestinterfaces.MessageOptions{
@@ -428,21 +439,35 @@ func TestEVMToStellarExecutionNonWasmReceiver(t *testing.T) {
 			Str("messageID", hex.EncodeToString(messageID[:])).
 			Msg("Message verified and aggregated successfully (receiver validity not checked here)")
 
-		// The undeployed receiver has no code, so the message is token-only.
-		execEvent, err := stellarChain.ConfirmExecOnDest(t.Context(), evmDetails.ChainSelector, cciptestinterfaces.MessageEventKey{SeqNum: seqNo}, execTimeout)
-		require.NoError(t, err, "should receive an execution event")
-		require.Equalf(
-			t,
-			cciptestinterfaces.ExecutionStateSuccess,
-			execEvent.Event.State,
-			"execution should succeed for an undeployed receiver, return data: %x",
-			execEvent.Event.ReturnData,
-		)
+		// The automatic pipeline never executes this message: the executor's
+		// CCV gathering calls the OffRamp's get_ccvs_for_message view, which
+		// fails closed on the undeployed receiver (before token movement), so
+		// the executor delays and retries forever. Assert the message stays
+		// Untouched on-chain — the retryable on-chain Failure is reachable
+		// only via a direct, permissionless execute, which nobody submits.
+		stellarConcrete, ok := stellarChain.(*ccvchain.Chain)
+		require.True(t, ok, "stellar chain must be the concrete ccvchain.Chain")
+
+		deadline := time.Now().Add(untouchedWaitTimeout)
+		for {
+			state, err := stellarConcrete.GetExecutionStateByMessageID(t.Context(), protocol.Bytes32(messageID))
+			require.NoError(t, err, "reading execution state should not fail")
+			require.Equalf(t, offrampbindings.MessageExecutionStateUntouched, state,
+				"an undeployed receiver must never be executed by the automatic pipeline, state: %d", state)
+			if time.Now().After(deadline) {
+				break
+			}
+			select {
+			case <-t.Context().Done():
+				t.Fatal(t.Context().Err())
+			case <-time.After(5 * time.Second):
+			}
+		}
 
 		l.Info().
 			Str("messageID", hex.EncodeToString(messageID[:])).
 			Uint64("seqNo", seqNo).
-			Msg("Execution succeeded and the payload was dropped for an undeployed receiver")
+			Msg("Message stayed Untouched — executor declines undeployed receivers (fail-closed CCV view); on-chain Failure only via permissionless execute")
 	})
 }
 

@@ -235,6 +235,8 @@ const (
 	CCIPErrorPolicyEngineDetachReverted          = 806
 	CCIPErrorUnsupportedSelector                 = 807
 	CCIPErrorZeroAddressNotAllowed               = 808
+	CCIPErrorReceiverIsAccount                   = 809
+	CCIPErrorUnsupportedReceiverStrkey           = 810
 )
 
 // CCIPErrorMessage returns a human-readable message for error codes.
@@ -370,6 +372,8 @@ var CCIPErrorMessage = map[int]string{
 	806: "policy engine detach reverted",
 	807: "unsupported selector",
 	808: "zero address not allowed",
+	809: "receiver is account",
+	810: "unsupported receiver strkey",
 }
 
 // ForwarderError represents the contract error codes.

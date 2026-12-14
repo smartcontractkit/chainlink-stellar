@@ -120,9 +120,10 @@ func (a *StellarCCVLaneConfigAdapter) GetOnRampAddress(ds datastore.DataStore, c
 	return laneChainFamily.GetOnRampAddress(ds, chainSelector)
 }
 
-// GetOffRampAddress resolves the stellar OffRamp as the raw 32-byte contract
-// ID — destination-side addresses travel unpadded (delegates to
-// StellarChainFamilyAdapter).
+// GetOffRampAddress resolves the stellar OffRamp in the destination-side
+// lane-config form: its ASCII strkey string bytes (Option B; length matches
+// the remote OnRamp's `addressBytesLength`). Local sequences that need the
+// raw id use GetOffRampRawAddress (delegates to StellarChainFamilyAdapter).
 func (a *StellarCCVLaneConfigAdapter) GetOffRampAddress(ds datastore.DataStore, chainSelector uint64) ([]byte, error) {
 	return laneChainFamily.GetOffRampAddress(ds, chainSelector)
 }
@@ -164,7 +165,9 @@ func (a *StellarCCVLaneConfigAdapter) toConfigureChainForLanesInput(
 	if err != nil {
 		return ccvadapters.ConfigureChainForLanesInput{}, fmt.Errorf("resolve local OnRamp: %w", err)
 	}
-	offRamp, err := laneChainFamily.GetOffRampAddress(ds, local)
+	// Raw id: the local StellarConfigureChainForLanes sequence converts the
+	// local OffRamp to a strkey itself for invocation (scval.BytesToContractStrkey).
+	offRamp, err := laneChainFamily.GetOffRampRawAddress(ds, local)
 	if err != nil {
 		return ccvadapters.ConfigureChainForLanesInput{}, fmt.Errorf("resolve local OffRamp: %w", err)
 	}

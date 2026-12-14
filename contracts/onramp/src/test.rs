@@ -1335,7 +1335,7 @@ mod mock_pool {
             _token_args: Bytes,
         ) -> Result<LockOrBurnOut, CCIPError> {
             Ok(LockOrBurnOut {
-                dest_token_address: Bytes::new(&env),
+                dest_token_address: Bytes::from_array(&env, &[0x22u8; 20]),
                 dest_token_amount: input.amount,
                 dest_pool_data: Bytes::new(&env),
             })
@@ -1410,7 +1410,7 @@ mod mock_pool {
                 .instance()
                 .set(&CAPTURED_LOCK_OR_BURN_RECEIVER_KEY, &input.receiver);
             Ok(LockOrBurnOut {
-                dest_token_address: Bytes::new(&env),
+                dest_token_address: Bytes::from_array(&env, &[0x22u8; 20]),
                 dest_token_amount: input.amount,
                 dest_pool_data: Bytes::new(&env),
             })
@@ -1476,7 +1476,7 @@ mod mock_pool {
             _token_args: Bytes,
         ) -> Result<LockOrBurnOut, CCIPError> {
             Ok(LockOrBurnOut {
-                dest_token_address: Bytes::new(&env),
+                dest_token_address: Bytes::from_array(&env, &[0x22u8; 20]),
                 dest_token_amount: input.amount,
                 dest_pool_data: Bytes::new(&env),
             })
@@ -1550,7 +1550,7 @@ mod mock_pool {
             _token_args: Bytes,
         ) -> Result<LockOrBurnOut, CCIPError> {
             Ok(LockOrBurnOut {
-                dest_token_address: Bytes::new(&env),
+                dest_token_address: Bytes::from_array(&env, &[0x22u8; 20]),
                 dest_token_amount: input.amount,
                 dest_pool_data: Bytes::new(&env),
             })
@@ -1638,9 +1638,72 @@ mod mock_pool {
                 data.push_back(0xABu8);
             }
             Ok(LockOrBurnOut {
-                dest_token_address: Bytes::new(&env),
+                dest_token_address: Bytes::from_array(&env, &[0x22u8; 20]),
                 dest_token_amount: input.amount,
                 dest_pool_data: data,
+            })
+        }
+
+        pub fn is_supported_token(_env: Env, _token: Address) -> Result<bool, CCIPError> {
+            Ok(true)
+        }
+
+        pub fn get_required_ccvs(
+            env: Env,
+            _local_token: Address,
+            _remote_chain_selector: u64,
+            _amount: i128,
+            _requested_finality: u32,
+            _extra_data: Bytes,
+            _direction: MessageDirection,
+        ) -> Result<PoolRequiredCCVs, CCIPError> {
+            Ok(PoolRequiredCCVs {
+                ccvs: Vec::new(&env),
+                include_defaults: true,
+            })
+        }
+    }
+
+    /// A mock pool whose `lock_or_burn` returns a 32-byte left-padded
+    /// `dest_token_address` — the shape a misconfigured remote-token entry
+    /// (EVM chain, abi-encoded form) produces. The OnRamp must reject it on
+    /// send (EVM `_validateDestChainAddress(poolReturnData.destTokenAddress)`,
+    /// OnRamp.sol:778) instead of locking the sender's tokens into a message
+    /// the EVM OffRamp can never execute (OffRamp.sol:320-322, != 20 bytes).
+    #[contract]
+    pub struct MockPoolPaddedDestToken;
+
+    #[contractimpl]
+    impl MockPoolPaddedDestToken {
+        pub fn get_fee(
+            _env: Env,
+            _dest_chain_selector: u64,
+            _amount: i128,
+            _requested_finality: u32,
+            _token_args: Bytes,
+        ) -> Result<PoolFeeResult, CCIPError> {
+            Ok(PoolFeeResult {
+                fee_usd_cents: 0,
+                dest_gas_overhead: 0,
+                dest_bytes_overhead: 0,
+                token_fee_bps: 0,
+                is_enabled: false,
+            })
+        }
+
+        pub fn lock_or_burn(
+            env: Env,
+            _caller: Address,
+            input: LockOrBurnIn,
+            _requested_finality: u32,
+            _token_args: Bytes,
+        ) -> Result<LockOrBurnOut, CCIPError> {
+            let mut padded = [0u8; 32];
+            padded[12..].copy_from_slice(&[0x22u8; 20]);
+            Ok(LockOrBurnOut {
+                dest_token_address: Bytes::from_array(&env, &padded),
+                dest_token_amount: input.amount,
+                dest_pool_data: Bytes::new(&env),
             })
         }
 
@@ -3119,13 +3182,15 @@ fn test_ccip_send_emits_token_pool_receipt_before_executor_and_network_fee() {
     // H-5 / INV-SRC-5: the on-wire `execution_gas_limit` must include the pool's
     // `dest_gas_overhead` (75_000 here) on top of the CCV gas (0, the mock
     // verifier returns no dest gas) and the lane's `base_execution_gas_cost`
-    // (200_000), mirroring EVM `OnRamp._getReceipts` L1009/1055/1065
-    // (CCV gas → pool gas → executor gas). Without this, an auto-executed token
-    // transfer advertises and is priced for less gas than `release_or_mint`
-    // requires, stranding the destination call with an out-of-gas revert.
+    // (200_000), plus the receive gas limit — with empty `extra_args` on a
+    // message carrying data this resolves to the FeeQuoter's
+    // `default_tx_gas_limit` (200_000) instead of 0, mirroring EVM
+    // `OnRamp._getReceipts` L1009/1055/1065 (CCV gas → pool gas → executor gas
+    // → user gas). Without this, an auto-executed message advertises and is
+    // priced for less gas than the receiver call requires, stranding it.
     assert_eq!(
-        decoded.execution_gas_limit, 275_000,
-        "execution_gas_limit must include the pool dest_gas_overhead (75_000) + base_execution_gas_cost (200_000)"
+        decoded.execution_gas_limit, 475_000,
+        "execution_gas_limit must include pool dest_gas_overhead (75_000) + base_execution_gas_cost (200_000) + default_tx_gas_limit (200_000)"
     );
 
     let token_transfer = CcipTokenTransferV1::from_bytes(&env, &decoded.token_transfer)
@@ -5635,6 +5700,110 @@ fn test_ccip_send_accepts_dest_pool_data_equal_to_overhead() {
         receipts.len(),
         want,
         "equal-length dest_pool_data must be accepted (EVM strict `>` parity)"
+    );
+}
+
+/// EVM parity (OnRamp.sol:778): the pool-returned `dest_token_address` must
+/// match the destination's `address_bytes_length` on send, like the token
+/// receiver. A wrong-length remote-token config (e.g. 32-byte padded for a
+/// 20-byte EVM dest) would otherwise lock the sender's tokens into a message
+/// the destination can never execute (EVM OffRamp requires exactly 20 bytes,
+/// OffRamp.sol:320-322).
+#[test]
+#[should_panic(expected = "Error(Contract, #43)")] // InvalidDestChainAddress
+fn test_ccip_send_rejects_wrong_length_dest_token_address() {
+    let mut lane = setup_token_transfer_lane_with_pool(None);
+
+    let mock_pool_id = lane.env.register(mock_pool::MockPoolPaddedDestToken, ());
+    lane.mock_pool_id = Some(mock_pool_id.clone());
+    rebind_pool_to_mock(&lane, &mock_pool_id);
+
+    // `lock_or_burn` returns a 32-byte padded dest token (≠ 20) ⇒ the send
+    // reverts atomically before the message is emitted.
+    let _ = lane.send();
+}
+
+// ============================================================
+// Empty extra args: default receive gas limit (EVM parity)
+// ============================================================
+
+/// EVM parity (FeeQuoter.sol:511-513 via OnRamp `resolveLegacyArgs`): a message
+/// carrying data and empty extra args must resolve its receive gas limit from
+/// the FeeQuoter's `default_tx_gas_limit` (200_000 in this lane) — not 0,
+/// which no destination could auto-execute.
+#[test]
+fn test_ccip_send_empty_extra_args_data_message_uses_default_gas_limit() {
+    let lane = setup_token_transfer_lane_with_pool(None);
+    let env = &lane.env;
+
+    let (_, encoded) = lane.send_with_extra_args(Bytes::new(env));
+    let decoded = CcipMessageV1::from_bytes(env, &encoded).expect("decode encoded message");
+    assert_eq!(
+        decoded.ccip_receive_gas_limit, 200_000,
+        "empty extra args on a data message must resolve to the FeeQuoter default_tx_gas_limit"
+    );
+}
+
+/// A token-only message (no data) with empty extra args keeps receive gas 0 —
+/// pure-token transfers invoke no receiver callback, so the default must not
+/// apply (deliberate divergence from EVM, which classifies empty-args sends as
+/// non-pure; Stellar has no legacy formats to fold in).
+#[test]
+fn test_ccip_send_empty_extra_args_token_only_keeps_zero_gas_limit() {
+    let lane = setup_token_transfer_lane_with_pool(None);
+    let env = &lane.env;
+
+    let mut token_amounts: Vec<TokenAmount> = Vec::new(env);
+    token_amounts.push_back(TokenAmount {
+        token: lane.transfer_token.clone(),
+        amount: 1_000_000,
+    });
+    let message = StellarToAnyMessage {
+        receiver: Bytes::from_array(env, &[0x33u8; 20]),
+        data: Bytes::new(env),
+        token_amounts,
+        fee_token: lane.fee_token.clone(),
+        extra_args: Bytes::new(env),
+    };
+    let required_fee = lane
+        .router_client
+        .get_fee(&lane.evm_chain_selector, &message);
+    lane.fee_token_sac.mint(&lane.sender, &(required_fee * 2));
+    lane.transfer_token_sac.mint(&lane.sender, &1_000_000);
+    lane.router_client
+        .ccip_send(&lane.sender, &lane.evm_chain_selector, &message);
+
+    let encoded = encoded_message_from_last_onramp_event(env, &lane.onramp_id);
+    let decoded = CcipMessageV1::from_bytes(env, &encoded).expect("decode encoded message");
+    assert_eq!(
+        decoded.ccip_receive_gas_limit, 0,
+        "token-only with empty extra args keeps gas 0 (no receiver callback)"
+    );
+}
+
+/// An explicit `gas_limit: 0` in V3 extra args on a data message is the
+/// sender's manual-execution choice and must never be overridden by the
+/// FeeQuoter default (EVM: explicit 0 in decoded args stays 0).
+#[test]
+fn test_ccip_send_explicit_zero_gas_limit_stands() {
+    let lane = setup_token_transfer_lane_with_pool(None);
+    let env = &lane.env;
+
+    let extra_args = GenericExtraArgsV3 {
+        gas_limit: 0,
+        block_confirmations: 0,
+        ccvs: Vec::new(env),
+        ccv_args: Vec::new(env),
+        executor: GenericExtraArgsV3::use_default_executor_address(env),
+        executor_args: Bytes::new(env),
+        token_receiver: Bytes::new(env),
+        token_args: Bytes::new(env),
+    };
+    let (_, encoded) = lane.send_with_extra_args(extra_args.to_xdr(env));
+    let decoded = CcipMessageV1::from_bytes(env, &encoded).expect("decode encoded message");
+    assert_eq!(
+        decoded.ccip_receive_gas_limit, 0,
+        "explicit gas_limit 0 in V3 args must stand (manual execution choice)"
     );
 }
 

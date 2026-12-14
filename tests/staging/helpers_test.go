@@ -475,20 +475,26 @@ func hexID(id [32]byte) string {
 }
 
 // extendContractTTLs extends the instance and WASM code entries of every given
-// contract to the network's maximum TTL in one ExtendFootprintTtl transaction
-// paid by the deployer. Without it, an expired (or about-to-expire) WASM code
-// entry makes the RPC node upload a fresh copy into every simulation footprint
-// as it replays the contract, and a send transaction assembled on top of that
-// footprint blows the transaction resource/size limit — simulations then fail
-// opaquely inside the VM with Error(WasmVm, UnexpectedSize). Extending first
-// restores archived entries (auto-restore) and keeps footprints compact.
-// Duplicate contract ids are extended once. Extending is permissionless and a
-// no-op for entries already at the maximum TTL.
+// contract to at least half the network's maximum TTL, paid by the deployer. Without it, an
+// expired (or about-to-expire) WASM code entry makes the RPC node upload a
+// fresh copy into every simulation footprint as it replays the contract, and a
+// send transaction assembled on top of that footprint blows the transaction
+// resource/size limit. Simulations then fail opaquely inside the VM with
+// Error(WasmVm, UnexpectedSize). Extending first restores archived entries
+// (auto-restore) and keeps footprints compact.
+//
+// Each contract gets its own transaction, and only when its entries have less
+// than half the maximum left, so a run against warm contracts sends nothing.
+// One transaction for every contract, or one jump to the maximum for a large
+// code entry, costs more than the uint32 fee cap allows. Duplicate contract ids
+// are extended once.
 func extendContractTTLs(t *testing.T, ctx context.Context, deployer *stellardeployment.Deployer, l *zerolog.Logger, contractIDs ...string) {
 	t.Helper()
 
+	maxTTL, err := deployer.MaxEntryTTL(ctx)
+	require.NoError(t, err, "read the network maximum TTL")
+
 	seen := make(map[string]bool, len(contractIDs))
-	var keys []xdr.LedgerKey
 	for _, id := range contractIDs {
 		if seen[id] {
 			continue
@@ -499,15 +505,15 @@ func extendContractTTLs(t *testing.T, ctx context.Context, deployer *stellardepl
 		require.NoError(t, err, "fetch WASM hash of %s", id)
 		instanceKey, err := stellardeployment.ContractInstanceLedgerKey(id)
 		require.NoError(t, err)
-		keys = append(keys, instanceKey, stellardeployment.ContractCodeLedgerKey(wasmHash))
-	}
+		keys := []xdr.LedgerKey{instanceKey, stellardeployment.ContractCodeLedgerKey(wasmHash)}
 
-	liveUntil, err := deployer.ExtendTTLToMax(ctx, keys)
-	require.NoError(t, err, "extend contract TTLs")
-	l.Info().
-		Int("entries", len(keys)).
-		Uints32("liveUntilLedger", liveUntil).
-		Msg("Contract instance and WASM TTLs extended to the network maximum")
+		liveUntil, err := deployer.ExtendTTLTo(ctx, keys, maxTTL/2)
+		require.NoError(t, err, "extend TTLs of %s to half the maximum", id)
+		l.Info().
+			Str("contract", id).
+			Uints32("liveUntilLedger", liveUntil).
+			Msg("Contract instance and WASM TTLs at least half the network maximum")
+	}
 }
 
 // ============================================================
@@ -585,10 +591,25 @@ func newEVMToStellarEnv(t *testing.T, ctx context.Context) *evmToStellarEnv {
 		}
 		require.NotEmpty(t, offRampID, "Stellar Router %s has no OffRamp for EVM chain %d", cfg.StellarRouterID, cfg.EVMChainSelector)
 	}
-	offRampRaw, err := strkey.Decode(strkey.VersionByteContract, offRampID)
-	require.NoError(t, err)
-	receiverBytes, err := strkey.Decode(strkey.VersionByteContract, cfg.ReceiverID)
-	require.NoError(t, err)
+	// Destination-side wire form, probed from the live lane: 56 = the ASCII
+	// strkey (Option B contracts + lane config); 32 = the pre-upgrade raw id.
+	// The fixtures adapt so the tests run against both environments.
+	destCfg, err := onRamp.GetDestChainConfig(&bind.CallOpts{Context: ctx}, cfg.StellarChainSelector)
+	require.NoError(t, err, "OnRamp getDestChainConfig(%d)", cfg.StellarChainSelector)
+	var offRampRaw, receiverBytes []byte
+	switch destCfg.AddressBytesLength {
+	case 56:
+		offRampRaw = []byte(offRampID)
+		receiverBytes = []byte(cfg.ReceiverID)
+	case 32:
+		offRampRaw, err = strkey.Decode(strkey.VersionByteContract, offRampID)
+		require.NoError(t, err)
+		receiverBytes, err = strkey.Decode(strkey.VersionByteContract, cfg.ReceiverID)
+		require.NoError(t, err)
+	default:
+		t.Fatalf("lane to Stellar has addressBytesLength %d: not configured, or neither the pre-upgrade (32) nor Option B (56) form",
+			destCfg.AddressBytesLength)
+	}
 
 	// These tests submit only EVM transactions, but they simulate Stellar calls
 	// (Router.get_offramps, receiver views) and the OffRamp/executor read the
@@ -960,8 +981,29 @@ func (e *evmToStellarEnv) sendAndConfirm(t *testing.T, ctx context.Context, msg 
 	if e.nativeFee() {
 		opts.Value = fee
 	}
-	tx, err := e.router.CcipSend(opts, e.cfg.StellarChainSelector, msg)
-	require.NoError(t, err, "EVM Router.ccipSend")
+	// The public Sepolia gateway's replicas serve inconsistent latest-state
+	// (see balances): a ccipSend estimated against a replica that has not
+	// replayed the approve block yet fails with "ERC20: insufficient
+	// allowance" although the approve is mined (observed: estimation ran the
+	// same second as the approve receipt). Nothing is broadcast on an
+	// estimation failure, so retrying is nonce-safe.
+	var tx *types.Transaction
+	for attempt := 0; ; attempt++ {
+		tx, err = e.router.CcipSend(opts, e.cfg.StellarChainSelector, msg)
+		if err == nil {
+			break
+		}
+		if attempt < 4 && strings.Contains(err.Error(), "insufficient allowance") {
+			e.l.Warn().Err(err).Int("attempt", attempt+1).Msg("ccipSend estimation saw a stale allowance; retrying")
+			select {
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(3 * time.Second):
+			}
+			continue
+		}
+		require.NoError(t, err, "EVM Router.ccipSend")
+	}
 	receipt := e.waitMined(t, ctx, tx, "ccipSend")
 
 	var event *evmonramp.OnRampCCIPMessageSent
@@ -1204,12 +1246,16 @@ func checkEVMTokenPool(t *testing.T, ctx context.Context, backend bind.ContractB
 	require.NoError(t, err)
 	require.True(t, supported, "EVM pool %s does not support chain %d", tt.EVMPool.Hex(), remoteSelector)
 
-	stellarToken, err := strkey.Decode(strkey.VersionByteContract, tt.StellarToken)
-	require.NoError(t, err)
+	// The remote-token slot carries the destination-side strkey under the
+	// current tooling; a pool configured before that change still holds the
+	// raw 32-byte id. Accept either across the migration window.
 	remoteToken, err := pool.GetRemoteToken(opts, remoteSelector)
 	require.NoError(t, err, "EVM pool getRemoteToken(%d)", remoteSelector)
-	require.Truef(t, bytes.Equal(stellarToken, remoteToken),
-		"EVM pool's remote token 0x%x != %s (0x%x)", remoteToken, tt.StellarToken, stellarToken)
+	strkeyToken := []byte(tt.StellarToken)
+	rawToken, err := strkey.Decode(strkey.VersionByteContract, tt.StellarToken)
+	require.NoError(t, err)
+	require.Truef(t, bytes.Equal(strkeyToken, remoteToken) || bytes.Equal(rawToken, remoteToken),
+		"EVM pool's remote token 0x%x is neither the strkey %s nor its raw id", remoteToken, tt.StellarToken)
 
 	stellarPool, err := strkey.Decode(strkey.VersionByteContract, tt.StellarPool)
 	require.NoError(t, err)
@@ -1273,14 +1319,11 @@ func (e *evmToStellarEnv) ensureEVMTokenBalance(t *testing.T, ctx context.Contex
 		// BurnMintERC20) reverts here, and the sender must be funded out of band.
 		if err := faucet.Call(&bind.CallOpts{Context: ctx, From: e.sender}, nil, "drip", e.sender); err != nil {
 			// Ephemeral senders cannot be pre-funded out of band (the EVM
-			// treasury only holds ETH, and stgBnM has no faucet) — skip rather
-			// than fail; run TestStagingStellarToEVMTokenTransfer once with a
-			// persistent receiver, or a non-ephemeral EVM sender, to cover it.
+			// treasury only holds ETH), but the lane itself can fund them:
+			// drip the token on Stellar and send it over to this sender.
 			if e.cfg.EVMephemeral {
-				t.Skipf("ephemeral EVM sender %s holds %s < %s of %s and the token has no drip; "+
-					"ephemeral mode cannot pre-fund EVM tokens — use a non-ephemeral sender "+
-					"(STAGING_EPHEMERAL unset) for the EVM → Stellar token transfer test",
-					e.sender.Hex(), bal.String(), need.String(), tokenAddr.Hex())
+				e.bootstrapEVMTokenViaLane(t, ctx, tokenAddr, need)
+				return
 			}
 			require.FailNowf(t, "EVM sender cannot be funded from drip",
 				"sender %s holds %s < %s of %s and drip(address) reverts (%v). The token may not implement drip; "+
@@ -1297,4 +1340,90 @@ func (e *evmToStellarEnv) ensureEVMTokenBalance(t *testing.T, ctx context.Contex
 	require.NoError(t, err)
 	require.GreaterOrEqualf(t, bal.Cmp(need), 0, "EVM sender holds %s < %s after %d drips; lower %s",
 		bal, need, maxDrips, envTokenTransferAmount)
+}
+
+// bootstrapEVMTokenViaLane funds the ephemeral EVM sender with the transfer
+// token when it has no working drip: it builds a fresh ephemeral Stellar→EVM
+// environment (Friendbot XLM + deterministic-issuer FEE tokens, OnRamp wiring
+// checks, send-path TTL extensions), drips the token to that sender, and sends
+// it over the lane addressed to the EVM→Stellar test's ephemeral EVM sender.
+// The round trip doubles as coverage for the Stellar→EVM token leg.
+func (e *evmToStellarEnv) bootstrapEVMTokenViaLane(t *testing.T, ctx context.Context, tokenAddr common.Address, need *big.Int) {
+	t.Helper()
+
+	tt := loadTokenTransferConfig(t)
+	require.Equal(t, tt.EVMToken, tokenAddr,
+		"lane bootstrap token mismatch: the transfer config's EVM token is not the one under test")
+
+	// Fresh ephemeral Stellar sender with XLM + fee tokens, and the send path
+	// (OnRamp static/dynamic wiring, CCV impls, RMN remote) TTL-extended.
+	sEnv := newStagingEnv(t, ctx)
+
+	// The send invokes the token and pool; keep their entries live like the
+	// lane's (the Stellar→EVM token test extends the same pair).
+	extendContractTTLs(t, ctx, sEnv.deployer, sEnv.l, tt.StellarToken, tt.StellarPool)
+
+	// Stellar-side amount whose pool up-scale covers need on EVM.
+	stellarPool := burnmintpoolbindings.NewBurnMintPoolClient(sEnv.deployer, tt.StellarPool)
+	stellarDecimals, err := stellarPool.GetTokenDecimals(ctx)
+	require.NoError(t, err, "Stellar pool get_token_decimals")
+	evmPool, err := evmtokenpool.NewTokenPool(tt.EVMPool, e.evm)
+	require.NoError(t, err)
+	evmDecimals, err := evmPool.GetTokenDecimals(&bind.CallOpts{Context: ctx})
+	require.NoError(t, err, "EVM pool getTokenDecimals")
+	require.GreaterOrEqual(t, uint32(evmDecimals), stellarDecimals,
+		"pool conversion rounds down: the bootstrap cannot cover the EVM-side need exactly")
+	scale := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(uint32(evmDecimals)-stellarDecimals)), nil)
+	stellarNeed, rem := new(big.Int).QuoRem(need, scale, new(big.Int))
+	if rem.Sign() > 0 {
+		stellarNeed.Add(stellarNeed, big.NewInt(1))
+	}
+
+	sender := sEnv.cfg.Sender.Address()
+	stellarToken := bnmtokenbindings.NewBnmTokenClient(sEnv.deployer, tt.StellarToken)
+	ensureStellarTokenBalance(t, ctx, stellarToken, sender, stellarNeed, sEnv.l)
+
+	data := []byte(fmt.Sprintf("staging lane bootstrap evm token %s", time.Now().UTC().Format(time.RFC3339Nano)))
+	msg := sEnv.buildMessage(t, data)
+	// Redirect to the EVM→Stellar test's ephemeral EVM sender (buildMessage
+	// addresses the shared EVM receiver) and carry the bootstrapped tokens.
+	msg.Receiver = e.sender.Bytes()
+	msg.TokenAmounts = []routerbindings.TokenAmount{{Token: tt.StellarToken, Amount: stellarNeed}}
+	sent := sEnv.sendAndConfirm(t, ctx, msg)
+	e.l.Info().Str("messageID", hexID(sent.MessageID)).
+		Str("stellarAmount", stellarNeed.String()).
+		Str("evmReceiver", e.sender.Hex()).
+		Msg("Lane bootstrap sent Stellar→EVM to fund the ephemeral EVM sender")
+
+	if sEnv.cfg.ExecCheckEnabled() {
+		w := sEnv.newEVMExecWatcher(t, ctx)
+		exec := sEnv.waitForExecution(t, ctx, w, sent.MessageID)
+		require.Equalf(t, cciptestinterfaces.ExecutionStateSuccess, cciptestinterfaces.MessageExecutionState(exec.State),
+			"lane bootstrap message executed with state %d, return data 0x%x", exec.State, exec.ReturnData)
+	}
+
+	// The definitive check is the balance, not the event: wait until the minted
+	// tokens are visible at the ephemeral EVM sender.
+	token, err := erc20.NewFactoryBurnMintERC20(tokenAddr, e.evm)
+	require.NoError(t, err)
+	deadline := time.Now().Add(sEnv.cfg.EVMExecTimeout)
+	for {
+		bal, err := token.BalanceOf(&bind.CallOpts{Context: ctx}, e.sender)
+		require.NoError(t, err, "EVM token balance")
+		if bal.Cmp(need) >= 0 {
+			e.l.Info().Str("sender", e.sender.Hex()).Str("balance", bal.String()).
+				Msg("Lane bootstrap funded the ephemeral EVM sender")
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("lane bootstrap: ephemeral EVM sender %s holds %s < %s of %s after message %s; "+
+				"check the destination pool's remote-token config",
+				e.sender.Hex(), bal.String(), need.String(), tokenAddr.Hex(), hexID(sent.MessageID))
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(evmPollInterval):
+		}
+	}
 }

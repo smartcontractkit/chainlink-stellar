@@ -151,9 +151,23 @@ impl SignatureConfigManager for CommitteeVerifierContract {
             return Err(CCIPError::InvalidSignatureThreshold);
         }
 
+        // EVM parity: signers are native `address` there with an explicit
+        // zero-address rejection (SignatureQuorumValidator.sol:165). Recovery
+        // always yields a left-zero-padded identity, so any other encoding can
+        // never match and would silently block quorum for the source chain.
+        let signers = &config.signers;
+        for i in 0..signers.len() {
+            let arr = signers
+                .get(i)
+                .ok_or(CCIPError::InvalidSignaturePubkey)?
+                .to_array();
+            if arr[..12] != [0u8; 12] || arr == [0u8; 32] {
+                return Err(CCIPError::InvalidSignaturePubkey);
+            }
+        }
+
         // Signers must be strictly ascending: rejects duplicates and makes the
         // set deterministic (mirrors the ordering enforced in verification).
-        let signers = &config.signers;
         let mut j = 1u32;
         while j < signers.len() {
             let prev = signers
@@ -258,6 +272,8 @@ impl CommitteeVerifierContract {
 
     /// Source-side hook that checks sender permissions and returns version tag.
     ///
+    /// Reverts `CursedByRMN` if the RMN has cursed globally or cursed `dest_chain_selector`.
+    ///
     /// Allowlist: when enabled for `dest_chain_selector`, `sender` must be on the stored list
     /// (`AllowListable::require_in_allowlist` — membership only, no `require_auth` on `sender`).
     /// OnRamp binds `original_sender` on `forward_from_router`; binding auth on this nested
@@ -280,15 +296,18 @@ impl CommitteeVerifierContract {
 
         let mut verification_blob = Bytes::new(&env);
 
-        <Self as CurseCheckable>::require_not_cursed(&env)?;
+        <Self as CurseCheckable>::require_chain_not_cursed(&env, dest_chain_selector)?;
         assert_sender_is_allowed(&env, dest_chain_selector, &sender)?;
-
+        
         let tag = Self::load_verifier_version_tag(&env)?;
         verification_blob.append(&Bytes::from_slice(&env, &tag.to_array()));
+        
         Ok(verification_blob)
     }
 
     /// Destination-side hook that parses verifier result payload and validates signatures.
+    ///
+    /// Reverts `CursedByRMN` if the RMN has cursed globally or cursed `source_chain_selector`.
     ///
     /// TODO: bind to canonical inbound message struct instead of `(source_chain_selector, message_hash)`.
     pub fn verify_message(
@@ -298,8 +317,7 @@ impl CommitteeVerifierContract {
         verifier_results: Bytes,
     ) -> Result<(), CCIPError> {
         <Self as Initializable>::require_initialized(&env)?;
-
-        <Self as CurseCheckable>::require_not_cursed(&env)?;
+        <Self as CurseCheckable>::require_chain_not_cursed(&env, source_chain_selector)?;
 
         if verifier_results.len() < VERIFIER_VERSION_BYTES + SIGNATURE_LENGTH_BYTES {
             return Err(CCIPError::InvalidVerifierResults);

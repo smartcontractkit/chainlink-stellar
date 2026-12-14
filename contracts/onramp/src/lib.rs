@@ -624,6 +624,27 @@ impl OnRampContract {
         Ok(())
     }
 
+    /// EVM parity (FeeQuoter.sol:511-513): empty extra args resolve the
+    /// receive gas limit from the lane's `default_tx_gas_limit` — a data
+    /// message with zero receiver gas can never auto-execute. Data-only:
+    /// token-only keeps gas 0 (no receiver callback), and an explicit
+    /// `gas_limit: 0` in V3 args stands as the sender's choice.
+    fn apply_default_tx_gas_limit(
+        env: &Env,
+        fee_quoter: &Address,
+        message: &StellarToAnyMessage,
+        dest_chain_selector: u64,
+        extra_args: &mut GenericExtraArgsV3,
+    ) -> Result<(), CCIPError> {
+        if message.extra_args.len() == 0 && message.data.len() > 0 {
+            let fq = FeeQuoterClient::new(env, fee_quoter);
+            extra_args.gas_limit = fq
+                .get_dest_chain_config(&dest_chain_selector)
+                .default_tx_gas_limit;
+        }
+        Ok(())
+    }
+
     /// Build the final outbound CCV plan (addresses + parallel args) used for both
     /// [`Self::get_fee`] and [`Self::forward_from_router`].
     ///
@@ -765,6 +786,14 @@ impl OnRampContract {
                 .map_err(|_| CCIPError::InvalidExtraArgsData)?
         };
 
+        Self::apply_default_tx_gas_limit(
+            &env,
+            &dynamic_config.fee_quoter,
+            &message,
+            dest_chain_selector,
+            &mut extra_args,
+        )?;
+
         // Resolve the "use default" executor sentinel (M-5 / INV-ENC-5) to the lane's
         // concrete `default_executor` before hashing and before `Executor::get_fee`.
         // Mirrors EVM `_parseExtraArgsWithDefaults` `address(0)→default`. The
@@ -891,6 +920,14 @@ impl OnRampContract {
             GenericExtraArgsV3::from_xdr(&env, &message.extra_args.clone())
                 .map_err(|_| CCIPError::InvalidExtraArgsData)?
         };
+
+        Self::apply_default_tx_gas_limit(
+            &env,
+            &dynamic_config.fee_quoter,
+            &message,
+            dest_chain_selector,
+            &mut extra_args,
+        )?;
 
         // Resolve the "use default" executor sentinel (M-5 / INV-ENC-5) to the lane's
         // concrete `default_executor` before hashing and before `Executor::get_fee`
@@ -1033,6 +1070,13 @@ impl OnRampContract {
             // `token_receiver`, it must be exactly `address_bytes_length` bytes; the empty
             // (default) case reduces to `message.receiver`, already validated.
             Self::validate_dest_address(&dest_config, &effective_token_receiver)?;
+
+            // EVM also validates the pool-returned dest token address
+            // (`_validateDestChainAddress(poolReturnData.destTokenAddress, ...)`,
+            // OnRamp.sol:778). A wrong-length remote token config would otherwise
+            // lock/burn the sender's tokens into a message no destination can
+            // execute (EVM OffRamp requires exactly 20 bytes).
+            Self::validate_dest_address(&dest_config, &lock_result.dest_token_address)?;
 
             // Cross-family wire convention for source addresses (EVM
             // TokenPool ChainUpdate: addresses are "ABI encoded in the case

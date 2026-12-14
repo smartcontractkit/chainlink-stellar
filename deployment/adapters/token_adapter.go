@@ -50,6 +50,16 @@ func (a *StellarTokenAdapter) AddressRefToBytes(ref datastore.AddressRef) ([]byt
 	return hex.DecodeString(addr)
 }
 
+// DestTokenRefToBytes implements tokens.DestTokenBytesProvider: the bytes a
+// local (EVM) pool stores as its Stellar remote token — the destination-side
+// Option B form (the ASCII strkey), which the EVM OnRamp carries into
+// dest_token_address and the Stellar OffRamp strkey-decodes. Remote POOL
+// entries keep AddressRefToBytes (raw ids) — they authenticate incoming
+// messages, whose source_pool_address is the Stellar OnRamp's raw form.
+func (a *StellarTokenAdapter) DestTokenRefToBytes(ref datastore.AddressRef) ([]byte, error) {
+	return toStellarStrkeyWireBytes(ref)
+}
+
 // DeriveTokenAddress resolves the token a Stellar pool wraps for cross-family
 // config. EVM parity: the pool contract itself is authoritative — its wrapped
 // token is read on chain — with the qualified BnmToken row (the pipeline

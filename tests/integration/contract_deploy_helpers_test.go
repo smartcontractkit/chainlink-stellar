@@ -37,7 +37,7 @@ import (
 	helpers "github.com/smartcontractkit/chainlink-stellar/tests/testutils"
 	"github.com/stellar/go-stellar-sdk/clients/rpcclient"
 	"github.com/stellar/go-stellar-sdk/keypair"
-	"github.com/stellar/go-stellar-sdk/strkey"
+	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
 	"github.com/stellar/go-stellar-sdk/txnbuild"
 	"github.com/stellar/go-stellar-sdk/xdr"
 )
@@ -66,8 +66,10 @@ type fullStack struct {
 	VvrClient       *vvrbindings.VersionedVerifierResolverClient
 
 	OnRampWire    []byte
-	OffRampSuffix []byte
-	ReceiverRaw   []byte
+	// OffRampWire / ReceiverRaw: destination-side wire addresses in the
+	// Option B form — ASCII strkey string bytes.
+	OffRampWire []byte
+	ReceiverRaw []byte
 
 	TokenAdminRegistryID string
 	TokenPoolID          string
@@ -217,15 +219,16 @@ func deployFullStack(
 		t.Fatalf("ApplySourceChainCfgUpdates: %v", err)
 	}
 
-	// Pre-compute commonly needed byte representations
-	s.OffRampSuffix, err = contractAddressScValSuffix32(s.OfframpID)
-	if err != nil {
-		t.Fatalf("offramp scval suffix: %v", err)
+	// Option B: destination-side wire addresses (message offRampAddress and
+	// receiver) are the ASCII strkey strings themselves.
+	if len(s.OfframpID) != stellarccip.StellarStrkeyAddressByteLen {
+		t.Fatalf("offramp id %q is not a strkey-length address", s.OfframpID)
 	}
-	s.ReceiverRaw, err = strkey.Decode(strkey.VersionByteContract, s.ReceiverID)
-	if err != nil {
-		t.Fatalf("decode receiver contract: %v", err)
+	s.OffRampWire = []byte(s.OfframpID)
+	if len(s.ReceiverID) != stellarccip.StellarStrkeyAddressByteLen {
+		t.Fatalf("receiver id %q is not a strkey-length address", s.ReceiverID)
 	}
+	s.ReceiverRaw = []byte(s.ReceiverID)
 
 	return s
 }
@@ -305,7 +308,7 @@ func (s *fullStack) buildValidMessage(t *testing.T, destChainSelector uint64, se
 		Finality:            0,
 		CcvExecutorHash:     ccvHashZero,
 		OnRampAddress:       s.OnRampWire,
-		OffRampAddress:      s.OffRampSuffix,
+		OffRampAddress:      s.OffRampWire,
 		Sender:              sender,
 		Receiver:            s.ReceiverRaw,
 		DestBlob:            nil,

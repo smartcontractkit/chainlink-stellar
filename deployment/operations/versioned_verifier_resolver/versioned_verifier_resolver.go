@@ -35,6 +35,22 @@ var ApplyOutboundImplUpdates = cldfops.NewOperation(
 	},
 )
 
+// GetAllOutboundImplementationsInput identifies a VVR outbound implementation read.
+type GetAllOutboundImplementationsInput struct {
+	ContractID string `json:"contract_id"`
+}
+
+// GetAllOutboundImplementations reads VVR `get_all_outbound_implementations`.
+var GetAllOutboundImplementations = cldfops.NewOperation(
+	"versioned-verifier-resolver:get-all-outbound-implementations",
+	stellarops.ContractDeploymentVersion,
+	"Reads every Versioned Verifier Resolver outbound implementation",
+	func(b cldfops.Bundle, d stellardeps.StellarDeps, in GetAllOutboundImplementationsInput) ([]vvrbindings.OutboundImplementationArgs, error) {
+		c := vvrbindings.NewVersionedVerifierResolverClient(d.Invoker, in.ContractID)
+		return c.GetAllOutboundImplementations(b.GetContext())
+	},
+)
+
 // ApplyInboundImplUpdatesInput binds inbound verifier implementations by version tag.
 type ApplyInboundImplUpdatesInput struct {
 	ContractID      string                                    `json:"contract_id"`

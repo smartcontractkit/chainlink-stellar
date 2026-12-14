@@ -55,7 +55,9 @@ func TestGetConnectionProfile(t *testing.T) {
 
 	t.Run("chain definition has correct selector and address length", func(t *testing.T) {
 		assert.Equal(t, selector, chainDef.Selector)
-		assert.Equal(t, uint8(stellarccip.StellarAddressByteLen), chainDef.AddressBytesLength)
+		// Option B: destination-side Stellar addresses are ASCII strkeys (56),
+		// not the raw 32-byte key.
+		assert.Equal(t, uint8(stellarccip.StellarStrkeyAddressByteLen), chainDef.AddressBytesLength)
 	})
 
 	t.Run("base execution gas cost is set", func(t *testing.T) {

@@ -54,6 +54,19 @@ func toStellarAddressBytes(ref datastore.AddressRef) ([]byte, error) {
 	return b, nil
 }
 
+// toStellarStrkeyWireBytes returns the ref's address as its ASCII strkey string
+// bytes — the destination-side lane-config form (Option B,
+// docs/token-receiver-encoding-options.md): receivers, token receivers, dest
+// tokens, and the OffRamp bytes stored by a remote OnRamp's DestChainConfig
+// (whose length must equal that chain's `addressBytesLength`).
+func toStellarStrkeyWireBytes(ref datastore.AddressRef) ([]byte, error) {
+	strkey, err := scval.HexToContractStrkey(ref.Address)
+	if err != nil {
+		return nil, fmt.Errorf("convert %s to contract strkey: %w", ref.Address, err)
+	}
+	return []byte(strkey), nil
+}
+
 // GetOnRampAddress returns the OnRamp address the way the Stellar OnRamp puts
 // it on the wire: a full 40-byte Address::to_xdr envelope (onramp lib.rs
 // `forward_from_router` populates the message's onramp_address with it). A
@@ -72,7 +85,20 @@ func toStellarOnRampWireBytes(ref datastore.AddressRef) ([]byte, error) {
 	return scval.ContractAddressWireBytes(raw)
 }
 
+// GetOffRampAddress returns the OffRamp address in the destination-side
+// lane-config form: its ASCII strkey string bytes (Option B). A remote OnRamp's
+// DestChainConfig stores these bytes as `offRamp` and enforces
+// `len(offRamp) == addressBytesLength` (EVM OnRamp applyDestChainConfigUpdates),
+// so this must match GetAddressBytesLength. Local callers that need the raw
+// 32-byte id (e.g. to build a strkey for invocation) use GetOffRampRawAddress.
 func (a *StellarChainFamilyAdapter) GetOffRampAddress(ds datastore.DataStore, chainSelector uint64) ([]byte, error) {
+	return datastore_utils.FindAndFormatRef(ds, stellarccip.OffRampDatastoreRef().PartialAddressRef(), chainSelector, toStellarStrkeyWireBytes)
+}
+
+// GetOffRampRawAddress returns the OffRamp's raw 32-byte contract id — the
+// source-side/datastore form, for local callers that convert to a strkey
+// themselves (e.g. sequences that invoke the contract).
+func (a *StellarChainFamilyAdapter) GetOffRampRawAddress(ds datastore.DataStore, chainSelector uint64) ([]byte, error) {
 	return datastore_utils.FindAndFormatRef(ds, stellarccip.OffRampDatastoreRef().PartialAddressRef(), chainSelector, toStellarAddressBytes)
 }
 
@@ -139,8 +165,10 @@ func (a *StellarChainFamilyAdapter) ResolveExecutor(ds datastore.DataStore, chai
 }
 
 func (a *StellarChainFamilyAdapter) GetAddressBytesLength() uint8 {
-	// Stellar contract IDs are 32 bytes on-chain / in cross-chain payloads.
-	return 32
+	// Destination-side Stellar addresses are ASCII strkeys (Option B); see
+	// StellarStrkeyAddressByteLen. The raw 32-byte id remains the source-side
+	// and datastore form.
+	return stellarccip.StellarStrkeyAddressByteLen
 }
 
 func (a *StellarChainFamilyAdapter) GetChainFamilySelector() [4]byte {
