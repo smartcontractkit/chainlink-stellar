@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sync"
 
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"github.com/rs/zerolog"
@@ -20,6 +21,7 @@ import (
 	"github.com/smartcontractkit/chainlink-stellar/bindings"
 	offrampbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/offramp"
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
+	"github.com/smartcontractkit/chainlink-stellar/deployment"
 )
 
 var (
@@ -35,6 +37,10 @@ var _ chainaccess.ContractTransmitter = (*ContractTransmitter)(nil)
 
 // DefaultMaxResourceFee caps one executor transaction's Soroban resource fee at 200 XLM.
 const DefaultMaxResourceFee int64 = 2_000_000_000
+
+// includedFailureLimit bounds included-and-failed attempts per message. One
+// transient failure gets retries, a deterministic one does not drain fees.
+const includedFailureLimit = 3
 
 // ContractTransmitterConfig is the configuration required to create a Stellar contract transmitter.
 type ContractTransmitterConfig struct {
@@ -62,6 +68,9 @@ type ContractTransmitter struct {
 	ccipStateChangedTopic string
 	rmnRemoteAddress      string
 	offrampClient         *offrampbindings.OffRampClient
+
+	mu               sync.Mutex
+	includedFailures map[protocol.Bytes32]int
 }
 
 // NewContractTransmitter creates a Stellar ContractTransmitter.
@@ -94,6 +103,7 @@ func NewContractTransmitterWithClient(
 		rmnRemoteAddress:      rmnRemoteAddress,
 		lggr:                  lggr,
 		offrampClient:         offrampClient,
+		includedFailures:      make(map[protocol.Bytes32]int),
 	}, nil
 }
 
@@ -198,13 +208,39 @@ func (ct *ContractTransmitter) ConvertAndWriteMessageToChain(ctx context.Context
 	err = ct.offrampClient.Execute(ctx, encodedMsg, ccvScVals, convertedCCVData, DefaultGasLimitOverride)
 
 	if err != nil {
+		terminal := errors.Is(err, deployment.ErrTransactionFailed) &&
+			ct.recordIncludedFailure(messageID) >= includedFailureLimit
 		ct.lggr.Error().
 			Err(err).
 			Str("messageID", messageID.String()).
+			Bool("terminal", terminal).
 			Msg("Unable to submit txn: offramp client execute failed")
+		if terminal {
+			ct.forgetIncludedFailure(messageID)
+			return errors.Join(executor.ErrMessageRejectedByTransmitter, err)
+		}
+		return err
 	}
 
-	return err
+	ct.forgetIncludedFailure(messageID)
+	return nil
+}
+
+// recordIncludedFailure counts an included-and-failed attempt and returns the
+// running count for the message.
+func (ct *ContractTransmitter) recordIncludedFailure(messageID protocol.Bytes32) int {
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	ct.includedFailures[messageID]++
+	return ct.includedFailures[messageID]
+}
+
+// forgetIncludedFailure drops the count once the message succeeds or turns
+// terminal, so the map only holds messages that are mid-retry.
+func (ct *ContractTransmitter) forgetIncludedFailure(messageID protocol.Bytes32) {
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	delete(ct.includedFailures, messageID)
 }
 
 // LogRestorePreambleFootprint decodes simulateTransaction.restorePreamble.transactionData
