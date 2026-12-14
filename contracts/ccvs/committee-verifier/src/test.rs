@@ -123,83 +123,28 @@ fn default_dynamic_config(env: &Env) -> DynamicConfig {
 }
 
 // ============================================================
-// Router / OnRamp mocks (lane gating, NONEVM-7323 / OZ L03)
+// Lane helpers (lane gating, NONEVM-7323 / OZ L03)
 // ============================================================
 
-/// Router stand-in exposing only `get_onramp`, the one call `forward_to_verifier` makes.
-/// Unmapped destinations return `UnsupportedDestinationChain`, like the real Router.
-#[contract]
-pub struct MockRouter;
-
-#[contractimpl]
-impl MockRouter {
-    pub fn set_onramp(env: Env, dest_chain_selector: u64, onramp: Address) {
-        env.storage().instance().set(&dest_chain_selector, &onramp);
-    }
-
-    pub fn get_onramp(env: Env, dest_chain_selector: u64) -> Result<Address, CCIPError> {
-        env.storage()
-            .instance()
-            .get(&dest_chain_selector)
-            .ok_or(CCIPError::UnsupportedDestinationChain)
-    }
-}
-
-/// OnRamp stand-in that calls `forward_to_verifier` as the direct invoker, which is how the
-/// real OnRamp satisfies the verifier's `require_auth` on it without any signed auth entry.
-#[contract]
-pub struct MockOnRamp;
-
-#[contractimpl]
-impl MockOnRamp {
-    pub fn forward(
-        env: Env,
-        verifier: Address,
-        dest_chain_selector: u64,
-        sender: Address,
-    ) -> Bytes {
-        CommitteeVerifierContractClient::new(&env, &verifier).forward_to_verifier(
-            &dest_chain_selector,
-            &sender,
-            &BytesN::from_array(&env, &[0u8; 32]),
-            &sender, // fee token: unused by the verifier, any address will do
-            &0,
-            &Bytes::new(&env),
-        )
-    }
-}
-
-/// Registers a `MockRouter` that maps `dest_chain_selector` to `onramp`.
-fn register_router(env: &Env, dest_chain_selector: u64, onramp: &Address) -> Address {
-    let router = env.register(MockRouter, ());
-    MockRouterClient::new(env, &router).set_onramp(&dest_chain_selector, onramp);
-    router
-}
-
-/// Opens the lane to `dest_chain_selector`: a remote chain config whose router maps the
-/// destination to a freshly registered `MockOnRamp`. Returns that OnRamp.
+/// Opens the lane to `dest_chain_selector` with an enabled (router set) remote chain config.
 fn configure_lane(
     env: &Env,
     client: &CommitteeVerifierContractClient<'static>,
     dest_chain_selector: u64,
-) -> Address {
-    let onramp = env.register(MockOnRamp, ());
-    let mut cfg = default_remote_chain_config(env, dest_chain_selector);
-    cfg.router = Some(register_router(env, dest_chain_selector, &onramp));
-    client.apply_remote_chain_cfg_updates(&vec![env, cfg]);
-    onramp
+) {
+    client.apply_remote_chain_cfg_updates(&vec![
+        env,
+        default_remote_chain_config(env, dest_chain_selector),
+    ]);
 }
 
-/// A config whose router maps `remote_chain_selector` to a generated OnRamp address, so
-/// `forward_to_verifier` passes the lane gate under `mock_all_auths`.
+/// An enabled config. The router is a generated address that is not a contract: the
+/// verifier only checks that `router` is set and never calls it, so this also guards
+/// against re-introducing a Router call that would re-enter the Router mid `ccip_send`.
 fn default_remote_chain_config(env: &Env, remote_chain_selector: u64) -> RemoteChainConfig {
     RemoteChainConfig {
         remote_chain_selector,
-        router: Some(register_router(
-            env,
-            remote_chain_selector,
-            &Address::generate(env),
-        )),
+        router: Some(Address::generate(env)),
         allowlist_enabled: false,
         fee_usd_cents: 10,
         gas_for_verification: 100_000,
@@ -929,67 +874,6 @@ fn test_pausing_one_lane_leaves_others_open() {
 
     assert!(try_forward(&env, &client, 222, &Address::generate(&env)).is_ok());
     assert!(try_fee(&env, &client, 222).is_ok());
-}
-
-#[test]
-fn test_forward_to_verifier_accepts_configured_onramp_without_mocked_auth() {
-    let (env, client, ..) = setup();
-    let dest_chain: u64 = 12345;
-    let onramp = configure_lane(&env, &client, dest_chain);
-
-    // Enforce real auth: the OnRamp must pass purely as the direct invoker.
-    env.set_auths(&[]);
-    let blob = MockOnRampClient::new(&env, &onramp).forward(
-        &client.address,
-        &dest_chain,
-        &Address::generate(&env),
-    );
-    assert_eq!(blob, Bytes::from_array(&env, &DEFAULT_VERIFIER_VERSION_TAG));
-}
-
-#[test]
-fn test_forward_to_verifier_rejects_caller_that_is_not_the_onramp() {
-    let (env, client, ..) = setup();
-    let dest_chain: u64 = 12345;
-    configure_lane(&env, &client, dest_chain);
-
-    env.set_auths(&[]);
-    // A direct (non-OnRamp) caller cannot produce the OnRamp's authorization.
-    assert!(matches!(
-        try_forward(&env, &client, dest_chain, &Address::generate(&env)),
-        Err(Err(_))
-    ));
-}
-
-#[test]
-fn test_forward_to_verifier_rejects_onramp_of_another_lane() {
-    let (env, client, ..) = setup();
-    configure_lane(&env, &client, 111);
-    let other_onramp = configure_lane(&env, &client, 222);
-
-    env.set_auths(&[]);
-    // The OnRamp registered for 222 is not the router's OnRamp for 111.
-    assert!(MockOnRampClient::new(&env, &other_onramp)
-        .try_forward(&client.address, &111, &Address::generate(&env))
-        .is_err());
-}
-
-#[test]
-fn test_forward_to_verifier_fails_when_router_has_no_onramp() {
-    // EVM: `getOnRamp` returns address(0) for an unmapped destination, failing the
-    // caller check with `CallerIsNotARampOnRouter`.
-    let (env, client, ..) = setup();
-    let dest_chain: u64 = 12345;
-    let mut cfg = default_remote_chain_config(&env, dest_chain);
-    cfg.router = Some(env.register(MockRouter, ()));
-    client.apply_remote_chain_cfg_updates(&vec![&env, cfg]);
-
-    assert_eq!(
-        try_forward(&env, &client, dest_chain, &Address::generate(&env))
-            .unwrap_err()
-            .unwrap(),
-        CCIPError::CallerIsNotRamp
-    );
 }
 
 // ============================================================
@@ -2360,6 +2244,7 @@ fn test_forward_to_verifier_reverts_when_globally_cursed() {
 #[test]
 fn test_forward_to_verifier_passes_when_other_chain_cursed() {
     let (env, client, owner, rmn_proxy, _) = setup();
+    configure_lane(&env, &client, 12345);
     curse_subject(&env, &rmn_proxy, &owner, rmn_subject(&env, 99999));
     call_forward_to_verifier(&env, &client, 12345);
 }

@@ -12,11 +12,9 @@ use common_guard::initializable::Initializable;
 use common_helpers::{
     curse_checkable::CurseCheckable,
     finality_codec,
-    try_call::try_call,
     validation::{is_zero_address, Validatable},
     verifier_versioning,
 };
-use common_interfaces::router::RouterClient;
 use common_signature::config::{
     SignatureConfig, SignatureConfigManager, SignatureVerificationConfig,
 };
@@ -282,7 +280,7 @@ impl CommitteeVerifierContract {
     ///
     /// Lane gating (EVM `BaseVerifier._assertSenderIsAllowed`): reverts `RemoteChainNotSupported`
     /// when `dest_chain_selector` has no remote chain config or its `router` is `None` (paused),
-    /// and requires the caller to be the OnRamp that `router` maps `dest_chain_selector` to.
+    /// then enforces the lane's sender allowlist.
     pub fn forward_to_verifier(
         env: Env,
         dest_chain_selector: u64,
@@ -298,10 +296,10 @@ impl CommitteeVerifierContract {
 
         <Self as CurseCheckable>::require_chain_not_cursed(&env, dest_chain_selector)?;
         assert_sender_is_allowed(&env, dest_chain_selector, &sender)?;
-        
+
         let tag = Self::load_verifier_version_tag(&env)?;
         verification_blob.append(&Bytes::from_slice(&env, &tag.to_array()));
-        
+
         Ok(verification_blob)
     }
 
@@ -762,32 +760,17 @@ fn require_remote_chain_enabled(
 /// Source-side lane gate, mirroring EVM `BaseVerifier._assertSenderIsAllowed`:
 ///
 /// 1. the lane must be configured and not paused (`require_remote_chain_enabled`);
-/// 2. the caller must be the OnRamp the configured `router` maps `dest_chain_selector` to;
-/// 3. when the allowlist is enabled for the lane, `sender` must be on it.
+/// 2. when the allowlist is enabled for the lane, `sender` must be on it.
 ///
-/// Soroban has no `msg.sender`, so (2) is `require_auth` on the expected OnRamp, the same
-/// pattern as the token pools' `require_authorized_onramp`. A contract address only
-/// satisfies `require_auth` when it is the direct invoker, which is how the OnRamp calls
-/// `forward_to_verifier`. An unmapped destination reverts `CallerIsNotRamp`, as EVM's
-/// `getOnRamp` returns `address(0)` there and fails with `CallerIsNotARampOnRouter`.
+/// Unlike EVM, there is no "caller is the Router's OnRamp" check: `forward_to_verifier` runs
+/// inside `Router.ccip_send -> OnRamp.forward_from_router`, and Soroban forbids re-entering
+/// the Router to call `get_onramp`. `router` is only read as the lane's pause switch.
 fn assert_sender_is_allowed(
     env: &Env,
     dest_chain_selector: u64,
     sender: &Address,
 ) -> Result<(), CCIPError> {
-    let cfg = require_remote_chain_enabled(env, dest_chain_selector)?;
-    let router = cfg.router.ok_or(CCIPError::RemoteChainNotSupported)?;
-
-    let onramp = match try_call(
-        RouterClient::new(env, &router).try_get_onramp(&dest_chain_selector),
-        CCIPError::CallerIsNotRamp,
-    ) {
-        Ok(onramp) => onramp,
-        Err(CCIPError::UnsupportedDestinationChain) => return Err(CCIPError::CallerIsNotRamp),
-        Err(e) => return Err(e),
-    };
-    onramp.require_auth();
-
+    require_remote_chain_enabled(env, dest_chain_selector)?;
     <CommitteeVerifierContract as AllowListable>::require_in_allowlist(
         env,
         dest_chain_selector,
