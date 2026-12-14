@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/stellar/go-stellar-sdk/xdr"
@@ -257,6 +258,20 @@ func TestConvertAndWriteMessageToChain(t *testing.T) {
 			require.Error(t, err)
 			assert.NotErrorIs(t, err, executor.ErrMessageRejectedByTransmitter)
 		}
+	})
+
+	t.Run("a stale included-failure count is pruned", func(t *testing.T) {
+		ct, err := NewContractTransmitterWithClient(mocks.NewMockInvoker(t), offRampID, "statechanged", "RMNREMOTE", lggr)
+		require.NoError(t, err)
+
+		stale := protocol.Bytes32{0x0A}
+		fresh := protocol.Bytes32{0x0B}
+		ct.recordIncludedFailure(stale)
+		ct.lastIncludedFailure[stale] = time.Now().Add(-25 * time.Hour)
+
+		assert.Equal(t, 1, ct.recordIncludedFailure(fresh))
+		assert.NotContains(t, ct.includedFailures, stale)
+		assert.NotContains(t, ct.lastIncludedFailure, stale)
 	})
 
 	t.Run("invoker receives the correct contract ID", func(t *testing.T) {

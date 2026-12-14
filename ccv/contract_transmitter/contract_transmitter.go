@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/big"
 	"sync"
+	"time"
 
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"github.com/rs/zerolog"
@@ -42,6 +43,10 @@ const DefaultMaxResourceFee int64 = 2_000_000_000
 // transient failure gets retries, a deterministic one does not drain fees.
 const includedFailureLimit = 3
 
+// includedFailureRetention outlasts the executor's default 8-hour MaxRetryDuration,
+// so a count is pruned only after its message has stopped retrying.
+const includedFailureRetention = 24 * time.Hour
+
 // ContractTransmitterConfig is the configuration required to create a Stellar contract transmitter.
 type ContractTransmitterConfig struct {
 	// NetworkPassphrase is the Stellar network passphrase (e.g., "Standalone Network ; February 2017").
@@ -69,8 +74,9 @@ type ContractTransmitter struct {
 	rmnRemoteAddress      string
 	offrampClient         *offrampbindings.OffRampClient
 
-	mu               sync.Mutex
-	includedFailures map[protocol.Bytes32]int
+	mu                  sync.Mutex
+	includedFailures    map[protocol.Bytes32]int
+	lastIncludedFailure map[protocol.Bytes32]time.Time
 }
 
 // NewContractTransmitter creates a Stellar ContractTransmitter.
@@ -104,6 +110,7 @@ func NewContractTransmitterWithClient(
 		lggr:                  lggr,
 		offrampClient:         offrampClient,
 		includedFailures:      make(map[protocol.Bytes32]int),
+		lastIncludedFailure:   make(map[protocol.Bytes32]time.Time),
 	}, nil
 }
 
@@ -231,16 +238,25 @@ func (ct *ContractTransmitter) ConvertAndWriteMessageToChain(ctx context.Context
 func (ct *ContractTransmitter) recordIncludedFailure(messageID protocol.Bytes32) int {
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
+	now := time.Now()
+	for id, last := range ct.lastIncludedFailure {
+		if now.Sub(last) > includedFailureRetention {
+			delete(ct.includedFailures, id)
+			delete(ct.lastIncludedFailure, id)
+		}
+	}
 	ct.includedFailures[messageID]++
+	ct.lastIncludedFailure[messageID] = now
 	return ct.includedFailures[messageID]
 }
 
 // forgetIncludedFailure drops the count once the message succeeds or turns
-// terminal, so the map only holds messages that are mid-retry.
+// terminal. recordIncludedFailure prunes counts of messages that stop retrying.
 func (ct *ContractTransmitter) forgetIncludedFailure(messageID protocol.Bytes32) {
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
 	delete(ct.includedFailures, messageID)
+	delete(ct.lastIncludedFailure, messageID)
 }
 
 // LogRestorePreambleFootprint decodes simulateTransaction.restorePreamble.transactionData
