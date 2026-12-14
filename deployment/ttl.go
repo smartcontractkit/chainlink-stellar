@@ -128,6 +128,63 @@ func (d *Deployer) ExtendTTLTo(ctx context.Context, keys []xdr.LedgerKey, target
 	return d.extendTTL(ctx, keys, targetTTL)
 }
 
+// ErrExtendOverCap reports a TTL extension whose buffered fee does not fit a
+// regular Soroban transaction: fees above uint32 require a fee-bump
+// transaction. ExtendTTLToChunked reaches such targets in cap-sized steps.
+var ErrExtendOverCap = errors.New("extend fee exceeds the uint32 transaction fee cap")
+
+// minExtendChunk is the smallest TTL step ExtendTTLToChunked takes before
+// giving up. Extend fees scale linearly in step size (ledger-distance × entry
+// size), so a chunk this small only overflows the cap for entries far larger
+// than any deployed WASM.
+const minExtendChunk = 1 << 12
+
+// ExtendTTLToChunked reaches targetTTL like ExtendTTLTo, but across as many
+// ExtendFootprintTtl transactions as the uint32 fee cap requires. A single
+// jump can price above the cap for large code entries whose TTL has decayed
+// since deploy (the first run against an environment with no TTL maintenance);
+// the fee is linear in ledger-distance, so covering the same distance in
+// cap-sized chunks costs the same total. Whenever a step's buffered fee does
+// not fit, the step is halved and retried — the cap is checked before the
+// transaction is built, so a failed step submits nothing. Returns each key's
+// live-until ledger, in key order, once every key has at least targetTTL
+// ledgers of life left; no transaction is sent when they already do.
+func (d *Deployer) ExtendTTLToChunked(ctx context.Context, keys []xdr.LedgerKey, targetTTL uint32) ([]uint32, error) {
+	if len(keys) == 0 {
+		return nil, errors.New("no ledger keys to extend")
+	}
+	maxTTL, err := d.MaxEntryTTL(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if targetTTL >= maxTTL {
+		return nil, fmt.Errorf("target TTL %d must stay below the network maximum %d; use ExtendTTLToMax to reach it", targetTTL, maxTTL)
+	}
+	for {
+		liveUntil, remaining, err := d.remainingTTLs(ctx, keys)
+		if err != nil {
+			return nil, err
+		}
+		if remaining >= int64(targetTTL) {
+			return liveUntil, nil
+		}
+		step := int64(targetTTL) - remaining
+		for {
+			_, err := d.extendTTL(ctx, keys, uint32(remaining+step))
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, ErrExtendOverCap) {
+				return nil, err
+			}
+			if step <= minExtendChunk {
+				return nil, fmt.Errorf("extending to %d ledgers overflows the transaction fee cap even in %d-ledger chunks: %w", targetTTL, minExtendChunk, err)
+			}
+			step /= 2
+		}
+	}
+}
+
 // SimulateExtendTTL previews ExtendTTLTo without submitting anything. It
 // returns the simulated minimum resource fee, or atTarget=true when every
 // entry already has at least targetTTL ledgers of life left (fee 0).
@@ -199,7 +256,8 @@ func (d *Deployer) extendTTL(ctx context.Context, keys []xdr.LedgerKey, extendTo
 	// fee-bump transactions get the int64 range. Reject the extension here
 	// with the remedy instead of failing opaquely at submit time.
 	if int64(sorobanData.ResourceFee)+int64(txnbuild.MinBaseFee) > math.MaxUint32 {
-		return nil, fmt.Errorf("extend fee %d stroops exceeds the uint32 transaction fee cap; lower the target TTL or extend fewer entries per transaction", int64(sorobanData.ResourceFee)+int64(txnbuild.MinBaseFee))
+		return nil, fmt.Errorf("%w: extend fee %d stroops; lower the target TTL, extend fewer entries per transaction, or use ExtendTTLToChunked",
+			ErrExtendOverCap, int64(sorobanData.ResourceFee)+int64(txnbuild.MinBaseFee))
 	}
 	tx, err := d.buildExtendTransaction(seq, extendTo, sorobanData, deadline)
 	if err != nil {
@@ -217,20 +275,35 @@ func (d *Deployer) extendTTL(ctx context.Context, keys []xdr.LedgerKey, extendTo
 // entriesAtTTL reports whether every key's entry has at least ttl ledgers of
 // life left, relative to the latest closed ledger.
 func (d *Deployer) entriesAtTTL(ctx context.Context, keys []xdr.LedgerKey, ttl uint32) (bool, error) {
-	latest, err := d.rpcClient.GetLatestLedger(ctx)
-	if err != nil {
-		return false, fmt.Errorf("failed to get latest ledger: %w", err)
-	}
-	liveUntil, err := d.liveUntilLedgers(ctx, keys)
+	_, remaining, err := d.remainingTTLs(ctx, keys)
 	if err != nil {
 		return false, err
 	}
-	for _, lu := range liveUntil {
-		if int64(lu)-int64(latest.Sequence) < int64(ttl) {
-			return false, nil
+	return remaining >= int64(ttl), nil
+}
+
+// remainingTTLs reports each key's live-until ledger, in key order, and the
+// fewest ledgers of life left among them relative to the latest closed ledger
+// (0 for entries at or past their expiry).
+func (d *Deployer) remainingTTLs(ctx context.Context, keys []xdr.LedgerKey) ([]uint32, int64, error) {
+	latest, err := d.rpcClient.GetLatestLedger(ctx)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to get latest ledger: %w", err)
+	}
+	liveUntil, err := d.liveUntilLedgers(ctx, keys)
+	if err != nil {
+		return nil, 0, err
+	}
+	remaining := int64(liveUntil[0]) - int64(latest.Sequence)
+	for _, lu := range liveUntil[1:] {
+		if r := int64(lu) - int64(latest.Sequence); r < remaining {
+			remaining = r
 		}
 	}
-	return true, nil
+	if remaining < 0 {
+		remaining = 0
+	}
+	return liveUntil, remaining, nil
 }
 
 // simulateExtend simulates a draft ExtendFootprintTtl transaction with keys as

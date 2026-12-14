@@ -483,11 +483,13 @@ func hexID(id [32]byte) string {
 // Error(WasmVm, UnexpectedSize). Extending first restores archived entries
 // (auto-restore) and keeps footprints compact.
 //
-// Each contract gets its own transaction, and only when its entries have less
-// than half the maximum left, so a run against warm contracts sends nothing.
-// One transaction for every contract, or one jump to the maximum for a large
-// code entry, costs more than the uint32 fee cap allows. Duplicate contract ids
-// are extended once.
+// Each contract gets its own transaction(s), and only when its entries have
+// less than half the maximum left, so a run against warm contracts sends
+// nothing. A contract with no TTL maintenance since deploy (the first run
+// against a fresh environment) needs its half-max distance split across
+// cap-sized transactions — one jump for a large code entry prices above the
+// uint32 fee cap — so the extension is chunked (same total fee; the fee is
+// linear in ledger-distance). Duplicate contract ids are extended once.
 func extendContractTTLs(t *testing.T, ctx context.Context, deployer *stellardeployment.Deployer, l *zerolog.Logger, contractIDs ...string) {
 	t.Helper()
 
@@ -507,7 +509,7 @@ func extendContractTTLs(t *testing.T, ctx context.Context, deployer *stellardepl
 		require.NoError(t, err)
 		keys := []xdr.LedgerKey{instanceKey, stellardeployment.ContractCodeLedgerKey(wasmHash)}
 
-		liveUntil, err := deployer.ExtendTTLTo(ctx, keys, maxTTL/2)
+		liveUntil, err := deployer.ExtendTTLToChunked(ctx, keys, maxTTL/2)
 		require.NoError(t, err, "extend TTLs of %s to half the maximum", id)
 		l.Info().
 			Str("contract", id).
