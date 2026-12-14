@@ -2,6 +2,8 @@ package deployment
 
 import (
 	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -59,4 +61,105 @@ func TestResourceLimitExceededError_IsTransactionFailed(t *testing.T) {
 
 	err := &resourceLimitExceededError{hash: "hash", resultXDR: "xdr"}
 	require.ErrorIs(t, err, ErrTransactionFailed)
+}
+
+// A paid resource-limit failure followed by a free simulation failure must
+// still surface as ErrTransactionFailed, or the transmitter's per-message
+// count never sees the paid attempt.
+func TestBuildAndSubmitTransaction_PaidFailureSurvivesSimulationError(t *testing.T) {
+	t.Parallel()
+
+	var sims atomic.Int32
+	seq := testInitialSeq
+	mock := &mockRPC{
+		SimulateTransactionFn: func(_ context.Context, _ protocolrpc.SimulateTransactionRequest) (protocolrpc.SimulateTransactionResponse, error) {
+			if sims.Add(1) > 1 {
+				return protocolrpc.SimulateTransactionResponse{}, errors.New("rpc unavailable")
+			}
+			dataXDR, err := xdr.MarshalBase64(xdr.SorobanTransactionData{
+				Resources:   xdr.SorobanResources{Instructions: 22_000_000},
+				ResourceFee: 1_000_000,
+			})
+			require.NoError(t, err)
+			return protocolrpc.SimulateTransactionResponse{
+				TransactionDataXDR: dataXDR,
+				MinResourceFee:     1_000_000,
+			}, nil
+		},
+		SendTransactionFn: func(_ context.Context, _ protocolrpc.SendTransactionRequest) (protocolrpc.SendTransactionResponse, error) {
+			return protocolrpc.SendTransactionResponse{Status: "PENDING", Hash: "hash-1"}, nil
+		},
+		GetTransactionFn: func(_ context.Context, _ protocolrpc.GetTransactionRequest) (protocolrpc.GetTransactionResponse, error) {
+			return protocolrpc.GetTransactionResponse{
+				TransactionDetails: protocolrpc.TransactionDetails{
+					Status:    "FAILED",
+					ResultXDR: resourceLimitExceededResultXDRs[0],
+				},
+			}, nil
+		},
+		GetLedgerEntriesFn: func(_ context.Context, req protocolrpc.GetLedgerEntriesRequest) (protocolrpc.GetLedgerEntriesResponse, error) {
+			return networkCapsLedgerEntries(t, req, &seq), nil
+		},
+	}
+
+	d := newTestDeployer(t, mock)
+	op := testInvokeOp(d.signer.Address())
+	src, err := d.getSourceAccount(context.Background())
+	require.NoError(t, err)
+
+	_, _, err = d.buildAndSubmitTransaction(context.Background(), src, op)
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrTransactionFailed)
+	require.Contains(t, err.Error(), "simulation failed")
+}
+
+// The retry's account fetch is a different exit from a failed simulation;
+// it must carry the paid failure too.
+func TestBuildAndSubmitTransaction_PaidFailureSurvivesAccountFetchError(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	seq := testInitialSeq
+	mock := &mockRPC{
+		SimulateTransactionFn: func(_ context.Context, _ protocolrpc.SimulateTransactionRequest) (protocolrpc.SimulateTransactionResponse, error) {
+			dataXDR, err := xdr.MarshalBase64(xdr.SorobanTransactionData{
+				Resources:   xdr.SorobanResources{Instructions: 22_000_000},
+				ResourceFee: 1_000_000,
+			})
+			require.NoError(t, err)
+			return protocolrpc.SimulateTransactionResponse{
+				TransactionDataXDR: dataXDR,
+				MinResourceFee:     1_000_000,
+			}, nil
+		},
+		SendTransactionFn: func(_ context.Context, _ protocolrpc.SendTransactionRequest) (protocolrpc.SendTransactionResponse, error) {
+			return protocolrpc.SendTransactionResponse{Status: "PENDING", Hash: "hash-1"}, nil
+		},
+		GetTransactionFn: func(_ context.Context, _ protocolrpc.GetTransactionRequest) (protocolrpc.GetTransactionResponse, error) {
+			cancel()
+			return protocolrpc.GetTransactionResponse{
+				TransactionDetails: protocolrpc.TransactionDetails{
+					Status:    "FAILED",
+					ResultXDR: resourceLimitExceededResultXDRs[0],
+				},
+			}, nil
+		},
+		GetLedgerEntriesFn: func(c context.Context, req protocolrpc.GetLedgerEntriesRequest) (protocolrpc.GetLedgerEntriesResponse, error) {
+			if err := c.Err(); err != nil {
+				return protocolrpc.GetLedgerEntriesResponse{}, err
+			}
+			return networkCapsLedgerEntries(t, req, &seq), nil
+		},
+	}
+
+	d := newTestDeployer(t, mock)
+	op := testInvokeOp(d.signer.Address())
+	src, err := d.getSourceAccount(ctx)
+	require.NoError(t, err)
+
+	_, _, err = d.buildAndSubmitTransaction(ctx, src, op)
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrTransactionFailed)
+	require.Contains(t, err.Error(), "failed to get source account for retry")
 }
