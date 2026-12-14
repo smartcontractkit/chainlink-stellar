@@ -63,6 +63,9 @@ enum ResolvedReceiver {
     Account(Address),
 }
 
+/// How a verified message is delivered. `TokenOnly` releases the tokens and never calls the
+/// receiver. `Route` calls the receiver, after its merged CCVs (receiver config plus pool and
+/// lane CCVs) are verified and its finality is checked against the receiver's config.
 enum MessageDelivery {
     TokenOnly,
     Route {
@@ -439,9 +442,12 @@ impl OffRampContract {
         static_config: &StaticConfig,
         _gas_limit_override: u32,
     ) -> Result<(), CCIPError> {
+        // A malformed receiver fails here, before any CCV is verified or token moves.
         let is_token_only = Self::is_token_only_transfer(env, message)?;
 
         // --- CCV Verification ---
+        // The quorum and the routing decision come from one `MessageDelivery` value, so they
+        // cannot disagree.
         let route_receiver = Self::verify_ccv_quorum(
             env,
             message.source_chain_selector,
@@ -561,6 +567,10 @@ impl OffRampContract {
         }
     }
 
+    /// EVM `_isTokenOnlyTransfer`: an account (`G…`) receiver has no code, so its payload is
+    /// dropped and only the tokens are delivered (EVM EOA parity). A contract receiver is
+    /// token-only when the message has no data and a zero receive gas limit. Any other contract
+    /// message is classified by `get_ccvs_for_message_internal`.
     fn is_token_only_transfer(env: &Env, message: &CcipMessageV1) -> Result<bool, CCIPError> {
         let no_payload = message.data.is_empty() && message.ccip_receive_gas_limit == 0;
         match Self::receiver_from_strkey_bytes(env, &message.receiver)? {
@@ -634,6 +644,9 @@ impl OffRampContract {
         Ok(flattened)
     }
 
+    /// The CCVs a token-only message must have, as in EVM `_getCCVsForMessage`'s token-only arm:
+    /// the pool's required CCVs (lane defaults when the message carries no token) plus the
+    /// lane-mandated CCVs. The receiver is not consulted, so there is no optional set.
     fn token_only_required_ccvs(
         env: &Env,
         message: &CcipMessageV1,
@@ -657,6 +670,14 @@ impl OffRampContract {
         Ok(required)
     }
 
+    /// Off-chain counterpart of EVM `OffRamp.getCCVsForMessage`: the executor uses it to learn
+    /// which CCVs `execute` checks. It makes the same receiver and pool calls as `execute`, so it
+    /// is not read-only and costs as much on-chain.
+    ///
+    /// Returns `(required, optional, optional_threshold)`. A token-only message returns
+    /// `token_only_required_ccvs`, no optional CCVs and a threshold of 0. A routed message returns
+    /// the receiver's config merged with the pool and lane CCVs. Allowed finality is not returned,
+    /// as on EVM; `execute` enforces it.
     pub fn get_ccvs_for_message(
         env: Env,
         encoded_message: Bytes,
@@ -687,6 +708,15 @@ impl OffRampContract {
         }
     }
 
+    /// Decide how a message that is not token-only by `is_token_only_transfer` is delivered, by
+    /// calling the receiver's `get_ccvs_and_finality_config` (EVM `_getCCVsFromReceiver` plus the
+    /// merge in `_getCCVsForMessage`).
+    ///
+    /// A message with no data is token-only when the receiver has no Wasm code, or when the call
+    /// aborts. Soroban reports a missing function and a trap the same way, as `Abort`, so both
+    /// count. A message with data fails instead. A contract error from the receiver always fails
+    /// the message: with that error if it is a `CCIPError` code, else with `ReceiverError`.
+    ///
     /// Purity: Soroban has no `staticcall`, so this consult can write. It runs before token release
     /// and a trap rolls back, so only a config-returning receiver keeps writes on a rejected message.
     fn get_ccvs_for_message_internal(
@@ -744,6 +774,7 @@ impl OffRampContract {
                 optional_threshold = thr;
             }
             Ok(Ok(Err(e))) => return Err(e),
+            // A receiver contract error that is a `CCIPError` code keeps it; any other is `ReceiverError`.
             Err(Ok(InvokeError::Contract(code))) => {
                 return Err(
                     CCIPError::try_from(soroban_sdk::Error::from_contract_error(code))
@@ -992,6 +1023,14 @@ impl OffRampContract {
         Ok(())
     }
 
+    /// Verify the CCV quorum for a message (EVM `_getCCVsForMessage` and
+    /// `_ensureCCVQuorumIsReached`), and return whether the receiver should be called.
+    ///
+    /// A token-only message needs every CCV in `token_only_required_ccvs`. A routed message first
+    /// has its finality checked against the receiver's config. It then needs every required CCV
+    /// and at least `optional_threshold` of the optional ones. Only the required CCVs and the
+    /// first `optional_threshold` optional CCVs present are verified. Any other CCV the executor
+    /// supplies is never called, so it cannot block delivery.
     fn verify_ccv_quorum(
         env: &Env,
         source_chain_selector: u64,
