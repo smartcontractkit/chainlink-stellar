@@ -16,6 +16,7 @@ import (
 
 	"github.com/smartcontractkit/chainlink-ccv/executor"
 	"github.com/smartcontractkit/chainlink-ccv/protocol"
+	"github.com/smartcontractkit/chainlink-stellar/deployment"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/ccip/stellarutil"
 	"github.com/smartcontractkit/chainlink-stellar/relayer/mocks"
 )
@@ -194,6 +195,68 @@ func TestConvertAndWriteMessageToChain(t *testing.T) {
 		require.Error(t, err)
 		assert.ErrorIs(t, err, invokeErr)
 		assert.Contains(t, err.Error(), "failed to call execute")
+	})
+
+	t.Run("included-and-failed execution retries, then turns terminal", func(t *testing.T) {
+		mockInvoker := mocks.NewMockInvoker(t)
+		mockInvoker.On("InvokeContract", mock.Anything, mock.AnythingOfType("string"), mock.AnythingOfType("string"), mock.Anything).
+			Return((*xdr.ScVal)(nil), deployment.ErrTransactionFailed).
+			Times(3)
+
+		ct, err := NewContractTransmitterWithClient(mockInvoker, offRampID, "statechanged", "RMNREMOTE", lggr)
+		require.NoError(t, err)
+
+		report := protocol.AbstractAggregatedReport{
+			CCVS:    []protocol.UnknownAddress{ccv1},
+			CCVData: [][]byte{{0x01}},
+			Message: mustCreateMessage(t, 1, 2, 105, 300000),
+		}
+
+		// A transient failure must reach the executor as a retryable error.
+		for range includedFailureLimit - 1 {
+			err = ct.ConvertAndWriteMessageToChain(context.Background(), report)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, deployment.ErrTransactionFailed)
+			assert.NotErrorIs(t, err, executor.ErrMessageRejectedByTransmitter)
+		}
+
+		err = ct.ConvertAndWriteMessageToChain(context.Background(), report)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, executor.ErrMessageRejectedByTransmitter)
+		assert.ErrorIs(t, err, deployment.ErrTransactionFailed)
+	})
+
+	t.Run("a success resets the included-failure count", func(t *testing.T) {
+		mockInvoker := mocks.NewMockInvoker(t)
+		mockInvoker.On("InvokeContract", mock.Anything, mock.AnythingOfType("string"), mock.AnythingOfType("string"), mock.Anything).
+			Return((*xdr.ScVal)(nil), deployment.ErrTransactionFailed).
+			Times(2)
+		mockInvoker.On("InvokeContract", mock.Anything, mock.AnythingOfType("string"), mock.AnythingOfType("string"), mock.Anything).
+			Return((*xdr.ScVal)(nil), nil).
+			Once()
+		mockInvoker.On("InvokeContract", mock.Anything, mock.AnythingOfType("string"), mock.AnythingOfType("string"), mock.Anything).
+			Return((*xdr.ScVal)(nil), deployment.ErrTransactionFailed).
+			Times(2)
+
+		ct, err := NewContractTransmitterWithClient(mockInvoker, offRampID, "statechanged", "RMNREMOTE", lggr)
+		require.NoError(t, err)
+
+		report := protocol.AbstractAggregatedReport{
+			CCVS:    []protocol.UnknownAddress{ccv1},
+			CCVData: [][]byte{{0x01}},
+			Message: mustCreateMessage(t, 1, 2, 106, 300000),
+		}
+
+		for range 2 {
+			require.ErrorIs(t, ct.ConvertAndWriteMessageToChain(context.Background(), report), deployment.ErrTransactionFailed)
+		}
+		require.NoError(t, ct.ConvertAndWriteMessageToChain(context.Background(), report))
+
+		for range 2 {
+			err = ct.ConvertAndWriteMessageToChain(context.Background(), report)
+			require.Error(t, err)
+			assert.NotErrorIs(t, err, executor.ErrMessageRejectedByTransmitter)
+		}
 	})
 
 	t.Run("invoker receives the correct contract ID", func(t *testing.T) {

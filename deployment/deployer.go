@@ -980,8 +980,8 @@ func (d *Deployer) waitForTransaction(ctx context.Context, hash string, deadline
 				if isInvokeHostFunctionResourceLimitExceeded(result.ResultXDR) {
 					return nil, &resourceLimitExceededError{hash: hash, resultXDR: result.ResultXDR, diagnostics: result.DiagnosticEventsXDR}
 				}
-				return nil, fmt.Errorf("transaction failed (hash: %s, resultXDR: %q, diagnostics: %v)",
-					hash, result.ResultXDR, result.DiagnosticEventsXDR)
+				return nil, fmt.Errorf("%w (hash: %s, resultXDR: %q, diagnostics: %v)",
+					ErrTransactionFailed, hash, result.ResultXDR, result.DiagnosticEventsXDR)
 			case "NOT_FOUND":
 				continue // still pending
 			}
@@ -989,9 +989,13 @@ func (d *Deployer) waitForTransaction(ctx context.Context, hash string, deadline
 	}
 }
 
+// ErrTransactionFailed marks a transaction the network included but whose
+// execution failed. Retrying it only pays another fee for the same failure.
+var ErrTransactionFailed = errors.New("transaction failed")
+
 // resourceLimitExceededError marks a transaction included but rejected at
 // execution for exceeding its declared (simulation-derived) resource budget.
-// This is simulation/execution drift, not a deterministic failure — retried.
+// Retried here from a fresh simulation; if it survives, it is terminal.
 type resourceLimitExceededError struct {
 	hash        string
 	resultXDR   string
@@ -1002,6 +1006,10 @@ func (e *resourceLimitExceededError) Error() string {
 	return fmt.Sprintf("transaction failed (hash: %s, resultXDR: %q, diagnostics: %v)",
 		e.hash, e.resultXDR, e.diagnostics)
 }
+
+// Unwrap exposes the shared cause so callers can match ErrTransactionFailed
+// without knowing the resource-limit shape.
+func (e *resourceLimitExceededError) Unwrap() error { return ErrTransactionFailed }
 
 // insufficientFeeRejectedError marks a transaction rejected at inclusion with
 // txInsufficientFee: the ledger shifted between our simulation and inclusion
