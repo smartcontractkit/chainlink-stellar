@@ -2879,23 +2879,11 @@ fn test_execute_receiver_config_error_recorded_before_pool_error() {
 
     let dest_token_wire = setup_dest_token(&env, &pool_client.address).1;
 
-    let mut amount_bytes = [0u8; 32];
-    amount_bytes[31] = 100;
-    let token_transfer = CcipTokenTransferV1 {
-        version: MESSAGE_V1_VERSION,
-        amount: BytesN::from_array(&env, &amount_bytes),
-        source_pool_address: Bytes::from_array(&env, &[0x11u8; 20]),
-        source_token_address: Bytes::from_array(&env, &[0x22u8; 20]),
-        dest_token_address: dest_token_wire,
-        token_receiver: Bytes::new(&env),
-        extra_data: Bytes::new(&env),
-    };
-
     let msg = l10_message(
         &env,
         &client.address,
         &receiver_contract,
-        token_transfer.to_bytes(&env).unwrap(),
+        bnm_token_transfer_field(&env, &dest_token_wire, &Bytes::new(&env)),
         Bytes::from_array(&env, b"payload"),
     );
     let encoded = msg.to_bytes(&env).unwrap();
