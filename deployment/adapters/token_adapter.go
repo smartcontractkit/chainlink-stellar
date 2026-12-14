@@ -16,6 +16,7 @@ import (
 	"github.com/smartcontractkit/chainlink-deployments-framework/datastore"
 	"github.com/smartcontractkit/chainlink-deployments-framework/deployment"
 	cldf_ops "github.com/smartcontractkit/chainlink-deployments-framework/operations"
+	"github.com/stellar/go-stellar-sdk/strkey"
 
 	bnmbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/bnm_token"
 	tarbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/token_admin_registry"
@@ -50,15 +51,22 @@ func (a *StellarTokenAdapter) AddressRefToBytes(ref datastore.AddressRef) ([]byt
 	return hex.DecodeString(addr)
 }
 
-// DestTokenRefToBytes implements tokens.DestTokenBytesProvider: the bytes a
-// local (EVM) pool stores as its Stellar remote token — the destination-side
+// DeriveTokenCounterpart implements tokens.TokenCounterpartDeriver: the bytes
+// a local (EVM) pool stores as its Stellar remote token — the destination-side
 // Option B form (the ASCII strkey), which the EVM OnRamp carries into
 // dest_token_address and the Stellar OffRamp strkey-decodes. Remote POOL
 // entries keep AddressRefToBytes (raw ids) — they authenticate incoming
 // messages, whose source_pool_address is the Stellar OnRamp's raw form.
-func (a *StellarTokenAdapter) DestTokenRefToBytes(ref datastore.AddressRef) ([]byte, error) {
-	return toStellarStrkeyWireBytes(ref)
+// pool is unused: Stellar keys the form on the token alone. Pure encode.
+func (a *StellarTokenAdapter) DeriveTokenCounterpart(e deployment.Environment, chainSelector uint64, pool, token []byte) ([]byte, error) {
+	s, err := strkey.Encode(strkey.VersionByteContract, token)
+	if err != nil {
+		return nil, fmt.Errorf("encode contract strkey: %w", err)
+	}
+	return []byte(s), nil
 }
+
+var _ tokens.TokenCounterpartDeriver = (*StellarTokenAdapter)(nil)
 
 // DeriveTokenAddress resolves the token a Stellar pool wraps for cross-family
 // config. EVM parity: the pool contract itself is authoritative — its wrapped
