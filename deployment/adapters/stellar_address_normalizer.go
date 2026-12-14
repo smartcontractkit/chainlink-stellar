@@ -31,10 +31,18 @@ func (StellarAddressNormalizer) NormalizeAddress(addr string) (string, error) {
 }
 
 // BytesToString converts raw on-chain address bytes — a 32-byte contract or
-// account ID — to the 0x-hex form the datastore records.
+// account ID, or the 56-byte ASCII strkey wire form that destination-side
+// config slots store (RemoteToken) — to the 0x-hex form the datastore records.
 func (StellarAddressNormalizer) BytesToString(addr []byte) (string, error) {
+	if len(addr) == 56 {
+		raw, err := stellarAddressStringToBytes(string(addr))
+		if err != nil {
+			return "", fmt.Errorf("stellar strkey bytes: %w", err)
+		}
+		return hexutil.Encode(raw), nil
+	}
 	if len(addr) != 32 {
-		return "", fmt.Errorf("stellar address bytes must be 32, got %d", len(addr))
+		return "", fmt.Errorf("stellar address bytes must be 32 or a 56-byte strkey, got %d", len(addr))
 	}
 	return hexutil.Encode(addr), nil
 }

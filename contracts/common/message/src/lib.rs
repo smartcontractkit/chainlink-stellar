@@ -384,24 +384,21 @@ const _: () = assert!(MESSAGE_V1_STELLAR_SOURCE_BASE_SIZE == 163);
 /// (src_pool, src_token, dest_token, token_receiver) + extra_data's 2-byte
 /// length prefix = 39 (equal to EVM's `TOKEN_TRANSFER_V1_BASE_SIZE`), plus the
 /// fixed content of the two SOURCE-side address fields `src_pool` and
-/// `src_token`: both are contract addresses, so each is a full 40-byte
-/// `Address::to_xdr` encoding (`SOROBAN_CONTRACT_ADDRESS_XDR_SIZE`). So
-/// 39 + 40 + 40 = 119. EVM's constant uses
-/// its own source encoding (32+32 abi-padded addresses, i.e. 103): structurally
-/// equal by derivation, numerically different because the Stellar wire format
-/// carries the XDR discriminants. The two destination-side fields
+/// `src_token`: the raw 32-byte contract IDs the onramp fills via
+/// `contract_id_bytes` (cross-family wire convention — exact-byte `isRemotePool`
+/// matching on the dest pool), not the 40-byte `Address::to_xdr` envelope.
+/// So 39 + 32 + 32 = 103, numerically equal to EVM's (32+32 abi-padded). The two
+/// destination-side fields
 /// (`dest_token`, `token_receiver`) are dest-chain-specific and are billed
 /// separately via the dest chain's `address_bytes_length` (EVM
 /// `OnRamp._getExecutionFee`'s `numberOfTokens *
 /// (TOKEN_TRANSFER_V1_EVM_SOURCE_BASE_SIZE +
 /// remoteChainAddressLengthBytes * 2)` term).
-pub const TOKEN_TRANSFER_V1_STELLAR_SOURCE_BASE_SIZE: u32 =
-    39 + SOROBAN_CONTRACT_ADDRESS_XDR_SIZE + SOROBAN_CONTRACT_ADDRESS_XDR_SIZE;
+pub const TOKEN_TRANSFER_V1_STELLAR_SOURCE_BASE_SIZE: u32 = 39 + 32 + 32;
 
 // Compile-time guarantee that the derived Stellar source token-transfer base
-// reflects the actual wire encoding: framing + two full 40-byte
-// `Address::to_xdr` fields.
-const _: () = assert!(TOKEN_TRANSFER_V1_STELLAR_SOURCE_BASE_SIZE == 119);
+// reflects the actual wire encoding: framing + two raw 32-byte contract IDs.
+const _: () = assert!(TOKEN_TRANSFER_V1_STELLAR_SOURCE_BASE_SIZE == 103);
 
 /// Canonical token transfer encoding for CCIP v2.0.
 ///

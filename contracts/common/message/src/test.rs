@@ -39,8 +39,8 @@ fn test_soroban_address_xdr_sizes() {
     // Message base: framing + account-sized sender + contract-sized onramp.
     assert_eq!(MESSAGE_V1_STELLAR_SOURCE_BASE_SIZE, 163);
     // Token-transfer base: both source fields (`src_pool`, `src_token`) are
-    // contracts.
-    assert_eq!(TOKEN_TRANSFER_V1_STELLAR_SOURCE_BASE_SIZE, 119);
+    // raw 32-byte contract IDs (`OnRamp::contract_id_bytes`).
+    assert_eq!(TOKEN_TRANSFER_V1_STELLAR_SOURCE_BASE_SIZE, 103);
 }
 
 // ============================================================
