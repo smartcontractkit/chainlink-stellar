@@ -295,7 +295,12 @@ impl CommitteeVerifierContract {
         let mut verification_blob = Bytes::new(&env);
 
         <Self as CurseCheckable>::require_chain_not_cursed(&env, dest_chain_selector)?;
-        assert_sender_is_allowed(&env, dest_chain_selector, &sender)?;
+        require_remote_chain_enabled(&env, dest_chain_selector)?;
+        <CommitteeVerifierContract as AllowListable>::require_in_allowlist(
+            &env,
+            dest_chain_selector,
+            &sender,
+        )?;
 
         let tag = Self::load_verifier_version_tag(&env)?;
         verification_blob.append(&Bytes::from_slice(&env, &tag.to_array()));
@@ -755,27 +760,6 @@ fn require_remote_chain_enabled(
         Some(cfg) if cfg.router.is_some() => Ok(cfg),
         _ => Err(CCIPError::RemoteChainNotSupported),
     }
-}
-
-/// Source-side lane gate, mirroring EVM `BaseVerifier._assertSenderIsAllowed`:
-///
-/// 1. the lane must be configured and not paused (`require_remote_chain_enabled`);
-/// 2. when the allowlist is enabled for the lane, `sender` must be on it.
-///
-/// Unlike EVM, there is no "caller is the Router's OnRamp" check: `forward_to_verifier` runs
-/// inside `Router.ccip_send -> OnRamp.forward_from_router`, and Soroban forbids re-entering
-/// the Router to call `get_onramp`. `router` is only read as the lane's pause switch.
-fn assert_sender_is_allowed(
-    env: &Env,
-    dest_chain_selector: u64,
-    sender: &Address,
-) -> Result<(), CCIPError> {
-    require_remote_chain_enabled(env, dest_chain_selector)?;
-    <CommitteeVerifierContract as AllowListable>::require_in_allowlist(
-        env,
-        dest_chain_selector,
-        sender,
-    )
 }
 
 mod test;
