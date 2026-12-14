@@ -570,7 +570,7 @@ func (d *Deployer) SimulateContract(ctx context.Context, contractID string, func
 	// A read-only simulation pays nothing for entries the invocation would
 	// restore itself; only a RestorePreamble costs the signer, so only it is
 	// screened.
-	if policy, ok := RestorePolicyFromContext(ctx); ok && simResult.RestorePreamble != nil {
+	if policy, ok := RestorePolicyFromContext(ctx); d.autoRestore && ok && simResult.RestorePreamble != nil {
 		keys, err := archivedKeys(protocolrpc.SimulateTransactionResponse{RestorePreamble: simResult.RestorePreamble})
 		if err != nil {
 			return nil, fmt.Errorf("restore policy: %w", err)
