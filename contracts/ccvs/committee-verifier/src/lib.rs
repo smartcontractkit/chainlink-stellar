@@ -277,6 +277,10 @@ impl CommitteeVerifierContract {
     /// OnRamp binds `original_sender` on `forward_from_router`; binding auth on this nested
     /// `forward_to_verifier` call for `sender` is optional and needs matching sub-invocation auth
     /// in the transaction (see `common_authorization::allowlist::require_in_allowlist_authorized`).
+    ///
+    /// Lane gating (EVM `BaseVerifier._assertSenderIsAllowed`): reverts `RemoteChainNotSupported`
+    /// when `dest_chain_selector` has no remote chain config or its `router` is `None` (paused),
+    /// then enforces the lane's sender allowlist.
     pub fn forward_to_verifier(
         env: Env,
         dest_chain_selector: u64,
@@ -291,10 +295,16 @@ impl CommitteeVerifierContract {
         let mut verification_blob = Bytes::new(&env);
 
         <Self as CurseCheckable>::require_chain_not_cursed(&env, dest_chain_selector)?;
-        <Self as AllowListable>::require_in_allowlist(&env, dest_chain_selector, &sender)?;
+        require_remote_chain_enabled(&env, dest_chain_selector)?;
+        <CommitteeVerifierContract as AllowListable>::require_in_allowlist(
+            &env,
+            dest_chain_selector,
+            &sender,
+        )?;
 
         let tag = Self::load_verifier_version_tag(&env)?;
         verification_blob.append(&Bytes::from_slice(&env, &tag.to_array()));
+
         Ok(verification_blob)
     }
 
@@ -551,7 +561,9 @@ impl CommitteeVerifierContract {
     ) -> Result<FeeResponse, CCIPError> {
         <Self as Initializable>::require_initialized(&env)?;
 
-        let cfg = Self::get_remote_chain_config(env.clone(), dest_chain_selector)?;
+        // EVM `BaseVerifier.getFee`: a missing config or a `None` router (paused lane)
+        // reverts `RemoteChainNotSupported`.
+        let cfg = require_remote_chain_enabled(&env, dest_chain_selector)?;
 
         finality_codec::ensure_requested_finality_allowed(
             requested_finality,
@@ -728,6 +740,26 @@ fn load_allowed_finality_config(env: &Env) -> u32 {
         .instance()
         .get(&ALLOWED_FINALITY)
         .unwrap_or(finality_codec::WAIT_FOR_FINALITY_FLAG)
+}
+
+/// Returns the remote chain config for `remote_chain_selector` if the lane is open.
+///
+/// EVM parity (`BaseVerifier.getFee` / `_assertSenderIsAllowed`): a chain with no config, or
+/// one whose `router` is `None` (the pause value, EVM `address(0)`), reverts
+/// `RemoteChainNotSupported`.
+fn require_remote_chain_enabled(
+    env: &Env,
+    remote_chain_selector: u64,
+) -> Result<RemoteChainConfig, CCIPError> {
+    let remote_chains: Map<u64, RemoteChainConfig> = env
+        .storage()
+        .instance()
+        .get(&REMOTE_CHAINS)
+        .unwrap_or(Map::new(env));
+    match remote_chains.get(remote_chain_selector) {
+        Some(cfg) if cfg.router.is_some() => Ok(cfg),
+        _ => Err(CCIPError::RemoteChainNotSupported),
+    }
 }
 
 mod test;

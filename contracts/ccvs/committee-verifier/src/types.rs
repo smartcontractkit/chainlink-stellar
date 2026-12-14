@@ -40,6 +40,9 @@ pub struct DynamicConfig {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RemoteChainConfig {
     pub remote_chain_selector: u64,
+    /// Local Router for the lane. Only used as the lane's pause switch: `None` pauses it, so
+    /// `get_fee` and `forward_to_verifier` revert `RemoteChainNotSupported` (EVM
+    /// `router = address(0)`). The verifier never calls the Router (that would re-enter it).
     pub router: Option<Address>,
     pub allowlist_enabled: bool,
     pub fee_usd_cents: u32,
@@ -53,9 +56,9 @@ impl Validatable for RemoteChainConfig {
             return Err(CCIPError::InvalidConfig);
         }
 
-        if self.router.is_none() && self.allowlist_enabled {
-            return Err(CCIPError::InvalidConfig);
-        }
+        // No `router`/`allowlist_enabled` cross-check (EVM `_applyRemoteChainConfigUpdates`
+        // has none): `router = None` pauses the lane, and pausing must not force the
+        // allowlist off, or the lane would reopen unrestricted when the router is restored.
 
         // TODO: add other validation rules here
 
