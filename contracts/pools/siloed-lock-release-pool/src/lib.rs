@@ -240,7 +240,17 @@ impl SiloedLockReleaseTokenPoolContract {
 
         let pool_address = env.current_contract_address();
         let token_client = token::Client::new(&env, &pool_token);
+
+        // Pre-flight balance check to account for scenarios where pools charge a fee.
+        let balance_before = token_client.balance(&pool_address);
         token_client.transfer(&input.original_sender, &pool_address, &input.amount);
+        let received = token_client
+            .balance(&pool_address)
+            .checked_sub(balance_before)
+            .ok_or(CCIPError::TokenHandlingError)?;
+        if received != input.amount {
+            return Err(CCIPError::TokenHandlingError);
+        }
 
         let lock_box_addr = resolve_lock_box(&env, input.remote_chain_selector)?;
         let lb_client = TokenLockBoxClient::new(&env, &lock_box_addr);
