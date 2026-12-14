@@ -2350,13 +2350,13 @@ fn test_message_base_priced_into_calldata_size() {
 ///   source BASE (Stellar: 163, EVM: 143)
 ///   + dataLength + executorArgs.length
 ///   + MESSAGE_V1_REMOTE_CHAIN_ADDRESSES (2) × addressBytesLength
-///   + numberOfTokens × (source TOKEN_TRANSFER base (Stellar: 119, EVM: 103)
+///   + numberOfTokens × (source TOKEN_TRANSFER base (Stellar: 103, EVM: 103)
 ///                       + 2 × addressBytesLength)
 /// computed independently here from the same inputs. The Stellar constants
 /// stand in for the EVM ones: the formula shape is identical, and each
 /// chain's base is its framing plus the on-wire bytes its source encoding
 /// actually carries for the two source-address fields (EVM: 32+32
-/// abi-padded; Stellar: 40+40 full `Address::to_xdr`, compile-time asserted
+/// abi-padded; Stellar: 32+32 raw contract IDs, compile-time asserted
 /// in `common-message`). Matrix: data-only vs 1-token send,
 /// empty vs non-empty executor_args, on an EVM-dest lane
 /// (`address_bytes_length` = 20). This is the validation the INV-FEE-14 design
@@ -2365,7 +2365,7 @@ fn test_message_base_priced_into_calldata_size() {
 #[test]
 fn test_executor_dest_bytes_overhead_matches_evm_formula() {
     // EVM OnRamp.sol:1134-1139, transcribed with the EVM source-size constants
-    // replaced by their Stellar counterparts (163/119 — the actual Stellar
+    // replaced by their Stellar counterparts (163/103 — the actual Stellar
     // wire encoding, see the doc comment above).
     let evm_formula = |data_len: u32,
                        executor_args_len: u32,
@@ -2388,7 +2388,7 @@ fn test_executor_dest_bytes_overhead_matches_evm_formula() {
     assert_eq!(
         exec.dest_bytes_overhead,
         evm_formula(data_len, 0, 1, EVM_DEST_ADDRESS_BYTES),
-        "1-token send, empty executor_args: 163 + 21 + 0 + 2×20 + (119 + 2×20) = 383"
+        "1-token send, empty executor_args: 163 + 21 + 0 + 2×20 + (103 + 2×20) = 367"
     );
 
     // Same send with 128 bytes of executor_args ⇒ +128.
@@ -2408,7 +2408,7 @@ fn test_executor_dest_bytes_overhead_matches_evm_formula() {
     assert_eq!(
         exec_with_args.dest_bytes_overhead,
         evm_formula(data_len, 128, 1, EVM_DEST_ADDRESS_BYTES),
-        "1-token send, 128-byte executor_args: 383 + 128 = 511"
+        "1-token send, 128-byte executor_args: 367 + 128 = 495"
     );
 
     // Data-only send (numberOfTokens = 0), 100 bytes of data, empty

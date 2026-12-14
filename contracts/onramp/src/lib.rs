@@ -431,9 +431,9 @@ impl OnRampContract {
         // single-token, and the wire `token_transfer` blob is optional), so
         // `numberOfTokens ∈ {0, 1}`. Its fixed source-side framing +
         // `src_pool`/`src_token` content is the derived
-        // `TOKEN_TRANSFER_V1_STELLAR_SOURCE_BASE_SIZE` (119 = 39 framing +
-        // two 40-byte contract `Address::to_xdr` fields — `src_pool` and
-        // `src_token` are contracts, unlike the account-sized message sender
+        // `TOKEN_TRANSFER_V1_STELLAR_SOURCE_BASE_SIZE` (103 = 39 framing +
+        // two raw 32-byte contract-ID fields via `contract_id_bytes` —
+        // unlike the account-sized message sender
         // above); the two dest-side fields (`dest_token`, `token_receiver`)
         // are billed at `address_bytes_length`, matching EVM's
         // `remoteChainAddressLengthBytes * 2` per transfer.

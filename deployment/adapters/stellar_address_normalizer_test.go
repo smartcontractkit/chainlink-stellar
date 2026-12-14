@@ -56,6 +56,12 @@ func TestStellarAddressNormalizer_BytesToString(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, hexForm, got)
 
+	// The 56-byte ASCII strkey wire form (what destination-side config slots
+	// like RemoteToken store) decodes to the same canonical hex.
+	got, err = n.BytesToString([]byte(contractID))
+	require.NoError(t, err)
+	require.Equal(t, hexForm, got)
+
 	for _, bad := range [][]byte{nil, {}, make([]byte, 20), make([]byte, 33)} {
 		_, err := n.BytesToString(bad)
 		require.Error(t, err, "length %d", len(bad))
