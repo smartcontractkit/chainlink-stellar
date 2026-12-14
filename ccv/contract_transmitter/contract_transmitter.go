@@ -43,8 +43,7 @@ const DefaultMaxResourceFee int64 = 2_000_000_000
 // transient failure gets retries, a deterministic one does not drain fees.
 const includedFailureLimit = 3
 
-// includedFailureRetention outlasts the executor's default 8-hour MaxRetryDuration,
-// so a count is pruned only after its message has stopped retrying.
+// includedFailureRetention outlasts the executor's default 8-hour MaxRetryDuration.
 const includedFailureRetention = 24 * time.Hour
 
 // ContractTransmitterConfig is the configuration required to create a Stellar contract transmitter.
