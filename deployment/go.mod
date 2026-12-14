@@ -8,8 +8,8 @@ require (
 	github.com/ethereum/go-ethereum v1.17.4
 	github.com/rs/zerolog v1.35.1
 	github.com/smartcontractkit/chain-selectors v1.0.113
-	github.com/smartcontractkit/chainlink-ccip/chains/evm v0.0.0-20261211152828-bcb30eb02148
-	github.com/smartcontractkit/chainlink-ccip/deployment v0.0.0-20261211152828-bcb30eb02148
+	github.com/smartcontractkit/chainlink-ccip/chains/evm v0.0.0-20261214164050-6386b117a3d8
+	github.com/smartcontractkit/chainlink-ccip/deployment v0.0.0-20261214164050-6386b117a3d8
 	github.com/smartcontractkit/chainlink-ccv v0.24.1-0.20261207163649-c345eb0dad7a
 	github.com/smartcontractkit/chainlink-ccv/deployment v0.2.0
 	github.com/smartcontractkit/chainlink-deployments-framework v0.123.4-0.20260924110352-f78730763e23
