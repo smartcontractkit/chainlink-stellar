@@ -2870,6 +2870,56 @@ fn test_execute_pool_required_ccvs_typed_error_records_failure() {
     assert_eq!(receiver_client.receive_count(), 1);
 }
 
+#[test]
+fn test_execute_receiver_config_error_recorded_before_pool_error() {
+    let (env, client, receiver_client, pool_client, vvr_id, receiver_contract) = setup_l10_lane();
+
+    pool_client.set_fail_required_ccvs(&true);
+    receiver_client.set_config_error(&true);
+
+    let dest_token_wire = setup_dest_token(&env, &pool_client.address).1;
+
+    let mut amount_bytes = [0u8; 32];
+    amount_bytes[31] = 100;
+    let token_transfer = CcipTokenTransferV1 {
+        version: MESSAGE_V1_VERSION,
+        amount: BytesN::from_array(&env, &amount_bytes),
+        source_pool_address: Bytes::from_array(&env, &[0x11u8; 20]),
+        source_token_address: Bytes::from_array(&env, &[0x22u8; 20]),
+        dest_token_address: dest_token_wire,
+        token_receiver: Bytes::new(&env),
+        extra_data: Bytes::new(&env),
+    };
+
+    let msg = l10_message(
+        &env,
+        &client.address,
+        &receiver_contract,
+        token_transfer.to_bytes(&env).unwrap(),
+        Bytes::from_array(&env, b"payload"),
+    );
+    let encoded = msg.to_bytes(&env).unwrap();
+    let message_id = CcipMessageV1::compute_message_id_from_bytes(&env, &encoded);
+
+    let ccvs = vec![&env, vvr_id.clone()];
+    let verifier_results = vec![&env, Bytes::new(&env)];
+
+    let res = client.try_execute(&encoded, &ccvs, &verifier_results, &0u32);
+    assert!(
+        res.is_ok(),
+        "the receiver error must be caught per-message: {:?}",
+        res
+    );
+    let code = last_execution_error_code(&env, &client.address);
+    assert_eq!(
+        client.get_execution_state(&message_id),
+        MessageExecutionState::Failure
+    );
+    assert_eq!(code, CCIPError::InvalidConfig as u32);
+    assert_eq!(pool_client.release_count(), 0);
+    assert_eq!(receiver_client.receive_count(), 0);
+}
+
 /// A resolver whose `get_inbound_implementation` returns a typed `Err` must
 /// likewise record `Failure` with the resolver's code (not abort the tx).
 #[test]
