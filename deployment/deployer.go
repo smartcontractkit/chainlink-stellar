@@ -719,12 +719,23 @@ const submitMaxAttempts = 3
 // recoverable drift (see the typed errors below) from a fresh simulation.
 // submitMaxAttempts bounds the retry rounds. Returns the confirmed meta with
 // the submitted transaction's hash.
-func (d *Deployer) buildAndSubmitTransaction(ctx context.Context, sourceAccount *txnbuild.SimpleAccount, op txnbuild.Operation) (*xdr.TransactionMeta, string, error) {
+func (d *Deployer) buildAndSubmitTransaction(ctx context.Context, sourceAccount *txnbuild.SimpleAccount, op txnbuild.Operation) (_ *xdr.TransactionMeta, _ string, retErr error) {
 	prevBudgetExceeded := false
+	// A later free failure must not hide an earlier paid one from the
+	// caller's per-message failure count, whichever exit returns it.
+	var paidFailure error
+	defer func() {
+		if retErr != nil && paidFailure != nil && !errors.Is(retErr, ErrTransactionFailed) {
+			retErr = errors.Join(paidFailure, retErr)
+		}
+	}()
 	for attempt := 1; ; attempt++ {
 		meta, txHash, err := d.buildSimulateAndSubmitOnce(ctx, sourceAccount, op, attempt, prevBudgetExceeded)
 		if err == nil {
 			return meta, txHash, nil
+		}
+		if paidFailure == nil && errors.Is(err, ErrTransactionFailed) {
+			paidFailure = err
 		}
 		var rle *resourceLimitExceededError
 		var ifr *insufficientFeeRejectedError
