@@ -2870,6 +2870,44 @@ fn test_execute_pool_required_ccvs_typed_error_records_failure() {
     assert_eq!(receiver_client.receive_count(), 1);
 }
 
+#[test]
+fn test_execute_receiver_config_error_recorded_before_pool_error() {
+    let (env, client, receiver_client, pool_client, vvr_id, receiver_contract) = setup_l10_lane();
+
+    pool_client.set_fail_required_ccvs(&true);
+    receiver_client.set_config_error(&true);
+
+    let dest_token_wire = setup_dest_token(&env, &pool_client.address).1;
+
+    let msg = l10_message(
+        &env,
+        &client.address,
+        &receiver_contract,
+        bnm_token_transfer_field(&env, &dest_token_wire, &Bytes::new(&env)),
+        Bytes::from_array(&env, b"payload"),
+    );
+    let encoded = msg.to_bytes(&env).unwrap();
+    let message_id = CcipMessageV1::compute_message_id_from_bytes(&env, &encoded);
+
+    let ccvs = vec![&env, vvr_id.clone()];
+    let verifier_results = vec![&env, Bytes::new(&env)];
+
+    let res = client.try_execute(&encoded, &ccvs, &verifier_results, &0u32);
+    assert!(
+        res.is_ok(),
+        "the receiver error must be caught per-message: {:?}",
+        res
+    );
+    let code = last_execution_error_code(&env, &client.address);
+    assert_eq!(
+        client.get_execution_state(&message_id),
+        MessageExecutionState::Failure
+    );
+    assert_eq!(code, CCIPError::InvalidConfig as u32);
+    assert_eq!(pool_client.release_count(), 0);
+    assert_eq!(receiver_client.receive_count(), 0);
+}
+
 /// A resolver whose `get_inbound_implementation` returns a typed `Err` must
 /// likewise record `Failure` with the resolver's code (not abort the tx).
 #[test]
@@ -3149,6 +3187,80 @@ fn test_execute_token_only_still_requires_pool_ccvs() {
         MessageExecutionState::Failure,
         "token-only transfer must fail when the pool's mandated CCV is missing (RequiredCCVMissing)"
     );
+}
+
+#[test]
+fn test_get_ccvs_for_message_token_only_dedups_pool_ccvs() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let owner = Address::generate(&env);
+
+    let registry_id = env.register(MockTokenAdminRegistry, ());
+    let pool_id = env.register(MockTokenPool, ());
+    MockTokenAdminRegistryClient::new(&env, &registry_id)
+        .set_pool(&Address::generate(&env), &pool_id);
+
+    let pool_vvr_id = env.register(MockVvr, ());
+    MockTokenPoolClient::new(&env, &pool_id).set_required_ccvs(
+        &vec![&env, pool_vvr_id.clone(), pool_vvr_id.clone()],
+        &false,
+    );
+
+    let dest_token_wire = setup_dest_token(&env, &pool_id).1;
+
+    let static_config = StaticConfig {
+        chain_selector: EXEC_TEST_DEST_CHAIN,
+        rmn_proxy: Address::generate(&env),
+        token_admin_registry: registry_id,
+    };
+    let contract_id = env.register(OffRampContract, (&owner, &static_config));
+    let client = OffRampContractClient::new(&env, &contract_id);
+
+    let onramp = sample_onramp_bytes(&env);
+    apply_source_lane(
+        &env,
+        &client,
+        Address::generate(&env),
+        env.register(MockVvr, ()),
+        onramp.clone(),
+        true,
+    );
+
+    let receiver_field = account_receiver_field(&env, [0x44u8; 32]);
+    let mut amount_bytes = [0u8; 32];
+    amount_bytes[31] = 100;
+    let msg = CcipMessageV1 {
+        source_chain_selector: EXEC_TEST_SRC_CHAIN,
+        dest_chain_selector: EXEC_TEST_DEST_CHAIN,
+        sequence_number: 1,
+        execution_gas_limit: 0,
+        ccip_receive_gas_limit: 0,
+        finality: 0,
+        ccv_and_executor_hash: BytesN::from_array(&env, &[0u8; 32]),
+        onramp_address: onramp,
+        offramp_address: offramp_address_field_from_contract(&env, &contract_id),
+        sender: Bytes::from_array(&env, &[2u8; 20]),
+        receiver: receiver_field.clone(),
+        dest_blob: Bytes::new(&env),
+        token_transfer: CcipTokenTransferV1 {
+            version: MESSAGE_V1_VERSION,
+            amount: BytesN::from_array(&env, &amount_bytes),
+            source_pool_address: Bytes::from_array(&env, &[0x11u8; 20]),
+            source_token_address: Bytes::from_array(&env, &[0x22u8; 20]),
+            dest_token_address: dest_token_wire,
+            token_receiver: receiver_field,
+            extra_data: Bytes::new(&env),
+        }
+        .to_bytes(&env)
+        .unwrap(),
+        data: Bytes::new(&env),
+    };
+
+    let (required, optional, threshold) = client.get_ccvs_for_message(&msg.to_bytes(&env).unwrap());
+    assert_eq!(required, vec![&env, pool_vvr_id]);
+    assert_eq!(optional.len(), 0);
+    assert_eq!(threshold, 0);
 }
 
 /// M-13 / INV-DST-9: a token-only inbound message whose pool returns an EMPTY required

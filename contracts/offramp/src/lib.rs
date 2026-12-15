@@ -665,7 +665,8 @@ impl OffRampContract {
                 &source_config.default_ccvs,
             )?
         };
-        let mut required = pool_required;
+        let mut required: Vec<Address> = Vec::new(env);
+        Self::dedup_append(&mut required, &pool_required);
         Self::dedup_append(&mut required, &source_config.lane_mandated_ccvs);
         Ok(required)
     }
@@ -736,15 +737,6 @@ impl OffRampContract {
             }
         }
 
-        let pool_required = Self::get_inbound_pool_required_ccvs(
-            env,
-            message.source_chain_selector,
-            message.finality,
-            &message.token_transfer,
-            static_config,
-            &source_config.default_ccvs,
-        )?;
-
         // `get_ccvs_and_finality_config(source_chain_selector, sender)`: the second arg is the
         // message sender on the source chain (EVM `bytes sender`, forwarded by `OffRamp._getCCVsFromReceiver`).
         // Receivers may key required/optional CCVs or allowed finality off the sender, so forward the real
@@ -767,6 +759,14 @@ impl OffRampContract {
         ) {
             Ok(Ok(Ok(config))) => {
                 allowed_finality = config.allowed_finality_config;
+                let pool_required = Self::get_inbound_pool_required_ccvs(
+                    env,
+                    message.source_chain_selector,
+                    message.finality,
+                    &message.token_transfer,
+                    static_config,
+                    &source_config.default_ccvs,
+                )?;
                 let (req, opt, thr) =
                     Self::merge_receiver_ccvs(env, &config, &pool_required, source_config)?;
                 required = req;
