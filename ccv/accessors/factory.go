@@ -405,11 +405,26 @@ func buildSourceReaderWithSigner(
 	signer deployment.TxSigner,
 	zlggr zerolog.Logger,
 ) (chainaccess.SourceReader, error) {
-	rpcClient := rpcclient.NewClient(cfg.SorobanRPCURL, rpclimit.NewClient(60*time.Second))
+	const requestTimeout = 60 * time.Second
+	rpcClient := rpcclient.NewClient(cfg.SorobanRPCURL, rpclimit.NewClient(requestTimeout))
 	deployer := deployment.NewDeployerWithSigner(rpcClient, cfg.NetworkPassphrase, signer)
 
-	sr, err := sourcereader.NewSourceReaderWithClient(
+	// The SDK buffers complete RPC responses, and getLatestLedger/getLedgers
+	// include full LedgerCloseMeta. Use the source reader's streaming wrapper
+	// for those two methods so large diagnostic events cannot hide headerXdr.
+	// The deployer and every delegated source-reader call keep the normal cap.
+	sourceClient, err := sourcereader.NewMetadataSkippingRPCClient(
 		rpcClient,
+		cfg.SorobanRPCURL,
+		requestTimeout,
+		rpclimit.DefaultMaxResponseBytes,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create source reader rpc client: %w", err)
+	}
+
+	sr, err := sourcereader.NewSourceReaderWithClient(
+		sourceClient,
 		deployer,
 		cfg.OnRampContractID,
 		common.StellarCCIPMessageSentTopic,

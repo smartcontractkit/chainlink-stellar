@@ -161,24 +161,16 @@ func TestLatestSafeBlock(t *testing.T) {
 func TestGetBlocksHeaders(t *testing.T) {
 	lggr := zerolog.New(os.Stdout).With().Timestamp().Logger().Level(zerolog.DebugLevel)
 
-	// Helper to create a valid base64-encoded ledger metadata (LedgerCloseMeta)
-	// Using V0 which has simpler structure requirements
-	createLedgerMetaB64 := func(seq uint32, prevHash xdr.Hash) string {
-		hdr := xdr.LedgerHeader{
-			LedgerVersion:      22,
-			PreviousLedgerHash: prevHash,
-			LedgerSeq:          xdr.Uint32(seq),
-		}
-		lcm := xdr.LedgerCloseMeta{
-			V: 0,
-			V0: &xdr.LedgerCloseMetaV0{
-				LedgerHeader: xdr.LedgerHeaderHistoryEntry{
-					Header: hdr,
-				},
-				TxSet: xdr.TransactionSet{},
+	createLedgerHistoryEntryB64 := func(seq uint32, prevHash xdr.Hash) string {
+		entry := xdr.LedgerHeaderHistoryEntry{
+			Header: xdr.LedgerHeader{
+				LedgerVersion:      22,
+				PreviousLedgerHash: prevHash,
+				LedgerSeq:          xdr.Uint32(seq),
 			},
 		}
-		xdrBytes, _ := lcm.MarshalBinary()
+		xdrBytes, err := entry.MarshalBinary()
+		require.NoError(t, err)
 		return base64.StdEncoding.EncodeToString(xdrBytes)
 	}
 
@@ -186,7 +178,7 @@ func TestGetBlocksHeaders(t *testing.T) {
 		mockClient := mocks.NewMockRPCClient(t)
 
 		prevHash := xdr.Hash{0xaa, 0xbb, 0xcc}
-		metaB64 := createLedgerMetaB64(100, prevHash)
+		headerB64 := createLedgerHistoryEntryB64(100, prevHash)
 
 		mockClient.On("GetLedgers", mock.Anything, mock.MatchedBy(func(req protocolrpc.GetLedgersRequest) bool {
 			return req.StartLedger == 100 && req.Pagination.Limit == 1
@@ -197,7 +189,9 @@ func TestGetBlocksHeaders(t *testing.T) {
 						Hash:            "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
 						Sequence:        100,
 						LedgerCloseTime: 1704067200,
-						LedgerMetadata:  metaB64,
+						LedgerHeader:    headerB64,
+						// Metadata is deliberately invalid: header reads must not decode it.
+						LedgerMetadata: "not-ledger-close-meta",
 					},
 				},
 			},
@@ -231,7 +225,7 @@ func TestGetBlocksHeaders(t *testing.T) {
 						Hash:            "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
 						Sequence:        100,
 						LedgerCloseTime: 1704067200,
-						LedgerMetadata:  createLedgerMetaB64(100, xdr.Hash{0x01}),
+						LedgerHeader:    createLedgerHistoryEntryB64(100, xdr.Hash{0x01}),
 					},
 				},
 			},
@@ -247,7 +241,7 @@ func TestGetBlocksHeaders(t *testing.T) {
 						Hash:            "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
 						Sequence:        200,
 						LedgerCloseTime: 1704153600,
-						LedgerMetadata:  createLedgerMetaB64(200, xdr.Hash{0x02}),
+						LedgerHeader:    createLedgerHistoryEntryB64(200, xdr.Hash{0x02}),
 					},
 				},
 			},
@@ -264,7 +258,29 @@ func TestGetBlocksHeaders(t *testing.T) {
 		assert.Equal(t, "RMNREMOTE", reader.rmnRemoteAddress)
 	})
 
-	t.Run("omits header when ledger not found", func(t *testing.T) {
+	t.Run("does not return partial headers when a later ledger fails", func(t *testing.T) {
+		mockClient := mocks.NewMockRPCClient(t)
+		mockClient.On("GetLedgers", mock.Anything, mock.MatchedBy(func(req protocolrpc.GetLedgersRequest) bool {
+			return req.StartLedger == 100
+		})).Return(protocolrpc.GetLedgersResponse{
+			Ledgers: []protocolrpc.LedgerInfo{{
+				Hash:         testLedgerHash,
+				Sequence:     100,
+				LedgerHeader: createLedgerHistoryEntryB64(100, xdr.Hash{0x01}),
+			}},
+		}, nil).Once()
+		mockClient.On("GetLedgers", mock.Anything, mock.MatchedBy(func(req protocolrpc.GetLedgersRequest) bool {
+			return req.StartLedger == 101
+		})).Return(protocolrpc.GetLedgersResponse{}, errors.New("rpc timeout")).Once()
+
+		reader, err := NewSourceReaderWithClient(mockClient, nil, "CADDR", "transfer", "RMNREMOTE", &lggr)
+		require.NoError(t, err)
+		headers, err := reader.GetBlocksHeaders(context.Background(), []uint64{100, 101})
+		require.ErrorContains(t, err, "failed to get ledger 101")
+		require.Nil(t, headers)
+	})
+
+	t.Run("returns error when ledger not found", func(t *testing.T) {
 		mockClient := mocks.NewMockRPCClient(t)
 
 		mockClient.On("GetLedgers", mock.Anything, mock.Anything).Return(
@@ -277,13 +293,12 @@ func TestGetBlocksHeaders(t *testing.T) {
 		reader, err := NewSourceReaderWithClient(mockClient, nil, "CADDR", "transfer", "RMNREMOTE", &lggr)
 		require.NoError(t, err)
 
-		blockNumbers := []uint64{999999999}
-		headers, err := reader.GetBlocksHeaders(context.Background(), blockNumbers)
-		require.NoError(t, err)
-		require.Empty(t, headers, "not-found ledger must be omitted, not errored")
+		headers, err := reader.GetBlocksHeaders(context.Background(), []uint64{999999999})
+		require.ErrorContains(t, err, "ledger 999999999 not found")
+		require.Nil(t, headers)
 	})
 
-	t.Run("omits header when GetLedgers fails", func(t *testing.T) {
+	t.Run("returns error when GetLedgers fails", func(t *testing.T) {
 		mockClient := mocks.NewMockRPCClient(t)
 
 		mockClient.On("GetLedgers", mock.Anything, mock.Anything).Return(
@@ -294,13 +309,12 @@ func TestGetBlocksHeaders(t *testing.T) {
 		reader, err := NewSourceReaderWithClient(mockClient, nil, "CADDR", "transfer", "RMNREMOTE", &lggr)
 		require.NoError(t, err)
 
-		blockNumbers := []uint64{100}
-		headers, err := reader.GetBlocksHeaders(context.Background(), blockNumbers)
-		require.NoError(t, err)
-		require.Empty(t, headers, "failed ledger fetch must be omitted, not errored")
+		headers, err := reader.GetBlocksHeaders(context.Background(), []uint64{100})
+		require.ErrorContains(t, err, "failed to get ledger 100: rpc timeout")
+		require.Nil(t, headers)
 	})
 
-	t.Run("omits header when ledger sequence mismatch", func(t *testing.T) {
+	t.Run("returns error when ledger sequence mismatch", func(t *testing.T) {
 		mockClient := mocks.NewMockRPCClient(t)
 
 		// Return a different sequence than requested
@@ -311,7 +325,7 @@ func TestGetBlocksHeaders(t *testing.T) {
 						Hash:            "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
 						Sequence:        999, // Different from requested 100
 						LedgerCloseTime: 1704067200,
-						LedgerMetadata:  createLedgerMetaB64(999, xdr.Hash{0x01}),
+						LedgerHeader:    createLedgerHistoryEntryB64(999, xdr.Hash{0x01}),
 					},
 				},
 			},
@@ -321,24 +335,40 @@ func TestGetBlocksHeaders(t *testing.T) {
 		reader, err := NewSourceReaderWithClient(mockClient, nil, "CADDR", "transfer", "RMNREMOTE", &lggr)
 		require.NoError(t, err)
 
-		blockNumbers := []uint64{100}
-		headers, err := reader.GetBlocksHeaders(context.Background(), blockNumbers)
-		require.NoError(t, err)
-		require.Empty(t, headers, "seq-mismatch ledger must be omitted, not errored")
+		headers, err := reader.GetBlocksHeaders(context.Background(), []uint64{100})
+		require.ErrorContains(t, err, "ledger sequence mismatch: requested 100, got 999")
+		require.Nil(t, headers)
 	})
 
-	t.Run("omits header when block number exceeds uint32 range", func(t *testing.T) {
+	t.Run("returns error when block number exceeds uint32 range", func(t *testing.T) {
 		mockClient := mocks.NewMockRPCClient(t)
 
 		reader, err := NewSourceReaderWithClient(mockClient, nil, "CADDR", "transfer", "RMNREMOTE", &lggr)
 		require.NoError(t, err)
 
-		// A number larger than uint32 max (ledger seq) is out of range on
-		// Stellar; it is omitted per the chainaccess contract.
-		blockNumbers := []uint64{1 << 33}
-		headers, err := reader.GetBlocksHeaders(context.Background(), blockNumbers)
+		headers, err := reader.GetBlocksHeaders(context.Background(), []uint64{1 << 33})
+		require.ErrorContains(t, err, "block number exceeds uint32")
+		require.Nil(t, headers)
+	})
+
+	t.Run("returns error when header XDR is invalid", func(t *testing.T) {
+		mockClient := mocks.NewMockRPCClient(t)
+		mockClient.On("GetLedgers", mock.Anything, mock.Anything).Return(
+			protocolrpc.GetLedgersResponse{
+				Ledgers: []protocolrpc.LedgerInfo{{
+					Hash:         "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+					Sequence:     100,
+					LedgerHeader: "not-xdr",
+				}},
+			},
+			nil,
+		).Once()
+
+		reader, err := NewSourceReaderWithClient(mockClient, nil, "CADDR", "transfer", "RMNREMOTE", &lggr)
 		require.NoError(t, err)
-		require.Empty(t, headers, "out-of-range ledger must be omitted, not errored")
+		headers, err := reader.GetBlocksHeaders(context.Background(), []uint64{100})
+		require.ErrorContains(t, err, "failed to build header for ledger 100")
+		require.Nil(t, headers)
 	})
 }
 

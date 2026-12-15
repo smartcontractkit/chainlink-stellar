@@ -101,6 +101,11 @@ type SourceReader struct {
 var stallTTL = 10 * time.Minute
 
 // NewSourceReaderWithClient constructs a Stellar source reader with a RPC client.
+//
+// Production callers must pass a client built by NewMetadataSkippingRPCClient.
+// getLatestLedger and getLedgers responses carry the full LedgerCloseMeta,
+// whose size any account can inflate with unpriced diagnostic events; a plain
+// size-capped rpcclient.Client would then fail to read heads and headers.
 func NewSourceReaderWithClient(
 	client RPCClient,
 	invoker bindings.Invoker,
@@ -423,16 +428,16 @@ func parseReceipt(val xdr.ScVal) (*protocol.ReceiptWithBlob, error) {
 }
 
 // GetBlocksHeaders returns the block headers for the requested ledger sequence numbers.
-// Per the chainaccess.SourceReader contract, a ledger that is out of range, not
-// found, or fails to fetch is omitted from the result (callers check for missing
-// entries) rather than failing the whole batch.
+// Every requested ledger must be returned. In particular, an RPC or decoding
+// failure is an error rather than a missing map entry: the finality checker
+// rejects incomplete ranges either way, and an explicit error preserves the
+// reason instead of disguising an unreadable ledger as a missing block.
 func (s *SourceReader) GetBlocksHeaders(ctx context.Context, ledgerNumbers []uint64) (map[uint64]protocol.BlockHeader, error) {
 	headers := make(map[uint64]protocol.BlockHeader, len(ledgerNumbers))
 
 	for _, seq := range ledgerNumbers {
 		if seq > math.MaxUint32 {
-			s.lggr.Warn().Uint64("ledger", seq).Msg("block number exceeds uint32 (ledger seq) range, omitting header")
-			continue
+			return nil, fmt.Errorf("block number exceeds uint32 (ledger seq) range: %d", seq)
 		}
 
 		req := protocolrpc.GetLedgersRequest{
@@ -444,23 +449,21 @@ func (s *SourceReader) GetBlocksHeaders(ctx context.Context, ledgerNumbers []uin
 
 		resp, err := s.client.GetLedgers(ctx, req)
 		if err != nil {
-			s.lggr.Warn().Uint64("ledger", seq).Err(err).Msg("failed to get ledger, omitting header")
-			continue
+			return nil, fmt.Errorf("failed to get ledger %d: %w", seq, err)
 		}
 		if len(resp.Ledgers) == 0 {
-			s.lggr.Warn().Uint64("ledger", seq).Msg("ledger not found, omitting header")
-			continue
+			return nil, fmt.Errorf("ledger %d not found", seq)
 		}
 		ledger := resp.Ledgers[0]
 		if ledger.Sequence != uint32(seq) {
-			s.lggr.Warn().Uint64("requested", seq).Uint32("got", ledger.Sequence).Msg("ledger seq mismatch, omitting header")
-			continue
+			return nil, fmt.Errorf("ledger sequence mismatch: requested %d, got %d", seq, ledger.Sequence)
 		}
 
-		blockHeader, err := buildBlockHeaderFromMeta(ledger.Hash, ledger.LedgerMetadata, ledger.Sequence, ledger.LedgerCloseTime)
+		// getLedgers provides the small LedgerHeaderHistoryEntry separately from
+		// the full LedgerCloseMeta. Only the former is needed for finality checks.
+		blockHeader, err := buildBlockHeaderFromHistoryEntry(ledger.Hash, ledger.LedgerHeader, ledger.Sequence, ledger.LedgerCloseTime)
 		if err != nil {
-			s.lggr.Warn().Uint64("ledger", seq).Err(err).Msg("failed to build header, omitting")
-			continue
+			return nil, fmt.Errorf("failed to build header for ledger %d: %w", seq, err)
 		}
 		headers[seq] = blockHeader
 	}
@@ -537,43 +540,32 @@ func ledgerToBlockHeader(resp protocolrpc.GetLatestLedgerResponse) (protocol.Blo
 	return buildBlockHeader(resp.Hash, resp.LedgerHeader, resp.Sequence, resp.LedgerCloseTime)
 }
 
-// buildBlockHeader constructs a BlockHeader from ledger fields.
-// For GetLatestLedger, headerB64 contains xdr.LedgerHeader.
+// buildBlockHeader constructs a BlockHeader from getLatestLedger fields.
+// Its headerXdr contains an xdr.LedgerHeader.
 func buildBlockHeader(hashHex, headerB64 string, sequence uint32, closeTime int64) (protocol.BlockHeader, error) {
 	var hdr xdr.LedgerHeader
 	if err := xdr.SafeUnmarshalBase64(headerB64, &hdr); err != nil {
 		return protocol.BlockHeader{}, fmt.Errorf("unmarshal ledger header: %w", err)
 	}
-
-	hash, err := toBytes32(hashHex)
-	if err != nil {
-		return protocol.BlockHeader{}, fmt.Errorf("parse ledger hash: %w", err)
-	}
-
-	return protocol.BlockHeader{
-		Number:     uint64(sequence),
-		Hash:       hash,
-		ParentHash: protocol.Bytes32(hdr.PreviousLedgerHash),
-		Timestamp:  time.Unix(closeTime, 0).UTC(),
-	}, nil
+	return newBlockHeader(hashHex, hdr.PreviousLedgerHash, sequence, closeTime)
 }
 
-// buildBlockHeaderFromMeta constructs a BlockHeader from GetLedgers response using metadata.
-// GetLedgers returns LedgerCloseMeta in metadataXdr which contains header info.
-func buildBlockHeaderFromMeta(hashHex, metadataB64 string, sequence uint32, closeTime int64) (protocol.BlockHeader, error) {
-	var lcm xdr.LedgerCloseMeta
-	if err := xdr.SafeUnmarshalBase64(metadataB64, &lcm); err != nil {
-		return protocol.BlockHeader{}, fmt.Errorf("unmarshal ledger metadata: %w", err)
+// buildBlockHeaderFromHistoryEntry constructs a BlockHeader from getLedgers
+// fields. Its headerXdr contains an xdr.LedgerHeaderHistoryEntry, not the bare
+// LedgerHeader returned by getLatestLedger.
+func buildBlockHeaderFromHistoryEntry(hashHex, headerB64 string, sequence uint32, closeTime int64) (protocol.BlockHeader, error) {
+	var entry xdr.LedgerHeaderHistoryEntry
+	if err := xdr.SafeUnmarshalBase64(headerB64, &entry); err != nil {
+		return protocol.BlockHeader{}, fmt.Errorf("unmarshal ledger header history entry: %w", err)
 	}
+	return newBlockHeader(hashHex, entry.Header.PreviousLedgerHash, sequence, closeTime)
+}
 
+func newBlockHeader(hashHex string, previousHash xdr.Hash, sequence uint32, closeTime int64) (protocol.BlockHeader, error) {
 	hash, err := toBytes32(hashHex)
 	if err != nil {
 		return protocol.BlockHeader{}, fmt.Errorf("parse ledger hash: %w", err)
 	}
-
-	// Extract previous ledger hash using the helper method (handles all versions)
-	headerEntry := lcm.LedgerHeaderHistoryEntry()
-	previousHash := headerEntry.Header.PreviousLedgerHash
 
 	return protocol.BlockHeader{
 		Number:     uint64(sequence),
