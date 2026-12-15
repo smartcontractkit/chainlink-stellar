@@ -1,6 +1,7 @@
 package ccip
 
 import (
+	"bytes"
 	"encoding/hex"
 	"strings"
 	"testing"
@@ -69,22 +70,43 @@ func TestAddressBytesLength_evm(t *testing.T) {
 	assert.Equal(t, uint32(20), l)
 }
 
-// stubChainFamily pins one remote family's address length without
-// implementing the whole ChainFamily surface; only GetAddressBytesLength is
-// called on it.
+// stubChainFamily pins one remote family's address handling without
+// implementing the whole ChainFamily surface; only GetAddressBytesLength,
+// AddressRefToBytes, and GetOnRampAddress are called on it.
 type stubChainFamily struct {
 	ccvadapters.ChainFamily
 	length uint8
+	raw    []byte // AddressRefToBytes result
+	onRamp []byte // GetOnRampAddress result
 }
 
 func (s stubChainFamily) GetAddressBytesLength() uint8 { return s.length }
+
+func (s stubChainFamily) AddressRefToBytes(datastore.AddressRef) ([]byte, error) { return s.raw, nil }
+
+func (s stubChainFamily) GetOnRampAddress(datastore.DataStore, uint64) ([]byte, error) {
+	return s.onRamp, nil
+}
+
+// The registry keeps the first registration, so every test registers the same
+// fixed stub values; a base58-shaped address stands in for the Solana form.
+var (
+	solanaStub    = stubChainFamily{length: 32, raw: bytes.Repeat([]byte{0x5a}, 32), onRamp: bytes.Repeat([]byte{0x77}, 32)}
+	solanaRefAddr = "8sDRAkBJQhF6e5bKuFi3iweCcSoqoGwSFWd2p6yQw2by"
+	// aptosStub decodes 32 bytes while declaring 20, to exercise the length check.
+	aptosStub = stubChainFamily{length: 20, raw: bytes.Repeat([]byte{0x5a}, 32)}
+)
+
+func registerStub(family string, stub stubChainFamily) {
+	ccvadapters.GetChainFamilyRegistry().RegisterChainFamily(family, stub)
+}
 
 func TestAddressBytesLength_registeredNonEVMFamily(t *testing.T) {
 	t.Parallel()
 	// A non-EVM family resolves its own length through its chain-family
 	// adapter, not the old blanket 20-byte assumption that rejected the
 	// 32-byte Solana OnRamp.
-	ccvadapters.GetChainFamilyRegistry().RegisterChainFamily(chainsel.FamilySolana, stubChainFamily{length: 32})
+	registerStub(chainsel.FamilySolana, solanaStub)
 	l, err := AddressBytesLength(chainsel.SOLANA_DEVNET.Selector)
 	require.NoError(t, err)
 	assert.Equal(t, uint32(32), l)
@@ -99,16 +121,51 @@ func TestAddressBytesLength_unregisteredNonEVMFamily(t *testing.T) {
 	assert.Contains(t, err.Error(), "no chain-family adapter registered")
 }
 
+func TestAddressBytesHex_registeredNonEVMFamily(t *testing.T) {
+	t.Parallel()
+	registerStub(chainsel.FamilySolana, solanaStub)
+	// The registered family owns the decode (base58 for Solana); only the
+	// length contract is enforced locally.
+	decoded, err := AddressBytesHex(datastore.AddressRef{Address: solanaRefAddr}, chainsel.SOLANA_DEVNET.Selector)
+	require.NoError(t, err)
+	assert.Equal(t, solanaStub.raw, decoded)
+}
+
+func TestAddressBytesHex_adapterLengthMismatch(t *testing.T) {
+	t.Parallel()
+	registerStub(chainsel.FamilyAptos, aptosStub)
+	_, err := AddressBytesHex(datastore.AddressRef{Address: "0x00"}, chainsel.APTOS_TESTNET.Selector)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "expected 20")
+}
+
+func TestAddressBytesHex_unregisteredNonEVMFamily(t *testing.T) {
+	t.Parallel()
+	_, err := AddressBytesHex(datastore.AddressRef{Address: "0x00"}, chainsel.SUI_TESTNET.Selector)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no chain-family adapter registered")
+}
+
 func TestCanonicalSourceOnRampBytes_solanaRawPassthrough(t *testing.T) {
 	t.Parallel()
-	ccvadapters.GetChainFamilyRegistry().RegisterChainFamily(chainsel.FamilySolana, stubChainFamily{length: 32})
-	// 32-byte Solana pubkey as hex: the wire form Solana OnRamps write into
-	// messages is the raw key, so the canonical form passes it through.
-	pubkey := make([]byte, 32)
-	for i := range pubkey {
-		pubkey[i] = byte(i + 1)
-	}
-	wire, err := CanonicalSourceOnRampBytes(datastore.AddressRef{Address: "0x" + hex.EncodeToString(pubkey)}, chainsel.SOLANA_DEVNET.Selector)
+	registerStub(chainsel.FamilySolana, solanaStub)
+	// The default arm passes the family adapter's decoded raw bytes through;
+	// real remote-onramp resolution goes via GetOnRampAddress instead —
+	// see TestBuildOffRampSourceConfigs_familyAdapterOnRamp.
+	wire, err := CanonicalSourceOnRampBytes(datastore.AddressRef{Address: solanaRefAddr}, chainsel.SOLANA_DEVNET.Selector)
 	require.NoError(t, err)
-	assert.Equal(t, pubkey, wire)
+	assert.Equal(t, solanaStub.raw, wire)
+}
+
+func TestBuildOffRampSourceConfigs_familyAdapterOnRamp(t *testing.T) {
+	t.Parallel()
+	registerStub(chainsel.FamilySolana, solanaStub)
+	// A non-EVM/non-Stellar remote's onramp wire bytes come from its family
+	// adapter's GetOnRampAddress (e.g. Solana's router-derived form), not the
+	// datastore ref's raw bytes.
+	configs, err := BuildOffRampSourceConfigs(datastore.NewMemoryDataStore().Seal(), []uint64{chainsel.SOLANA_DEVNET.Selector}, "VVR", "ROUTER")
+	require.NoError(t, err)
+	require.Len(t, configs, 1)
+	assert.Equal(t, chainsel.SOLANA_DEVNET.Selector, configs[0].SourceChainSelector)
+	assert.Equal(t, [][]byte{solanaStub.onRamp}, configs[0].OnRamps)
 }

@@ -72,8 +72,28 @@ func LookupStellarContractStrkey(ds datastore.DataStore, selector uint64, contra
 	return contractID, nil
 }
 
-// AddressBytesHex decodes a datastore address hex string to raw bytes and validates length for selector.
+// AddressBytesHex decodes a datastore address to raw bytes and validates its
+// length for the family: 0x-hex for EVM and Stellar, the registered
+// chain-family adapter's decode otherwise (e.g. Solana base58).
 func AddressBytesHex(ref datastore.AddressRef, selector uint64) ([]byte, error) {
+	family, err := chainsel.GetSelectorFamily(selector)
+	if err != nil {
+		return nil, fmt.Errorf("get selector family for %d: %w", selector, err)
+	}
+	if family != chainsel.FamilyEVM && family != chainsel.FamilyStellar {
+		fam, ok := ccvadapters.GetChainFamilyRegistry().GetChainFamily(family)
+		if !ok {
+			return nil, fmt.Errorf("no chain-family adapter registered for family %q; cannot decode address %s", family, ref.Address)
+		}
+		raw, err := fam.AddressRefToBytes(ref)
+		if err != nil {
+			return nil, fmt.Errorf("decode address %s: %w", ref.Address, err)
+		}
+		if want := int(fam.GetAddressBytesLength()); len(raw) != want {
+			return nil, fmt.Errorf("address %s has %d bytes, expected %d for selector %d", ref.Address, len(raw), want, selector)
+		}
+		return raw, nil
+	}
 	raw, err := hexutil.Decode(ref.Address)
 	if err != nil {
 		return nil, fmt.Errorf("decode address %s: %w", ref.Address, err)
@@ -92,7 +112,9 @@ func AddressBytesHex(ref datastore.AddressRef, selector uint64) ([]byte, error) 
 // whitelists in its source chain config, in the form the source OnRamp actually
 // writes into its messages (the OffRamp matches them by hashing those message
 // bytes): left-padded 32 bytes for EVM, the 40-byte Address::to_xdr envelope
-// for Stellar, the family's raw bytes otherwise (e.g. Solana's 32-byte pubkey).
+// for Stellar, the family's raw bytes otherwise. Non-EVM/non-Stellar remotes
+// should resolve through the family adapter's GetOnRampAddress instead —
+// see remoteSourceOnRampBytes (e.g. Solana's message form is router-derived).
 func CanonicalSourceOnRampBytes(ref datastore.AddressRef, selector uint64) ([]byte, error) {
 	raw, err := AddressBytesHex(ref, selector)
 	if err != nil {
@@ -115,6 +137,29 @@ func CanonicalSourceOnRampBytes(ref datastore.AddressRef, selector uint64) ([]by
 	}
 }
 
+// remoteSourceOnRampBytes resolves the OnRamp wire bytes a remote's OffRamp
+// entry whitelists: the remote family adapter's GetOnRampAddress — the form
+// that family's OnRamp writes into its messages (e.g. Solana's router-derived
+// address) — for non-EVM/non-Stellar families; the local path otherwise.
+func remoteSourceOnRampBytes(ds datastore.DataStore, remoteSelector uint64) ([]byte, error) {
+	family, err := chainsel.GetSelectorFamily(remoteSelector)
+	if err != nil {
+		return nil, fmt.Errorf("get selector family for %d: %w", remoteSelector, err)
+	}
+	if family != chainsel.FamilyEVM && family != chainsel.FamilyStellar {
+		fam, ok := ccvadapters.GetChainFamilyRegistry().GetChainFamily(family)
+		if !ok {
+			return nil, fmt.Errorf("no chain-family adapter registered for family %q; cannot resolve its onramp wire bytes", family)
+		}
+		return fam.GetOnRampAddress(ds, remoteSelector)
+	}
+	onRampRef, err := OnRampDatastoreRef().LookupAddressRef(ds, remoteSelector)
+	if err != nil {
+		return nil, fmt.Errorf("lookup remote onramp for %d: %w", remoteSelector, err)
+	}
+	return CanonicalSourceOnRampBytes(onRampRef, remoteSelector)
+}
+
 // BuildOffRampSourceConfigs builds datastore-backed OffRamp source configs.
 // The remote chain's OnRamp must already be deployed and recorded: the
 // OffRamp rejects an all-zero onramp entry with `ZeroAddressNotAllowed`
@@ -129,11 +174,7 @@ func BuildOffRampSourceConfigs(
 ) ([]offrampbindings.SourceChainConfigArgs, error) {
 	configs := make([]offrampbindings.SourceChainConfigArgs, 0, len(remoteSelectors))
 	for _, rs := range remoteSelectors {
-		onRampRef, err := OnRampDatastoreRef().LookupAddressRef(ds, rs)
-		if err != nil {
-			return nil, fmt.Errorf("lookup remote onramp for %d: %w", rs, err)
-		}
-		onRampBytes, err := CanonicalSourceOnRampBytes(onRampRef, rs)
+		onRampBytes, err := remoteSourceOnRampBytes(ds, rs)
 		if err != nil {
 			return nil, fmt.Errorf("resolve remote onramp bytes for %d: %w", rs, err)
 		}

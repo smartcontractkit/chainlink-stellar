@@ -1651,7 +1651,8 @@ var remotePoolContractTypes = []string{
 // resolveRemotePoolAndToken finds the counterpart pool and token on the remote
 // chain. EVM remotes use the deterministic EVM-to-Stellar token pair resolver;
 // other remotes fall back to the first matching pool and token with the same
-// qualifier. Falls back to zero bytes if nothing is found.
+// qualifier. Falls back to zero bytes only when nothing is found; a found ref
+// that fails to decode is an error, never a silent zero entry.
 func resolveRemotePoolAndToken(ds datastore.DataStore, remoteSelector uint64) (poolBytes, tokenBytes []byte, err error) {
 	addrLen, err := stellarccip.AddressBytesLength(remoteSelector)
 	if err != nil {
@@ -1669,11 +1670,11 @@ func resolveRemotePoolAndToken(ds datastore.DataStore, remoteSelector uint64) (p
 		if poolRef, tokenRef, found := ccvchainprod.ResolveEVMTokenPoolForStellar(allRefs, remoteSelector); found {
 			poolBytes, err = stellarccip.AddressBytesHex(poolRef, remoteSelector)
 			if err != nil {
-				return zeroPad(), zeroPad(), nil
+				return nil, nil, fmt.Errorf("decode remote pool for %d: %w", remoteSelector, err)
 			}
 			tokenBytes, err = stellarccip.AddressBytesHex(tokenRef, remoteSelector)
 			if err != nil {
-				return zeroPad(), zeroPad(), nil
+				return nil, nil, fmt.Errorf("decode remote token for %d: %w", remoteSelector, err)
 			}
 			return poolBytes, tokenBytes, nil
 		}
@@ -1713,17 +1714,19 @@ func resolveRemotePoolAndToken(ds datastore.DataStore, remoteSelector uint64) (p
 
 	poolBytes, err = stellarccip.AddressBytesHex(poolRef, remoteSelector)
 	if err != nil {
-		return zeroPad(), zeroPad(), nil
+		return nil, nil, fmt.Errorf("decode remote pool for %d: %w", remoteSelector, err)
 	}
 
 	// Find a token with the same qualifier as the pool.
 	tokenBytes = zeroPad()
 	for _, ct := range ccvchainprod.RemoteTokenContractTypes {
 		if ref, ok := byKey[refKey{ct, poolRef.Qualifier}]; ok {
-			if tb, err := stellarccip.AddressBytesHex(ref, remoteSelector); err == nil {
-				tokenBytes = tb
-				break
+			tb, err := stellarccip.AddressBytesHex(ref, remoteSelector)
+			if err != nil {
+				return nil, nil, fmt.Errorf("decode remote token for %d: %w", remoteSelector, err)
 			}
+			tokenBytes = tb
+			break
 		}
 	}
 
