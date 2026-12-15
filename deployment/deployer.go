@@ -732,12 +732,23 @@ const submitMaxAttempts = 3
 // recoverable drift (see the typed errors below) from a fresh simulation.
 // submitMaxAttempts bounds the retry rounds. Returns the confirmed meta with
 // the submitted transaction's hash.
-func (d *Deployer) buildAndSubmitTransaction(ctx context.Context, sourceAccount *txnbuild.SimpleAccount, op txnbuild.Operation) (*xdr.TransactionMeta, string, error) {
+func (d *Deployer) buildAndSubmitTransaction(ctx context.Context, sourceAccount *txnbuild.SimpleAccount, op txnbuild.Operation) (_ *xdr.TransactionMeta, _ string, retErr error) {
 	prevBudgetExceeded := false
+	// A later free failure must not hide an earlier paid one from the
+	// caller's per-message failure count, whichever exit returns it.
+	var paidFailure error
+	defer func() {
+		if retErr != nil && paidFailure != nil && !errors.Is(retErr, ErrTransactionFailed) {
+			retErr = errors.Join(paidFailure, retErr)
+		}
+	}()
 	for attempt := 1; ; attempt++ {
 		meta, txHash, err := d.buildSimulateAndSubmitOnce(ctx, sourceAccount, op, attempt, prevBudgetExceeded)
 		if err == nil {
 			return meta, txHash, nil
+		}
+		if paidFailure == nil && errors.Is(err, ErrTransactionFailed) {
+			paidFailure = err
 		}
 		var rle *resourceLimitExceededError
 		var ifr *insufficientFeeRejectedError
@@ -996,7 +1007,10 @@ func (d *Deployer) waitForTransaction(ctx context.Context, hash string, deadline
 			})
 			if err != nil {
 				if isNonRetryableTransactionQueryError(err) {
-					return nil, &transactionConfirmationError{hash: hash, err: err}
+					return nil, &transactionConfirmationError{
+						hash: hash,
+						err:  fmt.Errorf("%w: %w", ErrTransactionResultUnreadable, err),
+					}
 				}
 				lastPollErr = err
 				lastPollNotFound = false
@@ -1019,8 +1033,8 @@ func (d *Deployer) waitForTransaction(ctx context.Context, hash string, deadline
 				if isInvokeHostFunctionResourceLimitExceeded(result.ResultXDR) {
 					return nil, &resourceLimitExceededError{hash: hash, resultXDR: result.ResultXDR, diagnostics: result.DiagnosticEventsXDR}
 				}
-				return nil, fmt.Errorf("transaction failed (hash: %s, resultXDR: %q, diagnostics: %v)",
-					hash, result.ResultXDR, limitDiagnosticEvents(result.DiagnosticEventsXDR))
+				return nil, fmt.Errorf("%w (hash: %s, resultXDR: %q, diagnostics: %v)",
+					ErrTransactionFailed, hash, result.ResultXDR, limitDiagnosticEvents(result.DiagnosticEventsXDR))
 			case protocolrpc.TransactionStatusNotFound:
 				continue // still pending
 			default:
@@ -1090,9 +1104,17 @@ func (e *transactionConfirmationError) Unwrap() error {
 	return e.err
 }
 
+// ErrTransactionFailed marks a transaction the network included but whose
+// execution failed. Retrying it only pays another fee for the same failure.
+var ErrTransactionFailed = errors.New("transaction failed")
+
+// ErrTransactionResultUnreadable marks an accepted transaction whose result the
+// RPC can never return. It may have paid a fee, so callers bounding spend count it.
+var ErrTransactionResultUnreadable = errors.New("transaction result unreadable")
+
 // resourceLimitExceededError marks a transaction included but rejected at
 // execution for exceeding its declared (simulation-derived) resource budget.
-// This is simulation/execution drift, not a deterministic failure — retried.
+// Retried here from a fresh simulation; if it survives, it is terminal.
 type resourceLimitExceededError struct {
 	hash        string
 	resultXDR   string
@@ -1103,6 +1125,10 @@ func (e *resourceLimitExceededError) Error() string {
 	return fmt.Sprintf("transaction failed (hash: %s, resultXDR: %q, diagnostics: %v)",
 		e.hash, e.resultXDR, limitDiagnosticEvents(e.diagnostics))
 }
+
+// Unwrap exposes the shared cause so callers can match ErrTransactionFailed
+// without knowing the resource-limit shape.
+func (e *resourceLimitExceededError) Unwrap() error { return ErrTransactionFailed }
 
 // insufficientFeeRejectedError marks a transaction rejected at inclusion with
 // txInsufficientFee: the ledger shifted between our simulation and inclusion

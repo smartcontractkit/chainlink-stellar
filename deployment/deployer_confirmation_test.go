@@ -114,6 +114,7 @@ func TestBuildAndSubmitTransaction_OversizedConfirmationResponseDoesNotRetry(t *
 	var confirmationErr *transactionConfirmationError
 	require.ErrorAs(t, err, &confirmationErr)
 	assert.ErrorContains(t, err, "hash-1")
+	assert.ErrorIs(t, err, ErrTransactionResultUnreadable)
 	assert.EqualValues(t, 1, sends.Load(), "an accepted transaction with an unreadable response must not be resubmitted")
 	assert.EqualValues(t, 1, polls.Load())
 }
@@ -185,5 +186,6 @@ func TestBuildAndSubmitTransaction_FailedLastPollDoesNotRetryAtDeadline(t *testi
 	var confirmationErr *transactionConfirmationError
 	require.ErrorAs(t, err, &confirmationErr)
 	assert.ErrorContains(t, err, "last confirmation poll failed")
+	assert.NotErrorIs(t, err, ErrTransactionResultUnreadable, "an RPC outage is transient")
 	assert.EqualValues(t, 1, sends.Load(), "a timeout after a failed poll has unknown inclusion and must not be resubmitted")
 }
