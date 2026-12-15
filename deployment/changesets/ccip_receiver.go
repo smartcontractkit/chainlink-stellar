@@ -102,9 +102,15 @@ func verifyEnableCCIPReceiverRemoteChain(e cldf.Environment, input changesets.Wi
 		if err != nil {
 			return fmt.Errorf("fetch existing address refs: %w", err)
 		}
-		qual := cmp.Or(input.MCMS.Qualifier, cciputils.CLLQualifier)
-		if _, ok := mcmsutil.FindExistingStellarTimelock(refs, cfg.ChainSelector, qual); !ok {
-			return fmt.Errorf("deploy the %s MCMS stack (RBACTimelock) on chain %d first", qual, cfg.ChainSelector)
+		// The MCMS stack is only a prerequisite when the input explicitly
+		// requests one (a set MCMS qualifier): the sequence reads the
+		// receiver's actual owner and executes directly when the deployer
+		// owns it — no stack needed. Environments without the stack (e.g.
+		// deployer-owned receivers) must stay runnable without it.
+		if input.MCMS.Qualifier != "" {
+			if _, ok := mcmsutil.FindExistingStellarTimelock(refs, cfg.ChainSelector, input.MCMS.Qualifier); !ok {
+				return fmt.Errorf("deploy the %s MCMS stack (RBACTimelock) on chain %d first", input.MCMS.Qualifier, cfg.ChainSelector)
+			}
 		}
 		return nil
 	})
@@ -130,11 +136,20 @@ func applyEnableCCIPReceiverRemoteChain(
 		return cldf.ChangesetOutput{}, fmt.Errorf("fetch existing address refs: %w", err)
 	}
 	mcmsInput := input.MCMS
+	// mcmsRequested distinguishes an explicit MCMS block in the input (a set
+	// qualifier) from the defaulted one below: only an explicit request makes
+	// the stack a hard prerequisite.
+	mcmsRequested := mcmsInput.Qualifier != ""
 	mcmsInput.Qualifier = cmp.Or(mcmsInput.Qualifier, cciputils.CLLQualifier)
 	mcmsInput.Description = cmp.Or(mcmsInput.Description, defaultEnableCCIPReceiverRemoteChainDescription)
+	// The stack is resolved tolerantly: the sequence reads the receiver's
+	// actual owner and executes directly when the deployer owns it, so an
+	// absent stack is fine for a direct run. A timelock-owned receiver with
+	// no resolvable stack fails in the sequence's ownership switch, which
+	// names the owner.
 	timelock, ok := mcmsutil.FindExistingStellarTimelock(refs, cfg.ChainSelector, mcmsInput.Qualifier)
-	if !ok {
-		return cldf.ChangesetOutput{}, fmt.Errorf("no RBACTimelock for qualifier %q on chain %d", mcmsInput.Qualifier, cfg.ChainSelector)
+	if !ok && mcmsRequested {
+		return cldf.ChangesetOutput{}, fmt.Errorf("no RBACTimelock for qualifier %q on chain %d (MCMS requested); deploy the stack first or omit the MCMS block for a direct run", mcmsInput.Qualifier, cfg.ChainSelector)
 	}
 
 	report, err := cldf_ops.ExecuteSequence(e.OperationsBundle, sequences.StellarEnableCCIPReceiverRemoteChain, e.BlockChains, sequences.StellarEnableCCIPReceiverRemoteChainInput{
