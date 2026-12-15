@@ -1,42 +1,15 @@
 name: Staging Tests (testnet)
 
 on:
-  workflow_dispatch:
-    inputs:
-      which_env:
-        description: "Which environment to run against: private = chainlink-deployments staging_testnet_stellar, shared = staging_testnet (same chains, different deployments). Jobs never overlap: with 'both', shared waits for private (shared Sepolia ETH treasury key)."
-        type: choice
-        options:
-          - both
-          - private
-          - shared
-        default: both
-      legacy_fee_arg:
-        description: "STAGING_ROUTER_LEGACY_FEE_ARG (true ONLY for pre-bbc2d2b4 Routers; applies to the private env job — its Router was redeployed and uses the 3-arg ccip_send, verified by direct simulation 2026-11-20. The shared env Router is post-bbc2d2b4 by construction and hardcodes false.)"
-        type: boolean
-        default: false
-  # TEMPORARY: fire the new shared-env job on every PR to shake it out
-  # end-to-end. REMOVE after the first confirmed green run — real fees per PR,
-  # and every run queues on the staging-tests concurrency group with the
-  # nightlies. Only the shared job runs per PR (the private job's `if`).
-  pull_request:
-
   schedule:
-    # Nightly env-drift canary; off-round minute to spread load. Private env
-    # at 5:17, shared env at 8:17 — 3h apart so the two lanes are observed at
-    # different times of day (each cron fires only its own job; see the job
-    # `if` conditions). A delayed 5:17 run can never overlap the 8:17 one:
-    # both serialize on the single concurrency group below.
+    # Nightly only; off-round minute to spread load. Private env at 05:17,
+    # shared env at 08:17 — 3h apart; each cron fires only its own job.
     - cron: "17 5 * * *"
     - cron: "17 8 * * *"
 
-# Serialize globally: concurrent runs share the lane's message counter and
-# the deployed receivers' balances (exact-delta assertions), and the same
-# treasuries — BOTH jobs fund ephemeral Sepolia senders from the ONE
-# STAGING_EVM_TREASURY_PRIVATE_KEY EOA, so two jobs running at once would race
-# that EOA's nonce. The single group serializes any two runs of this workflow;
-# within one run the shared job additionally has `needs:` on the private one.
-# Never cancel mid-run — a half-sent batch leaves unattributed on-chain state.
+# Serialize globally: runs share the receivers' balances, the lanes' message
+# counters, and the ONE Sepolia ETH treasury key (nonce safety). Never cancel
+# mid-run — a half-sent batch leaves unattributed on-chain state.
 concurrency:
   group: staging-tests
   cancel-in-progress: false
@@ -46,16 +19,8 @@ permissions: {}
 jobs:
   test-staging:
     name: Staging Tests (testnet, private env, ephemeral senders)
-    # Private env (chainlink-deployments staging_testnet_stellar): every
-    # scheduled trigger except the 8:17 shared-env cron; every dispatch
-    # except which_env=shared; never per PR (temporary PR trigger is for the
-    # shared job only).
-    if: >-
-      github.event_name != 'pull_request' &&
-      (github.event_name != 'workflow_dispatch' || inputs.which_env != 'shared') &&
-      (github.event_name != 'schedule' || !contains(github.event.schedule, '17 8'))
-    # Latency-bound (Sepolia finality waits), not CPU-bound. 40m leaves the
-    # go-test 30m package timeout room for build + t.Cleanup sweeps.
+    # Private env: the 05:17 nightly only.
+    if: !contains(github.event.schedule, '17 8')
     runs-on: ubuntu-latest
     timeout-minutes: 40
     environment: staging
@@ -69,49 +34,27 @@ jobs:
           go-version-file: go.mod
           cache: false
 
-      # Ephemeral mode, both directions. Every address below is a public
-      # testnet artifact from the chainlink-deployments staging_testnet_stellar
-      # datastore (address_refs.json) — verified against it digit-for-digit
-      # (hex ids converted to C… strkeys, which the test config requires for
-      # Router/CCVs/OffRamp). The ONLY secret is the zero-privilege Sepolia
-      # ETH treasury key. The CCVs entry is the VersionedVerifierResolver
-      # (CommitteeVerifierResolver in the datastore), NOT the raw
-      # CommitteeVerifier — the OnRamp resolves each CCV as a VVR via
-      # get_outbound_implementation.
       - name: Run staging tests (both directions)
         env:
           STAGING_EPHEMERAL: "true"
-          # FTF: request FinalityWaitForSafe (0x00010000) on EVM→Stellar sends —
-          # verifiers sign at the Ethereum safe head (~1-2 min) instead of two
-          # Sepolia epochs (~13 min). Requires the env to admit it: EVM-side CV
-          # + executor allowed-finality configs, and the Stellar receiver's
-          # enable_remote_chain allowed_finality_config=65536 (README). Set 0
-          # to fall back to full finality (and raise the timeouts — the suite
-          # then needs ~35m).
+          # FTF: verifiers sign at the Ethereum safe head instead of waiting
+          # full Sepolia finality; the env must admit it (README).
           STAGING_EVM_FINALITY: "65536"
-          # 3-arg ccip_send: the deployed staging Router was redeployed to the
-          # post-bbc2d2b4 ABI (verified 2026-11-20 by direct simulation — the
-          # legacy 4-arg call aborts with MismatchingParameterLen wrapped in
-          # WasmVm UnexpectedSize, which masqueraded as an archived-WASM issue
-          # for three CI rounds). legacy_fee_arg stays available as a dispatch
-          # input for environments with an old Router.
-          STAGING_ROUTER_LEGACY_FEE_ARG: ${{ inputs.legacy_fee_arg || 'false' }}
+          STAGING_ROUTER_LEGACY_FEE_ARG: "false"
           STAGING_STELLAR_RPC_URL: https://soroban-testnet.stellar.org
           STAGING_STELLAR_NETWORK_PASSPHRASE: "Test SDF Network ; September 2015"
+          # Addresses from the staging_testnet_stellar datastore; the only
+          # secret is the zero-privilege Sepolia ETH treasury key.
           STAGING_STELLAR_ROUTER: CBSIDUUE42ELJV5ZTVA4Z5GBLOQEZPFZQXPNVGTEA2O7OOQULDU5INVR
+          # The VersionedVerifierResolver, not the raw CommitteeVerifier.
           STAGING_STELLAR_CCVS: CBQPQUWBTFAIXIVWG3BZVVHQ6GZE7ZWE7MXJY4VEWIFG5CJT72S72L4O
           STAGING_STELLAR_OFFRAMP: CC5LAOQJES3RGUHNDNV6G6P2LYR7AGXW3LIX3FNYIAAYLFGPRJI6S53P
           STAGING_STELLAR_RECEIVER: CAQVG6KGJWTEHOXBVRFBBHRXTVI4SK5KACSW7IHF7YM42B5V6X6OI4FK
           STAGING_STELLAR_FEE_TOKEN: CDFAZQDPCAIC7ZAK22ZT66N3HM3AXNMUAKOTPASEEKM5O4VZKIEUJJDV
           STAGING_STELLAR_TOKEN: CDJXOQB6QNN2SZMKCKVF2QMDP2YR5WG54R4EJKHHJKABAN4CWNBAVQ2A
           STAGING_STELLAR_TOKEN_POOL: CBGEPJNRH5MCA5QWMBXLMYVIK6QFR3MBWVS7KJQ26BZ3DZANXXHPXEMT
-          # PublicNode's Sepolia endpoint was live-verified for reads but its
-          # eth_sendRawTransaction propagates extremely slowly (transfers with
-          # 1-gwei tips took ~9 minutes to mine — two CI rounds of evidence),
-          # so the default is Tenderly's public Sepolia gateway (send pipeline
-          # verified live). Set STAGING_EVM_RPC_URL as a secret to override
-          # with any provider URL (Alchemy/Infura free tier) if this also
-          # misbehaves.
+          # Tenderly's public gateway by default; override with the
+          # STAGING_EVM_RPC_URL secret if it misbehaves.
           STAGING_EVM_RPC_URL: ${{ secrets.STAGING_EVM_RPC_URL || 'https://gateway.tenderly.co/public/sepolia' }}
           STAGING_EVM_TREASURY_PRIVATE_KEY: ${{ secrets.STAGING_EVM_TREASURY_PRIVATE_KEY }}
           STAGING_EVM_RECEIVER: "0xcf55123F4f256c719F86d695F16D40a2855ce0DF"
@@ -121,32 +64,16 @@ jobs:
           STAGING_EVM_TOKEN_POOL: "0x76e359670262a1E21B917017Ab87D9372476d2b0"
         run: cd tests && go test -v -count=1 -timeout 30m ./staging/... -run 'TestStagingStellarToEVM|TestStagingEVMToStellar'
 
-      # No teardown, no artifacts: nothing is deployed or started — the
-      # shared environment stays as it is. Ephemeral Stellar senders'
-      # leftover XLM/LINK dust is abandoned by design; ephemeral EVM senders
-      # (when that direction is enabled) sweep their leftover ETH back to the
-      # treasury via t.Cleanup (see helpers_test.go sweepEphemeralETH).
+      # No teardown or artifacts; ephemeral EVM senders sweep their leftover
+      # ETH back to the treasury via t.Cleanup (helpers_test.go sweepEphemeralETH).
 
   test-staging-shared:
     name: Staging Tests (testnet, shared env, ephemeral senders)
-    # Same two chains as the private job, but against the SHARED
-    # chainlink-deployments staging_testnet environment. needs + !cancelled():
-    # always AFTER the private job when both run (shared treasury EOA — see
-    # the concurrency note above), yet still starts when the private job was
-    # skipped (which_env=shared dispatch, the 8:17 cron, or per-PR runs —
-    # the private job never runs on PRs, so needs resolves to skipped).
+    # Shared env: the 08:17 nightly only, 3h after the private env.
+    # needs + !cancelled(): serializes the jobs if both ever fire in one run
+    # (shared Sepolia ETH treasury EOA).
     needs: test-staging
-    if: >-
-      !cancelled() &&
-      (github.event_name == 'pull_request' ||
-        ((github.event_name != 'workflow_dispatch' || inputs.which_env != 'private') &&
-         (github.event_name != 'schedule' || !contains(github.event.schedule, '17 5'))))
-    # Latency-bound (Sepolia finality waits), not CPU-bound. FTF is ON (see
-    # below): verifiers sign at the Ethereum safe head (~1-2m) instead of two
-    # Sepolia epochs, so the suite needs ~12-15m — same profile as the private
-    # env job, and the same timeouts: 40m job leaves the 30m go-test package
-    # timeout room for build + t.Cleanup sweeps. Waits are capped to the
-    # remaining package deadline (config_test.go capToDeadline).
+    if: !cancelled() && !contains(github.event.schedule, '17 5')
     runs-on: ubuntu-latest
     timeout-minutes: 40
     environment: staging
@@ -163,45 +90,26 @@ jobs:
       - name: Run staging tests (shared env, both directions)
         env:
           STAGING_EPHEMERAL: "true"
-          # FTF ON (2026-12-15): the shared env now admits safe-head requests —
-          # Sepolia CV + Executor allowedFinalityConfig 0x00010001 (lane re-run
-          # carried committeeVerifierFinalityConfig; set_allowed_finality_config
-          # covered the Executor), receiver enable_remote_chain
-          # allowed_finality_config 65537 (direct run of the fixed
-          # stellar-ccip-receiver-enable-remote-chain changeset), pool configs
-          # via configure-tokens-for-transfers. Verifiers sign at the Ethereum
-          # safe head (~1-2m) instead of two Sepolia epochs (~13-15m); set 0 to
-          # fall back to full finality (and raise the timeouts — the suite then
-          # needs ~60m).
+          # FTF as in the private job; the shared env admits it too (README).
           STAGING_EVM_FINALITY: "65536"
-          # Shared env Router deployed 2026-12-02+ from current code — the
-          # 3-arg ccip_send ABI by construction.
+          # The shared Router is post-bbc2d2b4 by construction.
           STAGING_ROUTER_LEGACY_FEE_ARG: "false"
           STAGING_STELLAR_RPC_URL: https://soroban-testnet.stellar.org
           STAGING_STELLAR_NETWORK_PASSPHRASE: "Test SDF Network ; September 2015"
-          # All values from the SHARED chainlink-deployments staging_testnet
-          # datastore (address_refs.json) — same chains as the private job,
-          # different deployments. Hex ids converted to C… strkeys (converter
-          # validated on 6 private-env pairs; token/pool strkeys confirmed
-          # digit-for-digit against the token-expansion deploy report). CCVs
-          # is the CommitteeVerifierResolver (VVR), as in the private job.
-          # KNOWN BLOCKER as of 2026-12-14: the Sepolia lane is CURSED on
-          # Stellar (stellar_lane_curse_sepolia fire drill 2026-12-11, no
-          # lift run yet) — sends fail until ops lift it.
+          # Addresses from the SHARED staging_testnet datastore — same
+          # chains as the private job, different deployments.
           STAGING_STELLAR_ROUTER: CCQUZURCSAPIXU7QA4Q3BG33REKBJNENARYHB6JWGOU3OF5TSLT7LDKX
+          # The VersionedVerifierResolver, as in the private job.
           STAGING_STELLAR_CCVS: CD2L2ZROQ25VPMSPA6BAVTIGE4QEYCFM734QJHM7TEPXLL77KKHIWNCK
           STAGING_STELLAR_OFFRAMP: CDPSUEPCAXTNNMRAWJSZST2LLGTHIKDGF4QA2AI6Z2PPT7T6WK2PTQN4
           STAGING_STELLAR_RECEIVER: CDMZS5YZ5PVIWNPN6IJRHRDKILKHQPI2TBWCYQWMYYASABPTLDBGU3PK
-          # The shared deploy REUSES the private env's devenv FEE SAC — its id
-          # is passphrase-deterministic, so this is byte-identical to the
-          # private job's value and the issuer-based ephemeral funding needs
-          # no new secret.
+          # Same passphrase-deterministic FEE SAC as the private env, so the
+          # issuer-based ephemeral funding needs no new secret.
           STAGING_STELLAR_FEE_TOKEN: CDFAZQDPCAIC7ZAK22ZT66N3HM3AXNMUAKOTPASEEKM5O4VZKIEUJJDV
           STAGING_STELLAR_TOKEN: CA3OA75HLFKTQUHCXUMZBJGM25SQYYRPV7BLAZIDCL4JEHZLQEJYIW42
           STAGING_STELLAR_TOKEN_POOL: CAHJSCZ5LTNMC3JSBCK33HTQVBLPITPV4GEDSWTLM25S65C6EL4SIQ4P
-          # Same RPC override chain and the SAME treasury secret as the
-          # private job (see the private job's comment) — safe only because
-          # the two jobs never run concurrently (concurrency group + needs).
+          # Same RPC override and treasury secret as the private job — safe
+          # because the two jobs never run concurrently.
           STAGING_EVM_RPC_URL: ${{ secrets.STAGING_EVM_RPC_URL || 'https://gateway.tenderly.co/public/sepolia' }}
           STAGING_EVM_TREASURY_PRIVATE_KEY: ${{ secrets.STAGING_EVM_TREASURY_PRIVATE_KEY }}
           STAGING_EVM_RECEIVER: "0x4B2Cc535B91947C9f0A8c64A1589CEc4A303f462"
@@ -211,8 +119,5 @@ jobs:
           STAGING_EVM_TOKEN_POOL: "0x0f3Aa69E3514c1fBeb0Ac3856b65C867968e358D"
         run: cd tests && go test -v -count=1 -timeout 30m ./staging/... -run 'TestStagingStellarToEVM|TestStagingEVMToStellar'
 
-      # Same no-teardown posture as the private job. NOTE: this is the SHARED
-      # env — other teams' traffic can hit the same MockReceiverV2 and lane,
-      # so the exact-delta balance assertions and per-lane message counters
-      # may flake by design; treat a single red nightly as noise to re-run,
-      # not as an env regression by itself.
+      # Shared env: other teams' traffic can hit the same receiver and lane,
+      # so exact-delta assertions may flake; a single red nightly is noise.
