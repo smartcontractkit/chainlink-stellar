@@ -195,17 +195,9 @@ func (c *Chain) GetConnectionProfile(_ *deployment.Environment, selector uint64)
 }
 
 // stellarFeeQuoterDestChainConfigOverride returns a FeeQuoterDestChainConfigOverride
-// that configures Stellar as a valid destination on remote (EVM) FeeQuoter contracts.
-//
-// Uses the EVM family selector (0x2812d52c) as a stand-in because Stellar does not
-// yet have its own registered ChainFamilySelector in the on-chain FeeQuoter contract.
-// TODO(NONEVM-4241): replace with a real Stellar family selector once registered.
+// that configures Stellar as a valid destination on remote (EVM) FeeQuoter contracts,
+// using Stellar's own family selector (NONEVM-4241).
 func stellarFeeQuoterDestChainConfigOverride(_ uint64) lanes.FeeQuoterDestChainConfigOverride {
-	// bytes4(keccak256("CCIP ChainFamilySelector EVM")) — used as stand-in for Stellar.
-	var evmFamilyBytes [4]byte
-	evmFamilyHex, _ := hex.DecodeString("2812d52c")
-	copy(evmFamilyBytes[:], evmFamilyHex)
-
 	return func(cfg *lanes.FeeQuoterDestChainConfig) {
 		cfg.IsEnabled = true
 		cfg.MaxDataBytes = 30_000
@@ -216,7 +208,7 @@ func stellarFeeQuoterDestChainConfigOverride(_ uint64) lanes.FeeQuoterDestChainC
 		cfg.DefaultTokenDestGasOverhead = 90_000
 		cfg.DefaultTxGasLimit = 200_000
 		cfg.NetworkFeeUSDCents = 10
-		cfg.ChainFamilySelector = binary.BigEndian.Uint32(evmFamilyBytes[:])
+		cfg.ChainFamilySelector = binary.BigEndian.Uint32(stellaradapters.StellarFamilySelector[:])
 		cfg.V2Params = &lanes.FeeQuoterV2Params{
 			LinkFeeMultiplierPercent: 90,
 			USDPerUnitGas:            big.NewInt(1e6),

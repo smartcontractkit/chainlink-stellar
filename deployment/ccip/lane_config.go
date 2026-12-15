@@ -6,6 +6,7 @@ import (
 	"github.com/Masterminds/semver/v3"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	chainsel "github.com/smartcontractkit/chain-selectors"
+	ccvadapters "github.com/smartcontractkit/chainlink-ccip/deployment/v2_0_0/adapters"
 	"github.com/smartcontractkit/chainlink-deployments-framework/datastore"
 	offrampbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/offramp"
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
@@ -24,10 +25,12 @@ const StellarAddressByteLen = 32
 // DestChainConfig (which must match its `addressBytesLength`) use this form.
 const StellarStrkeyAddressByteLen = 56
 
-// AddressBytesLength returns the expected RAW byte length for a CCIP chain
-// selector's native address as stored in the datastore (Stellar raw key, EVM
-// 20 bytes). Lane-config destination length for Stellar is the strkey form —
-// see StellarStrkeyAddressByteLen.
+// AddressBytesLength returns the expected RAW byte length for a chain
+// selector's native address as stored in the datastore: the Stellar raw key
+// (32), or the family's registered chain-family adapter length (EVM 20,
+// Solana 32, ...). Stellar is special-cased because its adapter's
+// GetAddressBytesLength is the 56-byte destination strkey form — see
+// StellarStrkeyAddressByteLen.
 func AddressBytesLength(selector uint64) (uint32, error) {
 	family, err := chainsel.GetSelectorFamily(selector)
 	if err != nil {
@@ -36,7 +39,15 @@ func AddressBytesLength(selector uint64) (uint32, error) {
 	if family == chainsel.FamilyStellar {
 		return StellarAddressByteLen, nil
 	}
-	return 20, nil
+	if fam, ok := ccvadapters.GetChainFamilyRegistry().GetChainFamily(family); ok {
+		return uint32(fam.GetAddressBytesLength()), nil
+	}
+	// EVM resolves even where the EVM family adapter package is not linked in
+	// (its registration lives in the ccip EVM adapters package init).
+	if family == chainsel.FamilyEVM {
+		return 20, nil
+	}
+	return 0, fmt.Errorf("no chain-family adapter registered for family %q; cannot resolve its native address length", family)
 }
 
 // LookupAddressRef loads an address ref from the datastore.
@@ -81,7 +92,7 @@ func AddressBytesHex(ref datastore.AddressRef, selector uint64) ([]byte, error) 
 // whitelists in its source chain config, in the form the source OnRamp actually
 // writes into its messages (the OffRamp matches them by hashing those message
 // bytes): left-padded 32 bytes for EVM, the 40-byte Address::to_xdr envelope
-// for Stellar.
+// for Stellar, the family's raw bytes otherwise (e.g. Solana's 32-byte pubkey).
 func CanonicalSourceOnRampBytes(ref datastore.AddressRef, selector uint64) ([]byte, error) {
 	raw, err := AddressBytesHex(ref, selector)
 	if err != nil {

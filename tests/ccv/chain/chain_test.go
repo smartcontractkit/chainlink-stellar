@@ -104,8 +104,8 @@ func TestGetConnectionProfile(t *testing.T) {
 		assert.Equal(t, uint32(300_000), cfg.DestGasOverhead)
 		assert.Equal(t, uint32(200_000), cfg.DefaultTxGasLimit)
 		assert.Equal(t, uint16(10), cfg.NetworkFeeUSDCents)
-		// Stand-in EVM family selector (0x2812d52c) until Stellar has its own.
-		assert.Equal(t, uint32(0x2812d52c), cfg.ChainFamilySelector)
+		// Stellar's own family selector: bytes4(keccak256("CCIP ChainFamilySelector Stellar")).
+		assert.Equal(t, uint32(0xd0a8e822), cfg.ChainFamilySelector)
 		require.NotNil(t, cfg.V2Params)
 		assert.EqualValues(t, 90, cfg.V2Params.LinkFeeMultiplierPercent)
 	})

@@ -6,9 +6,10 @@ import (
 	"testing"
 
 	chainsel "github.com/smartcontractkit/chain-selectors"
+	ccvadapters "github.com/smartcontractkit/chainlink-ccip/deployment/v2_0_0/adapters"
 	"github.com/smartcontractkit/chainlink-deployments-framework/datastore"
-	"github.com/smartcontractkit/chainlink-stellar/deployment/ccip/stellarutil"
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
+	"github.com/smartcontractkit/chainlink-stellar/deployment/ccip/stellarutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -59,4 +60,55 @@ func TestCanonicalSourceOnRampBytes_evmPadsLeft(t *testing.T) {
 	assert.Len(t, raw, 32)
 	assert.Equal(t, byte(0), raw[0])
 	assert.Equal(t, byte(0xab), raw[31])
+}
+
+func TestAddressBytesLength_evm(t *testing.T) {
+	t.Parallel()
+	l, err := AddressBytesLength(chainsel.ETHEREUM_MAINNET.Selector)
+	require.NoError(t, err)
+	assert.Equal(t, uint32(20), l)
+}
+
+// stubChainFamily pins one remote family's address length without
+// implementing the whole ChainFamily surface; only GetAddressBytesLength is
+// called on it.
+type stubChainFamily struct {
+	ccvadapters.ChainFamily
+	length uint8
+}
+
+func (s stubChainFamily) GetAddressBytesLength() uint8 { return s.length }
+
+func TestAddressBytesLength_registeredNonEVMFamily(t *testing.T) {
+	t.Parallel()
+	// A non-EVM family resolves its own length through its chain-family
+	// adapter, not the old blanket 20-byte assumption that rejected the
+	// 32-byte Solana OnRamp.
+	ccvadapters.GetChainFamilyRegistry().RegisterChainFamily(chainsel.FamilySolana, stubChainFamily{length: 32})
+	l, err := AddressBytesLength(chainsel.SOLANA_DEVNET.Selector)
+	require.NoError(t, err)
+	assert.Equal(t, uint32(32), l)
+}
+
+func TestAddressBytesLength_unregisteredNonEVMFamily(t *testing.T) {
+	t.Parallel()
+	// Assumes no package linked into this test binary registers the sui
+	// family; an unregistered family errors instead of falling back to 20.
+	_, err := AddressBytesLength(chainsel.SUI_TESTNET.Selector)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no chain-family adapter registered")
+}
+
+func TestCanonicalSourceOnRampBytes_solanaRawPassthrough(t *testing.T) {
+	t.Parallel()
+	ccvadapters.GetChainFamilyRegistry().RegisterChainFamily(chainsel.FamilySolana, stubChainFamily{length: 32})
+	// 32-byte Solana pubkey as hex: the wire form Solana OnRamps write into
+	// messages is the raw key, so the canonical form passes it through.
+	pubkey := make([]byte, 32)
+	for i := range pubkey {
+		pubkey[i] = byte(i + 1)
+	}
+	wire, err := CanonicalSourceOnRampBytes(datastore.AddressRef{Address: "0x" + hex.EncodeToString(pubkey)}, chainsel.SOLANA_DEVNET.Selector)
+	require.NoError(t, err)
+	assert.Equal(t, pubkey, wire)
 }
