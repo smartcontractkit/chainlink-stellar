@@ -20,7 +20,7 @@ jobs:
   test-staging:
     name: Staging Tests (testnet, private env, ephemeral senders)
     # Private env: the 05:17 nightly only.
-    if: !contains(github.event.schedule, '17 8')
+    if: ${{ !contains(github.event.schedule, '17 8') }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     environment: staging
@@ -73,7 +73,7 @@ jobs:
     # needs + !cancelled(): serializes the jobs if both ever fire in one run
     # (shared Sepolia ETH treasury EOA).
     needs: test-staging
-    if: !cancelled() && !contains(github.event.schedule, '17 5')
+    if: ${{ !cancelled() && !contains(github.event.schedule, '17 5') }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     environment: staging
