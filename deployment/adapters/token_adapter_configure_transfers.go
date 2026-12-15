@@ -10,15 +10,14 @@ import (
 	"github.com/stellar/go-stellar-sdk/xdr"
 
 	chainsel "github.com/smartcontractkit/chain-selectors"
-	"github.com/stellar/go-stellar-sdk/strkey"
 	tokens "github.com/smartcontractkit/chainlink-ccip/deployment/tokens"
 	sequences "github.com/smartcontractkit/chainlink-ccip/deployment/utils/sequences"
-	ccvadapters "github.com/smartcontractkit/chainlink-ccip/deployment/v2_0_0/adapters"
 	cldf_chain "github.com/smartcontractkit/chainlink-deployments-framework/chain"
 	evmcontract "github.com/smartcontractkit/chainlink-deployments-framework/chain/evm/operations/contract"
 	"github.com/smartcontractkit/chainlink-deployments-framework/datastore"
 	cldf_ops "github.com/smartcontractkit/chainlink-deployments-framework/operations"
 	mcmstypes "github.com/smartcontractkit/mcms/types"
+	"github.com/stellar/go-stellar-sdk/strkey"
 
 	aphbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/advanced_pool_hooks"
 	rrbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/ramp_registry"
@@ -680,7 +679,7 @@ func remoteTokenWireBytes(remoteSel uint64, token []byte) ([]byte, error) {
 	if family, err := chainsel.GetSelectorFamily(remoteSel); err == nil && family == chainsel.FamilyStellar {
 		return stellarRemoteTokenStrkey(token)
 	}
-	native, err := remoteFamilyAddressBytesLength(remoteSel)
+	native, err := stellarccip.AddressBytesLength(remoteSel)
 	if err != nil {
 		return nil, fmt.Errorf("get chain family for remote chain %d: %w", remoteSel, err)
 	}
@@ -726,7 +725,7 @@ func remotePoolWireBytes(remoteSel uint64, pool []byte) ([]byte, error) {
 	if len(pool) == 0 {
 		return nil, fmt.Errorf("empty remote pool address")
 	}
-	native, err := remoteFamilyAddressBytesLength(remoteSel)
+	native, err := stellarccip.AddressBytesLength(remoteSel)
 	if err != nil {
 		return nil, fmt.Errorf("get chain family for remote chain %d: %w", remoteSel, err)
 	}
@@ -737,29 +736,6 @@ func remotePoolWireBytes(remoteSel uint64, pool []byte) ([]byte, error) {
 		return pool, nil
 	}
 	return nil, fmt.Errorf("remote pool address is %d bytes, want the family-native %d", len(pool), native)
-}
-
-// remoteFamilyAddressBytesLength resolves the remote family's native address
-// length from its own chain-family adapter (EVM 20, Solana 32, ...). The local
-// AddressBytesLength helper hard-codes 20 for every non-stellar family, which
-// rejects or truncates the 32-byte token addresses of non-EVM families.
-func remoteFamilyAddressBytesLength(remoteSel uint64) (uint32, error) {
-	family, err := chainsel.GetSelectorFamily(remoteSel)
-	if err != nil {
-		return 0, err
-	}
-	if family == chainsel.FamilyStellar {
-		return stellarccip.StellarAddressByteLen, nil
-	}
-	if fam, ok := ccvadapters.GetChainFamilyRegistry().GetChainFamily(family); ok {
-		return uint32(fam.GetAddressBytesLength()), nil
-	}
-	// EVM remotes must resolve even where the EVM family adapter package is not
-	// linked in (its registration lives in the ccip EVM adapters package init).
-	if family == chainsel.FamilyEVM {
-		return 20, nil
-	}
-	return 0, fmt.Errorf("no chain-family adapter registered for family %q; cannot resolve its native address length", family)
 }
 
 // resolveRemoteRateLimitBuckets resolves the per-remote TPRL buckets the

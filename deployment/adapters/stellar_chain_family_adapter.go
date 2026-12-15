@@ -40,10 +40,11 @@ type StellarChainFamilyAdapter struct {
 
 var _ ccvadapters.ChainFamily = (*StellarChainFamilyAdapter)(nil)
 
-// stellarFeeQuoterChainFamilySelector is bytes4(keccak256("CCIP ChainFamilySelector EVM")).
-// It is used as a stand-in for Stellar until a Stellar-specific selector is registered
-// in the EVM FeeQuoter contract (see ccv/chain/chain.go).
-var stellarFeeQuoterChainFamilySelector = [4]byte{0x28, 0x12, 0xd5, 0x2c}
+// StellarFamilySelector is bytes4(keccak256("CCIP ChainFamilySelector Stellar")).
+// Proper-case family name per the Canton precedent (chainlink-canton
+// CantonFamilySelector; acronyms are all-caps: EVM/SVM/SUI). Remote FeeQuoter
+// family allowlists (e.g. chainlink-ccip-solana) must register it in lockstep.
+var StellarFamilySelector = [4]byte{0xd0, 0xa8, 0xe8, 0x22}
 
 func toStellarAddressBytes(ref datastore.AddressRef) ([]byte, error) {
 	addr := strings.TrimPrefix(ref.Address, "0x")
@@ -118,7 +119,7 @@ func (a *StellarChainFamilyAdapter) GetFeeQuoterDestChainConfig() lanes.FeeQuote
 		MaxPerMsgGasLimit:           4_000_000,
 		DestGasOverhead:             350_000,
 		DestGasPerPayloadByteBase:   16,
-		ChainFamilySelector:         binary.BigEndian.Uint32(stellarFeeQuoterChainFamilySelector[:]),
+		ChainFamilySelector:         binary.BigEndian.Uint32(StellarFamilySelector[:]),
 		DefaultTokenFeeUSDCents:     50,
 		DefaultTokenDestGasOverhead: 50_000,
 		DefaultTxGasLimit:           200_000,
@@ -172,7 +173,7 @@ func (a *StellarChainFamilyAdapter) GetAddressBytesLength() uint8 {
 }
 
 func (a *StellarChainFamilyAdapter) GetChainFamilySelector() [4]byte {
-	return stellarFeeQuoterChainFamilySelector
+	return StellarFamilySelector
 }
 
 func (a *StellarChainFamilyAdapter) GetDefaultFeeQuoterDestChainConfig(
@@ -183,7 +184,7 @@ func (a *StellarChainFamilyAdapter) GetDefaultFeeQuoterDestChainConfig(
 	// The caller passes the destination's family selector; fall back to Stellar's own when
 	// it is unset so a zero-value call still produces a usable config.
 	if chainFamilySelector == ([4]byte{}) {
-		chainFamilySelector = stellarFeeQuoterChainFamilySelector
+		chainFamilySelector = StellarFamilySelector
 	}
 	return ccvadapters.FeeQuoterDestChainConfigOverrides{
 		IsEnabled:                   ptr(true),
