@@ -1,9 +1,11 @@
 package adapters
 
 import (
+	"bytes"
 	"context"
 	"math"
 	"math/big"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -758,4 +760,26 @@ func mustDecodeContractStrkey(t *testing.T, cid string) []byte {
 	raw, err := strkey.Decode(strkey.VersionByteContract, cid)
 	require.NoError(t, err)
 	return raw
+}
+
+func TestRemotePoolAddressBytes(t *testing.T) {
+	t.Parallel()
+	// Hex at the family-native lengths and stellar strkeys keep their paths.
+	hex20, err := remotePoolAddressBytes("0x" + strings.Repeat("ab", 20))
+	require.NoError(t, err)
+	require.Len(t, hex20, 20)
+
+	skIn, err := strkey.Encode(strkey.VersionByteContract, bytes.Repeat([]byte{0x11}, 32))
+	require.NoError(t, err)
+	sk, err := remotePoolAddressBytes(skIn)
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte{0x11}, 32), sk)
+
+	// A base58 pubkey (Solana) decodes to its raw 32 bytes.
+	solana, err := remotePoolAddressBytes("8sDRAkBJQhF6e5bKuFi3iweCcSoqoGwSFWd2p6yQw2by")
+	require.NoError(t, err)
+	require.Len(t, solana, 32)
+
+	_, err = remotePoolAddressBytes("not-an-address")
+	require.ErrorContains(t, err, "want 0x-hex, a stellar strkey, or a base58 pubkey")
 }

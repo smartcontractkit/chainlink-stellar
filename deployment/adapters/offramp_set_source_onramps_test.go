@@ -334,3 +334,19 @@ func onRampBytes(n int, v byte) []byte {
 	}
 	return out
 }
+
+func TestDecodeOffRampOnRampAddress(t *testing.T) {
+	t.Parallel()
+	// 0x-hex keeps its existing path.
+	raw, err := decodeOffRampOnRampAddress("0x" + strings.Repeat("ab", 32))
+	require.NoError(t, err)
+	require.Len(t, raw, 32)
+
+	// A base58 pubkey (Solana) decodes to its raw 32 bytes.
+	solana, err := decodeOffRampOnRampAddress("8sDRAkBJQhF6e5bKuFi3iweCcSoqoGwSFWd2p6yQw2by")
+	require.NoError(t, err)
+	require.Len(t, solana, 32)
+
+	_, err = decodeOffRampOnRampAddress("not-an-address")
+	require.ErrorContains(t, err, "want 0x-hex or base58")
+}
