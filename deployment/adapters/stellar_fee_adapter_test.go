@@ -53,7 +53,8 @@ func TestStellarFeeAdapter_GetDefaultTokenTransferFeeConfig_DestGasByFamily(t *t
 	evm := a.GetDefaultTokenTransferFeeConfig(0, chainsel.ETHEREUM_TESTNET_SEPOLIA.Selector)
 	require.Equal(t, uint32(200_000), evm.DestGasOverhead, "an EVM pool release needs more than 50000 gas")
 	solana := a.GetDefaultTokenTransferFeeConfig(0, chainsel.SOLANA_DEVNET.Selector)
-	require.Equal(t, uint32(50_000), solana.DestGasOverhead)
+	// The chain-agnostic SVM dest-gas calibration (EVM-side live value).
+	require.Equal(t, uint32(90_000), solana.DestGasOverhead)
 }
 
 func TestStellarFeeAdapter_GetDefaultDestChainConfig(t *testing.T) {
