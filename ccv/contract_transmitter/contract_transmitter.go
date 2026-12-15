@@ -208,8 +208,9 @@ func (ct *ContractTransmitter) ConvertAndWriteMessageToChain(ctx context.Context
 	err = ct.offrampClient.Execute(ctx, encodedMsg, ccvScVals, convertedCCVData, DefaultGasLimitOverride)
 
 	if err != nil {
-		terminal := errors.Is(err, deployment.ErrTransactionFailed) &&
-			ct.recordIncludedFailure(messageID) >= includedFailureLimit
+		mayHavePaid := errors.Is(err, deployment.ErrTransactionFailed) ||
+			errors.Is(err, deployment.ErrTransactionResultUnreadable)
+		terminal := mayHavePaid && ct.recordIncludedFailure(messageID) >= includedFailureLimit
 		ct.lggr.Error().
 			Err(err).
 			Str("messageID", messageID.String()).
@@ -226,8 +227,8 @@ func (ct *ContractTransmitter) ConvertAndWriteMessageToChain(ctx context.Context
 	return nil
 }
 
-// recordIncludedFailure counts an included-and-failed attempt and returns the
-// running count for the message.
+// recordIncludedFailure counts an attempt that failed, or whose result is
+// unreadable, after submission and returns the running count for the message.
 func (ct *ContractTransmitter) recordIncludedFailure(messageID protocol.Bytes32) int {
 	ct.mu.Lock()
 	defer ct.mu.Unlock()

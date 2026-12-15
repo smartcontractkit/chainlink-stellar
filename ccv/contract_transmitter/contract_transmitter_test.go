@@ -197,34 +197,39 @@ func TestConvertAndWriteMessageToChain(t *testing.T) {
 		assert.Contains(t, err.Error(), "failed to call execute")
 	})
 
-	t.Run("included-and-failed execution retries, then turns terminal", func(t *testing.T) {
-		mockInvoker := mocks.NewMockInvoker(t)
-		mockInvoker.On("InvokeContract", mock.Anything, mock.AnythingOfType("string"), mock.AnythingOfType("string"), mock.Anything).
-			Return((*xdr.ScVal)(nil), deployment.ErrTransactionFailed).
-			Times(3)
+	for name, paidErr := range map[string]error{
+		"included-and-failed execution":    deployment.ErrTransactionFailed,
+		"execution with unreadable result": deployment.ErrTransactionResultUnreadable,
+	} {
+		t.Run(name+" retries, then turns terminal", func(t *testing.T) {
+			mockInvoker := mocks.NewMockInvoker(t)
+			mockInvoker.On("InvokeContract", mock.Anything, mock.AnythingOfType("string"), mock.AnythingOfType("string"), mock.Anything).
+				Return((*xdr.ScVal)(nil), paidErr).
+				Times(3)
 
-		ct, err := NewContractTransmitterWithClient(mockInvoker, offRampID, "statechanged", "RMNREMOTE", lggr)
-		require.NoError(t, err)
+			ct, err := NewContractTransmitterWithClient(mockInvoker, offRampID, "statechanged", "RMNREMOTE", lggr)
+			require.NoError(t, err)
 
-		report := protocol.AbstractAggregatedReport{
-			CCVS:    []protocol.UnknownAddress{ccv1},
-			CCVData: [][]byte{{0x01}},
-			Message: mustCreateMessage(t, 1, 2, 105, 300000),
-		}
+			report := protocol.AbstractAggregatedReport{
+				CCVS:    []protocol.UnknownAddress{ccv1},
+				CCVData: [][]byte{{0x01}},
+				Message: mustCreateMessage(t, 1, 2, 105, 300000),
+			}
 
-		// A transient failure must reach the executor as a retryable error.
-		for range includedFailureLimit - 1 {
+			// A transient failure must reach the executor as a retryable error.
+			for range includedFailureLimit - 1 {
+				err = ct.ConvertAndWriteMessageToChain(context.Background(), report)
+				require.Error(t, err)
+				assert.ErrorIs(t, err, paidErr)
+				assert.NotErrorIs(t, err, executor.ErrMessageRejectedByTransmitter)
+			}
+
 			err = ct.ConvertAndWriteMessageToChain(context.Background(), report)
 			require.Error(t, err)
-			assert.ErrorIs(t, err, deployment.ErrTransactionFailed)
-			assert.NotErrorIs(t, err, executor.ErrMessageRejectedByTransmitter)
-		}
-
-		err = ct.ConvertAndWriteMessageToChain(context.Background(), report)
-		require.Error(t, err)
-		assert.ErrorIs(t, err, executor.ErrMessageRejectedByTransmitter)
-		assert.ErrorIs(t, err, deployment.ErrTransactionFailed)
-	})
+			assert.ErrorIs(t, err, executor.ErrMessageRejectedByTransmitter)
+			assert.ErrorIs(t, err, paidErr)
+		})
+	}
 
 	t.Run("a success resets the included-failure count", func(t *testing.T) {
 		mockInvoker := mocks.NewMockInvoker(t)

@@ -1007,7 +1007,10 @@ func (d *Deployer) waitForTransaction(ctx context.Context, hash string, deadline
 			})
 			if err != nil {
 				if isNonRetryableTransactionQueryError(err) {
-					return nil, &transactionConfirmationError{hash: hash, err: err}
+					return nil, &transactionConfirmationError{
+						hash: hash,
+						err:  fmt.Errorf("%w: %w", ErrTransactionResultUnreadable, err),
+					}
 				}
 				lastPollErr = err
 				lastPollNotFound = false
@@ -1104,6 +1107,10 @@ func (e *transactionConfirmationError) Unwrap() error {
 // ErrTransactionFailed marks a transaction the network included but whose
 // execution failed. Retrying it only pays another fee for the same failure.
 var ErrTransactionFailed = errors.New("transaction failed")
+
+// ErrTransactionResultUnreadable marks an accepted transaction whose result the
+// RPC can never return. It may have paid a fee, so callers bounding spend count it.
+var ErrTransactionResultUnreadable = errors.New("transaction result unreadable")
 
 // resourceLimitExceededError marks a transaction included but rejected at
 // execution for exceeding its declared (simulation-derived) resource budget.
