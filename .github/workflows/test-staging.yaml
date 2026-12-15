@@ -142,11 +142,16 @@ jobs:
         ((github.event_name != 'workflow_dispatch' || inputs.which_env != 'private') &&
          (github.event_name != 'schedule' || !contains(github.event.schedule, '17 5'))))
     # Latency-bound (Sepolia finality waits), not CPU-bound. FTF is off (see
-    # below) so the EVM→Stellar leg waits two Sepolia epochs (~13m) per batch
-    # and the suite needs ~35m; 50m leaves the 40m package timeout room for
-    # build + t.Cleanup sweeps.
+    # below), so EACH of the three EVM→Stellar execution tests (Message,
+    # Sequential, TokenTransfer) waits two Sepolia epochs (~13-15m) before the
+    # verifiers sign — ~45m of pure waiting, plus the first-run TTL warm-up,
+    # the S→E suite, and build/sweep overhead → the suite needs ~60m. Waits
+    # are capped to the remaining package deadline (config_test.go
+    # capToDeadline), so the package timeout must cover the SUM of all waits;
+    # 90m job leaves the 75m go-test timeout room for build + t.Cleanup
+    # sweeps.
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 90
     environment: staging
     steps:
       - name: Checkout
@@ -161,13 +166,15 @@ jobs:
       - name: Run staging tests (shared env, both directions)
         env:
           STAGING_EPHEMERAL: "true"
-          # FTF OFF for now: the shared env's admission is unverified — no
-          # enable_remote_chain run is recorded for the stellar receiver, and
-          # the Dec-10 lane re-run may have reset the Sepolia CV safe-head
-          # setting (known lane-changeset regression). Requesting 65536 early
-          # fails E→S sends at quote (InvalidRequestedFinality). Once
-          # verified, set 65536 and drop the timeouts back to 40m/30m
-          # (FTF makes the suite ~12-15m).
+          # FTF OFF: the shared env's receivers were never configured for
+          # faster-than-finality (allowed_finality_config), so EVM→Stellar
+          # messages pay full Sepolia finality — two epochs (~13-15m) per
+          # execution wait. Requesting 65536 would fail at quote
+          # (InvalidRequestedFinality). Configuring the env for FTF
+          # (README "Fast transfer finality" checklist: receiver
+          # enable_remote_chain, pool set_allowed_finality_config, Sepolia
+          # CV/executor configs) brings the suite back to ~12-15m and the
+          # timeouts back to 40m job / 30m go-test.
           STAGING_EVM_FINALITY: "0"
           # Shared env Router deployed 2026-12-02+ from current code — the
           # 3-arg ccip_send ABI by construction.
@@ -204,7 +211,7 @@ jobs:
           STAGING_EVM_OFFRAMP: "0x386577d8350D5814198974d16c3C756a638fBd62"
           STAGING_EVM_TOKEN: "0x4D06eE412e18390B7bc5667570b614D37449d708"
           STAGING_EVM_TOKEN_POOL: "0x0f3Aa69E3514c1fBeb0Ac3856b65C867968e358D"
-        run: cd tests && go test -v -count=1 -timeout 40m ./staging/... -run 'TestStagingStellarToEVM|TestStagingEVMToStellar'
+        run: cd tests && go test -v -count=1 -timeout 75m ./staging/... -run 'TestStagingStellarToEVM|TestStagingEVMToStellar'
 
       # Same no-teardown posture as the private job. NOTE: this is the SHARED
       # env — other teams' traffic can hit the same MockReceiverV2 and lane,
