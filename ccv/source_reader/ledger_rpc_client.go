@@ -91,6 +91,10 @@ func (c *metadataSkippingRPCClient) GetLedgers(
 	// Enforce the requested limit while decoding too: a hostile endpoint could
 	// otherwise turn millions of tiny objects within the byte cap into a much
 	// larger []LedgerInfo allocation.
+	if req.Format == protocolrpc.FormatJSON {
+		return protocolrpc.GetLedgersResponse{}, fmt.Errorf("JSON header format is not supported by the metadata-skipping RPC client")
+	}
+
 	maxLedgers := defaultLedgerPageLimit
 	if req.Pagination != nil && req.Pagination.Limit > 0 {
 		if req.Pagination.Limit > maxLedgerPageLimit {
