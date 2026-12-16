@@ -28,6 +28,16 @@ func TestAddressBytesLength_unknownSelector(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestAddressBytesLength_evmFallback(t *testing.T) {
+	t.Parallel()
+	// EVM resolves to 20 without its family adapter package linked in.
+	// The registry-routed non-EVM paths are covered below via registerStub
+	// (registered Solana / unregistered Sui / aptos length mismatch).
+	l, err := AddressBytesLength(chainsel.ETHEREUM_TESTNET_SEPOLIA.Selector)
+	require.NoError(t, err)
+	assert.Equal(t, uint32(20), l)
+}
+
 func TestAddressBytesHex_wrongLengthForStellar(t *testing.T) {
 	t.Parallel()
 	ref := datastore.AddressRef{Address: "0x00"}

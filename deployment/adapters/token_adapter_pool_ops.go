@@ -9,6 +9,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/mr-tron/base58"
 	"github.com/stellar/go-stellar-sdk/xdr"
 
 	"github.com/smartcontractkit/chainlink-ccip/deployment/deploy"
@@ -707,8 +708,8 @@ func matchingRemotePoolEntries(stored [][]byte, want []byte) [][]byte {
 }
 
 // remotePoolAddressBytes decodes a remote pool address in the remote family's
-// recorded form: 0x-hex at the family's native length (EVM 20, stellar 32) or
-// a stellar strkey.
+// recorded form: 0x-hex at the family's native length (EVM 20, stellar 32),
+// a stellar strkey, or a base58 pubkey (Solana).
 func remotePoolAddressBytes(addr string) ([]byte, error) {
 	if strings.HasPrefix(addr, "0x") {
 		raw, err := hexutil.Decode(addr)
@@ -720,9 +721,11 @@ func remotePoolAddressBytes(addr string) ([]byte, error) {
 		}
 		return raw, nil
 	}
-	raw, err := decodeTokenStrkey(addr)
-	if err != nil {
-		return nil, fmt.Errorf("remote pool address %q: %w", addr, err)
+	if raw, err := decodeTokenStrkey(addr); err == nil {
+		return raw, nil
 	}
-	return raw, nil
+	if raw, err := base58.Decode(addr); err == nil && len(raw) == 32 {
+		return raw, nil
+	}
+	return nil, fmt.Errorf("remote pool address %q: want 0x-hex, a stellar strkey, or a base58 pubkey", addr)
 }
