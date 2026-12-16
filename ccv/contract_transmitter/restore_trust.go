@@ -25,7 +25,8 @@ const MaxUntrustedRestoreFee int64 = 0
 
 // sourceChainTrustTTL bounds how long a lane's Router/CCV resolver/verifier set
 // is reused before it is re-read, so lane and resolver reconfiguration are picked up.
-const sourceChainTrustTTL = 5 * time.Minute
+// 24 hours maps to the minimum expected on-chain ledger-entry TTL.
+const sourceChainTrustTTL = 24 * time.Hour
 
 // Option configures optional ContractTransmitter behaviour.
 type Option func(*ContractTransmitter) error
