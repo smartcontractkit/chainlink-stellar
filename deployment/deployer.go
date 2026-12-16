@@ -8,9 +8,11 @@ import (
 	"math"
 	"math/big"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/creachadair/jrpc2"
 	cldfstellar "github.com/smartcontractkit/chainlink-deployments-framework/chain/stellar"
 	cldflogger "github.com/smartcontractkit/chainlink-deployments-framework/pkg/logger"
 	"github.com/smartcontractkit/chainlink-stellar/bindings"
@@ -41,8 +43,19 @@ const (
 
 	// minFeeBuffer is the minimum extra stroops added on top of MinResourceFee,
 	// used as a floor when the percentage bump (feeBumpFactor) would yield less.
-	minFeeBuffer = int64(10_000)
+	minFeeBuffer               = int64(10_000)
+	defaultMaxDiagnosticEvents = 3
 )
+
+// limitDiagnosticEvents keeps only the most recent events for error messages.
+// Diagnostic events can contain contract logs, so rendering an unbounded list
+// can make an otherwise useful error too large to log or transport.
+func limitDiagnosticEvents(events []string) []string {
+	if len(events) > defaultMaxDiagnosticEvents {
+		return events[len(events)-defaultMaxDiagnosticEvents:]
+	}
+	return events
+}
 
 // stellarRPCClient abstracts the Soroban RPC methods used by Deployer,
 // allowing tests to inject a mock without hitting a real network.
@@ -561,7 +574,7 @@ func (d *Deployer) SimulateContract(ctx context.Context, contractID string, func
 	}
 
 	if simResult.Error != "" {
-		return nil, fmt.Errorf("simulation error: %s (events: %v)", simResult.Error, simResult.EventsXDR)
+		return nil, fmt.Errorf("simulation error: %s (events: %v)", simResult.Error, limitDiagnosticEvents(simResult.EventsXDR))
 	}
 
 	// If the simulation indicates expired persistent ledger entries, restore
@@ -610,7 +623,7 @@ func (d *Deployer) SimulateContract(ctx context.Context, contractID string, func
 		}
 
 		if simResult.Error != "" {
-			return nil, fmt.Errorf("simulation error after restore: %s (events: %v)", simResult.Error, simResult.EventsXDR)
+			return nil, fmt.Errorf("simulation error after restore: %s (events: %v)", simResult.Error, limitDiagnosticEvents(simResult.EventsXDR))
 		}
 		if simResult.RestorePreamble != nil {
 			return nil, fmt.Errorf("simulation after restore still requires another restore: unexpected second RestorePreamble")
@@ -719,12 +732,23 @@ const submitMaxAttempts = 3
 // recoverable drift (see the typed errors below) from a fresh simulation.
 // submitMaxAttempts bounds the retry rounds. Returns the confirmed meta with
 // the submitted transaction's hash.
-func (d *Deployer) buildAndSubmitTransaction(ctx context.Context, sourceAccount *txnbuild.SimpleAccount, op txnbuild.Operation) (*xdr.TransactionMeta, string, error) {
+func (d *Deployer) buildAndSubmitTransaction(ctx context.Context, sourceAccount *txnbuild.SimpleAccount, op txnbuild.Operation) (_ *xdr.TransactionMeta, _ string, retErr error) {
 	prevBudgetExceeded := false
+	// A later free failure must not hide an earlier paid one from the
+	// caller's per-message failure count, whichever exit returns it.
+	var paidFailure error
+	defer func() {
+		if retErr != nil && paidFailure != nil && !errors.Is(retErr, ErrTransactionFailed) {
+			retErr = errors.Join(paidFailure, retErr)
+		}
+	}()
 	for attempt := 1; ; attempt++ {
 		meta, txHash, err := d.buildSimulateAndSubmitOnce(ctx, sourceAccount, op, attempt, prevBudgetExceeded)
 		if err == nil {
 			return meta, txHash, nil
+		}
+		if paidFailure == nil && errors.Is(err, ErrTransactionFailed) {
+			paidFailure = err
 		}
 		var rle *resourceLimitExceededError
 		var ifr *insufficientFeeRejectedError
@@ -799,7 +823,7 @@ func (d *Deployer) buildSimulateAndSubmitOnce(ctx context.Context, sourceAccount
 	}
 
 	if simResult.Error != "" {
-		return nil, "", fmt.Errorf("simulation error: %s (events: %v)", simResult.Error, simResult.EventsXDR)
+		return nil, "", fmt.Errorf("simulation error: %s (events: %v)", simResult.Error, limitDiagnosticEvents(simResult.EventsXDR))
 	}
 
 	// If the simulation indicates expired persistent ledger entries, restore
@@ -844,7 +868,7 @@ func (d *Deployer) buildSimulateAndSubmitOnce(ctx context.Context, sourceAccount
 		}
 
 		if simResult.Error != "" {
-			return nil, "", fmt.Errorf("simulation error after restore: %s (events: %v)", simResult.Error, simResult.EventsXDR)
+			return nil, "", fmt.Errorf("simulation error after restore: %s (events: %v)", simResult.Error, limitDiagnosticEvents(simResult.EventsXDR))
 		}
 		if simResult.RestorePreamble != nil {
 			// The RPC should capture all archived entries in one
@@ -916,7 +940,7 @@ func (d *Deployer) signSubmitAndWait(ctx context.Context, tx *txnbuild.Transacti
 					diagnostics: submitResult.DiagnosticEventsXDR,
 				}
 			}
-			return nil, "", fmt.Errorf("%stransaction rejected: %v (diagnostics: %v)", label, submitResult.ErrorResultXDR, submitResult.DiagnosticEventsXDR)
+			return nil, "", fmt.Errorf("%stransaction rejected: %v (diagnostics: %v)", label, submitResult.ErrorResultXDR, limitDiagnosticEvents(submitResult.DiagnosticEventsXDR))
 		}
 		return nil, "", fmt.Errorf("%stransaction rejected with status ERROR", label)
 	default:
@@ -951,23 +975,52 @@ func (d *Deployer) waitForTransaction(ctx context.Context, hash string, deadline
 		return nil, fmt.Errorf("transaction deadline already elapsed (hash: %s)", hash)
 	}
 	timeoutCh := time.After(remaining)
+	var lastPollErr error
+	var lastPollNotFound bool
 
 	for {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-timeoutCh:
-			return nil, &transactionTimedOutError{hash: hash}
+			if lastPollNotFound {
+				return nil, &transactionTimedOutError{hash: hash}
+			}
+			if lastPollErr != nil {
+				// A failed final poll cannot prove that the transaction was not
+				// included. Do not let buildAndSubmitTransaction resubmit it.
+				return nil, &transactionConfirmationError{
+					hash: hash,
+					err:  fmt.Errorf("last confirmation poll failed: %w", lastPollErr),
+				}
+			}
+			return nil, &transactionConfirmationError{
+				hash: hash,
+				err:  errors.New("no transaction status was observed before the deadline"),
+			}
 		case <-ticker.C:
 			result, err := d.rpcClient.GetTransaction(ctx, protocolrpc.GetTransactionRequest{
 				Hash: hash,
+				// explicitly avoid JSON conversion to get avoid errors related to client failure
+				// if response > 32mb
+				Format: protocolrpc.FormatBase64,
 			})
 			if err != nil {
+				if isNonRetryableTransactionQueryError(err) {
+					return nil, &transactionConfirmationError{
+						hash: hash,
+						err:  fmt.Errorf("%w: %w", ErrTransactionResultUnreadable, err),
+					}
+				}
+				lastPollErr = err
+				lastPollNotFound = false
 				continue // transient RPC error, retry
 			}
+			lastPollErr = nil
+			lastPollNotFound = result.Status == protocolrpc.TransactionStatusNotFound
 
 			switch result.Status {
-			case "SUCCESS":
+			case protocolrpc.TransactionStatusSuccess:
 				if result.ResultMetaXDR == "" {
 					return nil, fmt.Errorf("no result meta XDR")
 				}
@@ -976,22 +1029,92 @@ func (d *Deployer) waitForTransaction(ctx context.Context, hash string, deadline
 					return nil, fmt.Errorf("failed to decode result meta: %w", err)
 				}
 				return &meta, nil
-			case "FAILED":
+			case protocolrpc.TransactionStatusFailed:
 				if isInvokeHostFunctionResourceLimitExceeded(result.ResultXDR) {
 					return nil, &resourceLimitExceededError{hash: hash, resultXDR: result.ResultXDR, diagnostics: result.DiagnosticEventsXDR}
 				}
-				return nil, fmt.Errorf("transaction failed (hash: %s, resultXDR: %q, diagnostics: %v)",
-					hash, result.ResultXDR, result.DiagnosticEventsXDR)
-			case "NOT_FOUND":
+				return nil, fmt.Errorf("%w (hash: %s, resultXDR: %q, diagnostics: %v)",
+					ErrTransactionFailed, hash, result.ResultXDR, limitDiagnosticEvents(result.DiagnosticEventsXDR))
+			case protocolrpc.TransactionStatusNotFound:
 				continue // still pending
+			default:
+				return nil, &transactionConfirmationError{
+					hash: hash,
+					err:  fmt.Errorf("unexpected transaction status %q", result.Status),
+				}
 			}
 		}
 	}
 }
 
+// isNonRetryableTransactionQueryError reports whether retrying the same hash
+// query cannot reasonably fix the failure. In particular, a transaction may be
+// included successfully even when its metadata is too large for the RPC node
+// or an intermediate proxy to return.
+func isNonRetryableTransactionQueryError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	var rpcErr *jrpc2.Error
+	if errors.As(err, &rpcErr) {
+		switch rpcErr.Code {
+		case jrpc2.ParseError, jrpc2.InvalidRequest, jrpc2.MethodNotFound, jrpc2.InvalidParams:
+			return true
+		}
+	}
+
+	message := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"xdr_to_json() failed",
+		"length limit exceeded",
+		"depth limit exceeded",
+		"json output exceeds",
+		"maximum response size",
+		"response size limit",
+		"response body too large",
+		"response too large",
+		"payload too large",
+		"request entity too large",
+		"status 413",
+	} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return strings.Contains(message, "response") &&
+		strings.Contains(message, "size") &&
+		strings.Contains(message, "exceeds")
+}
+
+// transactionConfirmationError marks an accepted transaction whose ledger
+// status could not be determined. It is deliberately not one of the retryable
+// errors in buildAndSubmitTransaction: the original transaction may have
+// succeeded, so submitting another operation could execute it twice.
+type transactionConfirmationError struct {
+	hash string
+	err  error
+}
+
+func (e *transactionConfirmationError) Error() string {
+	return fmt.Sprintf("transaction confirmation unavailable (hash: %s): %v", e.hash, e.err)
+}
+
+func (e *transactionConfirmationError) Unwrap() error {
+	return e.err
+}
+
+// ErrTransactionFailed marks a transaction the network included but whose
+// execution failed. Retrying it only pays another fee for the same failure.
+var ErrTransactionFailed = errors.New("transaction failed")
+
+// ErrTransactionResultUnreadable marks an accepted transaction whose result the
+// RPC can never return. It may have paid a fee, so callers bounding spend count it.
+var ErrTransactionResultUnreadable = errors.New("transaction result unreadable")
+
 // resourceLimitExceededError marks a transaction included but rejected at
 // execution for exceeding its declared (simulation-derived) resource budget.
-// This is simulation/execution drift, not a deterministic failure — retried.
+// Retried here from a fresh simulation; if it survives, it is terminal.
 type resourceLimitExceededError struct {
 	hash        string
 	resultXDR   string
@@ -1000,8 +1123,12 @@ type resourceLimitExceededError struct {
 
 func (e *resourceLimitExceededError) Error() string {
 	return fmt.Sprintf("transaction failed (hash: %s, resultXDR: %q, diagnostics: %v)",
-		e.hash, e.resultXDR, e.diagnostics)
+		e.hash, e.resultXDR, limitDiagnosticEvents(e.diagnostics))
 }
+
+// Unwrap exposes the shared cause so callers can match ErrTransactionFailed
+// without knowing the resource-limit shape.
+func (e *resourceLimitExceededError) Unwrap() error { return ErrTransactionFailed }
 
 // insufficientFeeRejectedError marks a transaction rejected at inclusion with
 // txInsufficientFee: the ledger shifted between our simulation and inclusion
@@ -1026,7 +1153,7 @@ type badSeqRejectedError struct {
 }
 
 func (e *badSeqRejectedError) Error() string {
-	return fmt.Sprintf("%stransaction rejected (txBadSeq): %v (diagnostics: %v)", e.label, e.resultXDR, e.diagnostics)
+	return fmt.Sprintf("%stransaction rejected (txBadSeq): %v (diagnostics: %v)", e.label, e.resultXDR, limitDiagnosticEvents(e.diagnostics))
 }
 
 // serverOverloadedError marks a transaction the node refused outright with
@@ -1624,7 +1751,7 @@ func (d *Deployer) SubmitClassicOperation(ctx context.Context, op txnbuild.Opera
 		return fmt.Errorf("transaction submission failed: server overloaded, try again later")
 	case "ERROR":
 		if submitResult.ErrorResultXDR != "" {
-			return fmt.Errorf("transaction rejected: %v (diagnostics: %v)", submitResult.ErrorResultXDR, submitResult.DiagnosticEventsXDR)
+			return fmt.Errorf("transaction rejected: %v (diagnostics: %v)", submitResult.ErrorResultXDR, limitDiagnosticEvents(submitResult.DiagnosticEventsXDR))
 		}
 		return fmt.Errorf("transaction rejected with status ERROR")
 	default:

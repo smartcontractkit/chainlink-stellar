@@ -62,7 +62,7 @@ before sending. To enable the EVM chain, the receiver's owner runs:
 ```sh
 stellar contract invoke --id <receiver> --source-account <owner> --network testnet -- \
   enable_remote_chain --caller <owner> --dest_chain_selector 16015286601757825753 \
-  --extra_args 01 --allowed_finality_config 0
+  --extra_args 01 --allowed_finality_config 65537
 ```
 
 ### Token transfers
@@ -157,9 +157,11 @@ fails in a way that is hard to trace back to its cause.
    must be in the token's `get_minters`. On EVM, it needs `MINTER_ROLE` and
    `BURNER_ROLE`. Both are true for `stgBnM`; check them on any new pair.
 
-EVM → Stellar transfers take about 15 minutes. The verifiers wait for Sepolia
-finality (two epochs, about 13 minutes) before signing, and the default
-`STAGING_STELLAR_EXEC_TIMEOUT` of 30m allows for that. Stellar → EVM is faster.
+EVM → Stellar transfers take about 15 minutes at full Sepolia finality, or
+about 1-2 minutes when the env admits safe-head requests and the job sets
+`STAGING_EVM_FINALITY=65536` (both staging envs do; the receiver recipe above
+uses 65537 = 0x00010001, which admits both request modes). Stellar → EVM is
+always faster.
 
 ## Run
 
@@ -175,11 +177,17 @@ Each send costs real testnet fees, so run a single test with `-run` when iterati
 
 ## CI (ephemeral senders)
 
-`.github/workflows/test-staging.yaml` runs this suite against the shared testnet
-lane on `workflow_dispatch` (works from a PR branch) and nightly on `main` as an
-environment-drift canary. It never runs per-PR: real fees, a shared deployed
-environment (exact receiver-balance assertions, a global OnRamp message
-counter), and ~15-45 min runtimes.
+`.github/workflows/test-staging.yaml` runs this suite **nightly** on `main` as
+an environment-drift canary, against **both** staging environments 3 hours
+apart: the private `staging_testnet_stellar` lane at 05:17 and the shared
+`staging_testnet` lane at 08:17 (same chains, different deployments). The two
+jobs share the Sepolia ETH treasury key and therefore never run concurrently.
+The workflow never runs per-PR or on demand: real fees, shared deployed
+environments (exact receiver-balance assertions, a global OnRamp message
+counter — on the shared env other teams' traffic can hit the same
+receiver/lane, so an occasional red nightly there is noise to re-run, not a
+regression by itself), and runtimes of ~12-15 min on both envs (FTF admitted
+on each: receiver, pools, and Sepolia CV/Executor configs).
 
 CI uses **ephemeral senders** (`STAGING_EPHEMERAL=true`): every test generates a
 fresh, zero-privilege sender key instead of using a long-lived funded secret.
@@ -255,7 +263,7 @@ message fails execution (error 315). The env owner must configure:
 4. **Stellar token pool** (for token transfers): `set_allowed_finality_config`
    (owner-only) admitting the request.
 
-CI sets `STAGING_EVM_FINALITY=65536` (see the workflow). Note the
+CI sets `STAGING_EVM_FINALITY=65536` on both envs (see the workflow). Note the
 `onramp_2_0_*` event topics the watchers scan: the deployed OnRamp/OffRamp
 must be the current 2.0 builds (a 1.7-era OnRamp emits `onramp_1_7_*` topics
 and the watchers will not see its events).

@@ -12,6 +12,7 @@ import (
 	chainsel "github.com/smartcontractkit/chain-selectors"
 	"github.com/smartcontractkit/chainlink-ccip/deployment/finality"
 	seq_core "github.com/smartcontractkit/chainlink-ccip/deployment/utils/sequences"
+	ccvadapters "github.com/smartcontractkit/chainlink-ccip/deployment/v2_0_0/adapters"
 	"github.com/smartcontractkit/chainlink-ccip/deployment/v2_0_0/offchain"
 	"github.com/smartcontractkit/chainlink-deployments-framework/datastore"
 	cldf_ops "github.com/smartcontractkit/chainlink-deployments-framework/operations"
@@ -54,14 +55,11 @@ func execStellarCCIPOp[IN, OUT any](
 	return rep.Output, nil
 }
 
-// cvGasForVerificationForRemote returns the per-CCV dest verification gas for
-// a remote chain, mirroring the chain-family adapter default the lane
-// changeset coalesces to for that remote family: EVM 75_000 (chains/evm
-// deployment/v2_0_0/adapters/chain_family.go
-// GetDefaultCommitteeVerifierRemoteChainConfig), stellar 60_000 (deployment/
-// adapters/stellar_chain_family_adapter.go). The full deploy is the only
-// writer of stellar CV remote configs, so the remote's scale must be honored
-// here — a stellar-scale value for an EVM remote under-budgets the on-wire
+// CvGasForVerificationForRemote returns the per-CCV dest verification gas for
+// a remote chain in that family's own scale: EVM 75_000, stellar 60_000, and
+// the registered family adapter's GetDefaultCommitteeVerifierRemoteChainConfig
+// otherwise (e.g. Solana 300_000 CU). The full deploy is the only writer of
+// stellar CV remote configs; a wrong-scale value under-budgets the on-wire
 // execution_gas_limit (see the remoteChainConfigs loop above).
 func CvGasForVerificationForRemote(remoteSelector uint64) (uint32, error) {
 	family, err := chainsel.GetSelectorFamily(remoteSelector)
@@ -74,7 +72,11 @@ func CvGasForVerificationForRemote(remoteSelector uint64) (uint32, error) {
 	case chainsel.FamilyStellar:
 		return 60_000, nil
 	default:
-		return 0, fmt.Errorf("no committee-verifier gas-for-verification default for chain family %q", family)
+		fam, ok := ccvadapters.GetChainFamilyRegistry().GetChainFamily(family)
+		if !ok {
+			return 0, fmt.Errorf("no chain-family adapter registered for family %q; cannot resolve its gas-for-verification default", family)
+		}
+		return fam.GetDefaultCommitteeVerifierRemoteChainConfig().GasForVerification, nil
 	}
 }
 

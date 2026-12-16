@@ -205,7 +205,7 @@ func newMultiNode(cfg *config.TOMLConfig, lggr logger.Logger) (*multinode.MultiN
 
 	primaries := make([]multinode.Node[multinode.StringID, *MultiNodeClient], 0, len(cfg.Nodes))
 	for i, node := range cfg.Nodes {
-		rpc := NewMultiNodeClient(node.URL.String(), &cfg.MultiNode, cfg.RequestTimeout.Duration(), lggr, rpcMetrics)
+		rpc := NewMultiNodeClient(node.URL.URL().String(), &cfg.MultiNode, cfg.RequestTimeout.Duration(), lggr, rpcMetrics)
 		var order int32
 		if node.Order != nil {
 			order = *node.Order

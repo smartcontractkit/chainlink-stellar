@@ -174,3 +174,40 @@ URL = "https://example.invalid"
 	require.NotEmpty(t, cfg.TxManager.SimulationRetryableHints)
 	require.Contains(t, cfg.TxManager.SimulationRetryableHints, "timeout")
 }
+
+func TestNodeURL_IsNotExposed(t *testing.T) {
+	t.Parallel()
+
+	secrets := []string{"SECRETPW", "SECRETKEY", "SECRETQUERY"}
+
+	// A well-formed credentialed URL must stay usable for dialing but not leak when
+	// the config is serialised (status APIs) or printed.
+	raw := `
+ChainID = "` + chain_selectors.STELLAR_TESTNET.ChainID + `"
+[[Nodes]]
+Name = "primary"
+URL = "https://user:SECRETPW@node.example.com/v2/SECRETKEY?apikey=SECRETQUERY"
+`
+	cfg, err := NewDecodedTOMLConfig(raw)
+	require.NoError(t, err)
+	require.Equal(t, "https://user:SECRETPW@node.example.com/v2/SECRETKEY?apikey=SECRETQUERY", cfg.Nodes[0].URL.URL().String())
+
+	out, err := cfg.TOMLString()
+	require.NoError(t, err)
+	for _, s := range secrets {
+		require.NotContains(t, out, s)
+		require.NotContains(t, cfg.Nodes[0].URL.String(), s)
+	}
+
+	// A malformed credentialed URL must not be echoed back in the decode error.
+	_, err = NewDecodedTOMLConfig(`
+ChainID = "` + chain_selectors.STELLAR_TESTNET.ChainID + `"
+[[Nodes]]
+Name = "primary"
+URL = "https://user:SECRETPW@node.example.com:badport/v2/SECRETKEY?apikey=SECRETQUERY"
+`)
+	require.Error(t, err)
+	for _, s := range secrets {
+		require.NotContains(t, err.Error(), s)
+	}
+}

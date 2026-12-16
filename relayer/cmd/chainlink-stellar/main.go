@@ -68,7 +68,7 @@ func (p *pluginRelayer) NewRelayer(
 		if n == nil || n.URL == nil {
 			continue
 		}
-		rawNodes = append(rawNodes, map[string]string{"URL": n.URL.String()})
+		rawNodes = append(rawNodes, map[string]string{"URL": n.URL.URL().String()})
 	}
 	emitter := loop.NewPluginRelayerConfigEmitter(
 		p.Logger,
