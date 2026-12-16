@@ -149,14 +149,14 @@ func TestReceiverTypes(t *testing.T) {
 		}
 	})
 
-	t.Run("contract without receiver interface with gas delivers token-only", func(t *testing.T) {
+	t.Run("wasm contract without receiver interface with gas fails", func(t *testing.T) {
 		before := walletBalance()
 		state := run("non-receiver contract", 8, []byte(lane.TokenID), []byte(walletAddr), nil, 200_000)
-		if state != offrampbindings.MessageExecutionStateSuccess {
-			t.Fatalf("state = %d, want Success: a no-data transfer to a contract with no receiver interface is token-only", state)
+		if state != offrampbindings.MessageExecutionStateFailure {
+			t.Fatalf("state = %d, want Failure: a Wasm receiver must return a valid config", state)
 		}
-		if got := new(big.Int).Sub(walletBalance(), before); got.Cmp(big.NewInt(releaseAmount)) != 0 {
-			t.Fatalf("wallet balance delta = %s, want %d: the tokens must be delivered", got, releaseAmount)
+		if got := new(big.Int).Sub(walletBalance(), before); got.Sign() != 0 {
+			t.Fatalf("wallet balance moved by %s: nothing may be delivered on failure", got)
 		}
 	})
 
