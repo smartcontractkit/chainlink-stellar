@@ -43,6 +43,7 @@ func TestCommitteeVerifier(t *testing.T) {
 	t.Logf("CommitteeVerifier deployed at: %v", contractID)
 
 	client := ccvsbindings.NewCommitteeVerifierClient(deployer, contractID)
+	openVerifierLane(ctx, t, client, deployerAddr, 1)
 
 	t.Run("constructor stores rmn proxy", func(t *testing.T) {
 		got, err := client.GetRmnProxy(ctx)
@@ -313,4 +314,24 @@ func TestCommitteeVerifier(t *testing.T) {
 	})
 
 	t.Log("CommitteeVerifier integration test passed!")
+}
+
+// openVerifierLane writes an enabled remote chain config for destSel so forward_to_verifier
+// and get_fee accept it. The verifier only checks that router is set (None pauses the lane)
+// and never calls it, so any address works.
+func openVerifierLane(
+	ctx context.Context,
+	t *testing.T,
+	verifier *ccvsbindings.CommitteeVerifierClient,
+	router string,
+	destSel uint64,
+) {
+	t.Helper()
+	if err := verifier.ApplyRemoteChainCfgUpdates(ctx, []ccvsbindings.RemoteChainConfig{{
+		RemoteChainSelector: destSel,
+		Router:              &router,
+		GasForVerification:  100_000,
+	}}); err != nil {
+		t.Fatalf("apply remote chain config: %v", err)
+	}
 }

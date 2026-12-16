@@ -122,6 +122,25 @@ fn default_dynamic_config(env: &Env) -> DynamicConfig {
     }
 }
 
+// ============================================================
+// Lane helpers (lane gating, NONEVM-7323 / OZ L03)
+// ============================================================
+
+/// Opens the lane to `dest_chain_selector` with an enabled (router set) remote chain config.
+fn configure_lane(
+    env: &Env,
+    client: &CommitteeVerifierContractClient<'static>,
+    dest_chain_selector: u64,
+) {
+    client.apply_remote_chain_cfg_updates(&vec![
+        env,
+        default_remote_chain_config(env, dest_chain_selector),
+    ]);
+}
+
+/// An enabled config. The router is a generated address that is not a contract: the
+/// verifier only checks that `router` is set and never calls it, so this also guards
+/// against re-introducing a Router call that would re-enter the Router mid `ccip_send`.
 fn default_remote_chain_config(env: &Env, remote_chain_selector: u64) -> RemoteChainConfig {
     RemoteChainConfig {
         remote_chain_selector,
@@ -651,6 +670,7 @@ fn test_forward_to_verifier_passes_when_allowlist_not_enabled_for_chain() {
     let (env, client, _owner, ..) = setup();
 
     let dest_chain: u64 = 12345;
+    configure_lane(&env, &client, dest_chain);
     let sender = Address::generate(&env);
     let message_id = BytesN::from_array(&env, &[0u8; 32]);
     let fee_token = Address::generate(&env);
@@ -672,6 +692,7 @@ fn test_forward_to_verifier_fails_when_sender_not_in_allowlist() {
     let (env, client, owner, ..) = setup();
 
     let dest_chain: u64 = 12345;
+    configure_lane(&env, &client, dest_chain);
     let sender = Address::generate(&env);
     let message_id = BytesN::from_array(&env, &[0u8; 32]);
     let fee_token = Address::generate(&env);
@@ -698,6 +719,161 @@ fn test_forward_to_verifier_fails_when_sender_not_in_allowlist() {
         &0,
         &verifier_args,
     );
+}
+
+// ============================================================
+// Lane gating: router pause + OnRamp caller (EVM `BaseVerifier`), NONEVM-7323 / OZ L03
+// ============================================================
+
+fn try_forward(
+    env: &Env,
+    client: &CommitteeVerifierContractClient<'static>,
+    dest_chain: u64,
+    sender: &Address,
+) -> Result<Result<Bytes, soroban_sdk::ConversionError>, Result<CCIPError, soroban_sdk::InvokeError>>
+{
+    client.try_forward_to_verifier(
+        &dest_chain,
+        sender,
+        &BytesN::from_array(env, &[0u8; 32]),
+        &Address::generate(env),
+        &0,
+        &Bytes::new(env),
+    )
+}
+
+fn try_fee(
+    env: &Env,
+    client: &CommitteeVerifierContractClient<'static>,
+    dest_chain: u64,
+) -> Result<
+    Result<crate::types::FeeResponse, soroban_sdk::ConversionError>,
+    Result<CCIPError, soroban_sdk::InvokeError>,
+> {
+    client.try_get_fee(
+        &dest_chain,
+        &Bytes::new(env),
+        &Bytes::new(env),
+        &0u32,
+        &Address::generate(env),
+    )
+}
+
+/// Rewrites the lane's config with `router = None`, the EVM `address(0)` pause value.
+fn pause_lane(env: &Env, client: &CommitteeVerifierContractClient<'static>, dest_chain: u64) {
+    let mut cfg = client.get_remote_chain_config(&dest_chain);
+    cfg.router = None;
+    client.apply_remote_chain_cfg_updates(&vec![env, cfg]);
+}
+
+#[test]
+fn test_forward_to_verifier_fails_when_chain_not_configured() {
+    let (env, client, ..) = setup();
+    assert_eq!(
+        try_forward(&env, &client, 12345, &Address::generate(&env))
+            .unwrap_err()
+            .unwrap(),
+        CCIPError::RemoteChainNotSupported
+    );
+}
+
+#[test]
+fn test_paused_lane_rejects_forward_and_fee() {
+    let (env, client, ..) = setup();
+    let dest_chain: u64 = 12345;
+    configure_lane(&env, &client, dest_chain);
+    pause_lane(&env, &client, dest_chain);
+
+    // The getter still reports the stored (paused) config, as EVM's does.
+    assert_eq!(client.get_remote_chain_config(&dest_chain).router, None);
+    assert_eq!(
+        try_forward(&env, &client, dest_chain, &Address::generate(&env))
+            .unwrap_err()
+            .unwrap(),
+        CCIPError::RemoteChainNotSupported
+    );
+    assert_eq!(
+        try_fee(&env, &client, dest_chain).unwrap_err().unwrap(),
+        CCIPError::RemoteChainNotSupported
+    );
+}
+
+#[test]
+fn test_paused_lane_reopens_when_router_restored() {
+    let (env, client, ..) = setup();
+    let dest_chain: u64 = 12345;
+    configure_lane(&env, &client, dest_chain);
+    let router = client.get_remote_chain_config(&dest_chain).router;
+    pause_lane(&env, &client, dest_chain);
+
+    let mut cfg = client.get_remote_chain_config(&dest_chain);
+    cfg.router = router;
+    client.apply_remote_chain_cfg_updates(&vec![&env, cfg]);
+
+    assert!(try_forward(&env, &client, dest_chain, &Address::generate(&env)).is_ok());
+    assert!(try_fee(&env, &client, dest_chain).is_ok());
+}
+
+#[test]
+fn test_paused_lane_checked_before_allowlist() {
+    // EVM `_assertSenderIsAllowed` order: the router check reverts before the allowlist.
+    let (env, client, owner, ..) = setup();
+    let dest_chain: u64 = 12345;
+    configure_lane(&env, &client, dest_chain);
+    client.apply_allowlist_updates(
+        &owner,
+        &allowlist_update(&env, dest_chain, true, vec![&env], vec![&env]),
+    );
+    pause_lane(&env, &client, dest_chain);
+
+    assert_eq!(
+        try_forward(&env, &client, dest_chain, &Address::generate(&env))
+            .unwrap_err()
+            .unwrap(),
+        CCIPError::RemoteChainNotSupported
+    );
+}
+
+#[test]
+fn test_pausing_restricted_lane_keeps_allowlist_on_restore() {
+    // EVM accepts `router = 0` with `allowlistEnabled = true`; pausing must not force the
+    // allowlist off, or the lane would come back unrestricted.
+    let (env, client, owner, ..) = setup();
+    let dest_chain: u64 = 12345;
+    configure_lane(&env, &client, dest_chain);
+    let router = client.get_remote_chain_config(&dest_chain).router;
+    client.apply_allowlist_updates(
+        &owner,
+        &allowlist_update(&env, dest_chain, true, vec![&env], vec![&env]),
+    );
+
+    pause_lane(&env, &client, dest_chain);
+    assert!(
+        client
+            .get_remote_chain_config(&dest_chain)
+            .allowlist_enabled
+    );
+
+    let mut cfg = client.get_remote_chain_config(&dest_chain);
+    cfg.router = router;
+    client.apply_remote_chain_cfg_updates(&vec![&env, cfg]);
+    assert_eq!(
+        try_forward(&env, &client, dest_chain, &Address::generate(&env))
+            .unwrap_err()
+            .unwrap(),
+        CCIPError::CallerNotAuthorized
+    );
+}
+
+#[test]
+fn test_pausing_one_lane_leaves_others_open() {
+    let (env, client, ..) = setup();
+    configure_lane(&env, &client, 111);
+    configure_lane(&env, &client, 222);
+    pause_lane(&env, &client, 111);
+
+    assert!(try_forward(&env, &client, 222, &Address::generate(&env)).is_ok());
+    assert!(try_fee(&env, &client, 222).is_ok());
 }
 
 // ============================================================
@@ -953,6 +1129,7 @@ fn test_allowlist_disable_existing_entry_updates_flag() {
     let (env, client, owner, ..) = setup();
 
     let dest_chain: u64 = 12345;
+    configure_lane(&env, &client, dest_chain);
     let sender = Address::generate(&env);
     let message_id = BytesN::from_array(&env, &[0u8; 32]);
     let fee_token = Address::generate(&env);
@@ -2067,6 +2244,7 @@ fn test_forward_to_verifier_reverts_when_globally_cursed() {
 #[test]
 fn test_forward_to_verifier_passes_when_other_chain_cursed() {
     let (env, client, owner, rmn_proxy, _) = setup();
+    configure_lane(&env, &client, 12345);
     curse_subject(&env, &rmn_proxy, &owner, rmn_subject(&env, 99999));
     call_forward_to_verifier(&env, &client, 12345);
 }

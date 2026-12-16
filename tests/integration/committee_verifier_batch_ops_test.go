@@ -100,6 +100,9 @@ func TestCommitteeVerifierBatchOps(t *testing.T) {
 	verifierID, err := ccip.CommitteeVerifierDatastoreRef().LookupStrkey(cldfEnv.DataStore, sel)
 	require.NoError(t, err)
 	verifier := cvbindings.NewCommitteeVerifierClient(deployer, verifierID)
+	// Open the allowKey lane while the deployer still owns the verifier, so the
+	// allowlist subtest can call forward_to_verifier.
+	openVerifierLane(ctx, t, verifier, deployerKP.Address(), allowKey)
 
 	adapter, err := ccvadapters.GetCommitteeVerifierOnchainRegistry().Get(sel)
 	require.NoError(t, err)
