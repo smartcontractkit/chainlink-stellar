@@ -3,6 +3,7 @@ package contracttransmitter
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Masterminds/semver/v3"
 	"github.com/rs/zerolog"
 	"github.com/stellar/go-stellar-sdk/strkey"
 	"github.com/stellar/go-stellar-sdk/xdr"
@@ -19,10 +21,12 @@ import (
 
 	"github.com/smartcontractkit/chainlink-ccv/executor"
 	"github.com/smartcontractkit/chainlink-ccv/protocol"
+	"github.com/smartcontractkit/chainlink-deployments-framework/datastore"
 	"github.com/smartcontractkit/chainlink-stellar/bindings"
 	offrampbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/offramp"
+	vvrbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/versioned_verifier_resolver"
+	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
 	"github.com/smartcontractkit/chainlink-stellar/deployment"
-	"github.com/smartcontractkit/chainlink-stellar/deployment/ccip/stellarutil"
 	"github.com/smartcontractkit/chainlink-stellar/relayer/mocks"
 )
 
@@ -36,6 +40,10 @@ func testAddress(index byte) []byte {
 	addr[0] = index
 	return addr
 }
+
+// Matches deployment/ccip/stellarutil.DefaultCommitteeVerifierVersionTag
+// without pulling the deployment utility package into this unit test.
+var testCommitteeVerifierVersionTag = [4]byte{0xe9, 0xa0, 0x5a, 0x20}
 
 func mustCreateMessage(t *testing.T, sourceChain, destChain uint64, seqNum uint64, gasLimit uint32) protocol.Message {
 	t.Helper()
@@ -252,7 +260,7 @@ func buildV27Blob(versionTag [4]byte, sigs [][64]byte) []byte {
 }
 
 func TestConvertVerifierBlobToEIP2098(t *testing.T) {
-	versionTag := stellarutil.DefaultCommitteeVerifierVersionTag()
+	versionTag := testCommitteeVerifierVersionTag
 
 	t.Run("recovery_id=0: low-S signature unchanged", func(t *testing.T) {
 		// Construct a synthetic v=27-normalized R||S where S <= n/2 (recovery_id=0)
@@ -339,7 +347,7 @@ func TestConvertVerifierBlobToEIP2098(t *testing.T) {
 	})
 
 	t.Run("empty blob is passed through", func(t *testing.T) {
-		vt := stellarutil.DefaultCommitteeVerifierVersionTag()
+		vt := testCommitteeVerifierVersionTag
 		blob := append(append([]byte(nil), vt[:]...), 0x00, 0x00)
 		result, err := ConvertVerifierBlobToEIP2098(blob)
 		require.NoError(t, err)
@@ -389,10 +397,31 @@ func expectConfigReads(t *testing.T, m *mocks.MockInvoker, static offrampbinding
 	m.On("SimulateContract", mock.Anything, mock.Anything, "get_source_chain_config", mock.Anything).Return(&laneVal, nil).Maybe()
 }
 
+func expectInboundImplementations(t *testing.T, m *mocks.MockInvoker, resolver string, implementations ...vvrbindings.InboundImplementationArgs) {
+	t.Helper()
+	val := scval.StructSliceToScVal(implementations)
+	m.On("SimulateContract", mock.Anything, resolver, "get_all_inbound_implementations", mock.Anything).Return(&val, nil).Maybe()
+}
+
 func defaultConfigReads(t *testing.T, m *mocks.MockInvoker) {
 	t.Helper()
 	expectConfigReads(t, m, offrampbindings.StaticConfig{RmnProxy: contractStrkey(t, 0x10), TokenAdminRegistry: contractStrkey(t, 0x11)},
 		offrampbindings.SourceChainConfig{Router: contractStrkey(t, 0x12)})
+}
+
+func addDataStoreRef(t *testing.T, ds *datastore.MemoryDataStore, typ datastore.ContractType, chainSelector uint64, qualifier, address string) {
+	t.Helper()
+	require.NoError(t, ds.Addresses().Add(datastore.AddressRef{
+		Address:       address,
+		ChainSelector: chainSelector,
+		Type:          typ,
+		Version:       semver.MustParse("2.0.0"),
+		Qualifier:     qualifier,
+	}))
+}
+
+func contractHex(b byte) string {
+	return "0x" + hex.EncodeToString(testAddress(b))
 }
 
 func contractStrkey(t *testing.T, b byte) string {
@@ -412,19 +441,44 @@ func mustCreateMessageWithReceiver(t *testing.T, receiver []byte) protocol.Messa
 	return *msg
 }
 
+func TestIsTokenPoolContractType(t *testing.T) {
+	for _, typ := range []datastore.ContractType{
+		"TokenPool", "BurnMintPool", "LockReleasePool", "SiloedLockReleasePool",
+		"BurnMintTokenPool", "LockReleaseTokenPool", "USDCTokenPool",
+	} {
+		assert.True(t, isTokenPoolContractType(typ), typ)
+	}
+	for _, typ := range []datastore.ContractType{"TokenLockBox", "TokenPoolProxy", "AdvancedPoolHooks", "CommitteeVerifier"} {
+		assert.False(t, isTokenPoolContractType(typ), typ)
+	}
+}
+
 func TestConvertAndWriteMessageToChain_RestorePolicy(t *testing.T) {
 	lggr := testLogger()
 	report := func(t *testing.T) protocol.AbstractAggregatedReport {
 		return protocol.AbstractAggregatedReport{Message: mustCreateMessageWithReceiver(t, []byte(testReceiver))}
 	}
 
-	t.Run("trusted set is derived from the offramp, never the receiver or report CCVs", func(t *testing.T) {
+	t.Run("trusted set is derived from the offramp, resolvers and datastore, never the receiver or report CCVs", func(t *testing.T) {
 		m := mocks.NewMockInvoker(t)
 		rmnProxy, tar, router := contractStrkey(t, 0x10), contractStrkey(t, 0x11), contractStrkey(t, 0x12)
 		defCCV, laneCCV, extra := contractStrkey(t, 0x13), contractStrkey(t, 0x14), contractStrkey(t, 0x15)
+		defVerifier, laneVerifier := contractStrkey(t, 0x16), contractStrkey(t, 0x17)
+		pool, secondPool := contractStrkey(t, 0x18), contractStrkey(t, 0x19)
 		expectConfigReads(t, m,
 			offrampbindings.StaticConfig{RmnProxy: rmnProxy, TokenAdminRegistry: tar},
 			offrampbindings.SourceChainConfig{Router: router, DefaultCcvs: []string{defCCV}, LaneMandatedCcvs: []string{laneCCV}})
+		expectInboundImplementations(t, m, defCCV, vvrbindings.InboundImplementationArgs{Verifier: defVerifier})
+		expectInboundImplementations(t, m, laneCCV, vvrbindings.InboundImplementationArgs{Verifier: laneVerifier})
+
+		ds := datastore.NewMemoryDataStore()
+		addDataStoreRef(t, ds, "BurnMintPool", 2, "native", contractHex(0x18))
+		// A catalog mirror of the same pool must be deduplicated.
+		addDataStoreRef(t, ds, "BurnMintTokenPool", 2, "catalog", pool)
+		addDataStoreRef(t, ds, "LockReleaseTokenPool", 2, "second", secondPool)
+		addDataStoreRef(t, ds, "TokenLockBox", 2, "ignored", contractHex(0x1A))
+		addDataStoreRef(t, ds, "BurnMintPool", 3, "other-chain", contractHex(0x1B))
+
 		var policy deployment.RestorePolicy
 		var found bool
 		m.On("InvokeContract", mock.Anything, testOffRamp, "execute", mock.Anything).
@@ -434,7 +488,7 @@ func TestConvertAndWriteMessageToChain_RestorePolicy(t *testing.T) {
 			Return((*xdr.ScVal)(nil), nil).Once()
 
 		ct, err := NewContractTransmitterWithClient(m, testOffRamp, "statechanged", testRMNRemote, lggr,
-			WithTrustedRestoreContracts([]string{extra}))
+			WithTrustedRestoreContracts([]string{extra}), WithDataStore(ds.Seal(), 2))
 		require.NoError(t, err)
 		r := report(t)
 		r.CCVS = []protocol.UnknownAddress{testAddress(0xAA)}
@@ -442,19 +496,25 @@ func TestConvertAndWriteMessageToChain_RestorePolicy(t *testing.T) {
 		require.NoError(t, ct.ConvertAndWriteMessageToChain(context.Background(), r))
 
 		require.True(t, found)
-		assert.ElementsMatch(t, []string{testOffRamp, testRMNRemote, rmnProxy, tar, router, defCCV, laneCCV, extra}, policy.TrustedContracts)
+		assert.ElementsMatch(t, []string{
+			testOffRamp, testRMNRemote, rmnProxy, tar, router,
+			defCCV, defVerifier, laneCCV, laneVerifier, pool, secondPool, extra,
+		}, policy.TrustedContracts)
 		assert.NotContains(t, policy.TrustedContracts, testReceiver)
 		assert.Zero(t, policy.MaxUntrustedResourceFee)
 	})
 
-	t.Run("config reads are cached", func(t *testing.T) {
+	t.Run("config and resolver reads are cached", func(t *testing.T) {
 		m := mocks.NewMockInvoker(t)
 		staticVal, err := offrampbindings.StaticConfig{RmnProxy: contractStrkey(t, 0x10), TokenAdminRegistry: contractStrkey(t, 0x11)}.ToScVal()
 		require.NoError(t, err)
-		laneVal, err := offrampbindings.SourceChainConfig{Router: contractStrkey(t, 0x12)}.ToScVal()
+		resolver := contractStrkey(t, 0x13)
+		laneVal, err := offrampbindings.SourceChainConfig{Router: contractStrkey(t, 0x12), DefaultCcvs: []string{resolver}}.ToScVal()
 		require.NoError(t, err)
+		implementationsVal := scval.StructSliceToScVal([]vvrbindings.InboundImplementationArgs{{Verifier: contractStrkey(t, 0x16)}})
 		m.On("SimulateContract", mock.Anything, mock.Anything, "get_static_config", mock.Anything).Return(&staticVal, nil).Once()
 		m.On("SimulateContract", mock.Anything, mock.Anything, "get_source_chain_config", mock.Anything).Return(&laneVal, nil).Twice()
+		m.On("SimulateContract", mock.Anything, resolver, "get_all_inbound_implementations", mock.Anything).Return(&implementationsVal, nil).Twice()
 		m.On("InvokeContract", mock.Anything, mock.Anything, "execute", mock.Anything).Return((*xdr.ScVal)(nil), nil).Times(3)
 
 		ct, err := NewContractTransmitterWithClient(m, testOffRamp, "statechanged", testRMNRemote, lggr)
@@ -480,10 +540,40 @@ func TestConvertAndWriteMessageToChain_RestorePolicy(t *testing.T) {
 		assert.NotErrorIs(t, err, executor.ErrMessageRejectedByTransmitter)
 	})
 
+	t.Run("resolver read failure is retryable and skips execute", func(t *testing.T) {
+		m := mocks.NewMockInvoker(t)
+		resolver := contractStrkey(t, 0x13)
+		expectConfigReads(t, m,
+			offrampbindings.StaticConfig{RmnProxy: contractStrkey(t, 0x10), TokenAdminRegistry: contractStrkey(t, 0x11)},
+			offrampbindings.SourceChainConfig{Router: contractStrkey(t, 0x12), DefaultCcvs: []string{resolver}})
+		m.On("SimulateContract", mock.Anything, resolver, "get_all_inbound_implementations", mock.Anything).
+			Return((*xdr.ScVal)(nil), errors.New("rpc down")).Once()
+
+		ct, err := NewContractTransmitterWithClient(m, testOffRamp, "statechanged", testRMNRemote, lggr)
+		require.NoError(t, err)
+		err = ct.ConvertAndWriteMessageToChain(context.Background(), report(t))
+		require.ErrorContains(t, err, "read inbound implementations from CCV resolver")
+		assert.NotErrorIs(t, err, executor.ErrMessageRejectedByTransmitter)
+	})
+
 	t.Run("invalid trusted contract option", func(t *testing.T) {
 		_, err := NewContractTransmitterWithClient(mocks.NewMockInvoker(t), testOffRamp, "statechanged", testRMNRemote, lggr,
 			WithTrustedRestoreContracts([]string{"GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7"}))
 		require.ErrorContains(t, err, "not a contract strkey")
+	})
+
+	t.Run("nil datastore is rejected", func(t *testing.T) {
+		_, err := NewContractTransmitterWithClient(mocks.NewMockInvoker(t), testOffRamp, "statechanged", testRMNRemote, lggr,
+			WithDataStore(nil, 2))
+		require.ErrorContains(t, err, "datastore is required")
+	})
+
+	t.Run("invalid datastore pool address is rejected", func(t *testing.T) {
+		ds := datastore.NewMemoryDataStore()
+		addDataStoreRef(t, ds, "LockReleasePool", 2, "bad", "not-an-address")
+		_, err := NewContractTransmitterWithClient(mocks.NewMockInvoker(t), testOffRamp, "statechanged", testRMNRemote, lggr,
+			WithDataStore(ds.Seal(), 2))
+		require.ErrorContains(t, err, "normalize LockReleasePool token pool address")
 	})
 
 	rejections := map[string]struct {

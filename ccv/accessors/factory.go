@@ -18,6 +18,7 @@ import (
 	"github.com/smartcontractkit/chainlink-ccv/protocol"
 	"github.com/smartcontractkit/chainlink-common/keystore"
 	"github.com/smartcontractkit/chainlink-common/pkg/logger"
+	"github.com/smartcontractkit/chainlink-deployments-framework/datastore"
 
 	"github.com/smartcontractkit/chainlink-stellar/ccv/common"
 	contracttransmitter "github.com/smartcontractkit/chainlink-stellar/ccv/contract_transmitter"
@@ -48,7 +49,8 @@ type destinationConfig struct {
 }
 
 type factory struct {
-	lggr logger.Logger
+	lggr      logger.Logger
+	dataStore datastore.DataStore
 
 	// readerConfig is keyed by chain selector (decimal string) and holds
 	// SourceReader settings (Soroban RPC URL, network passphrase, OnRamp /
@@ -109,6 +111,7 @@ func (f *factory) GetAccessor(ctx context.Context, chainSelector protocol.ChainS
 	a := &accessor{
 		lggr:                   f.lggr,
 		zlggr:                  zerologLogger,
+		dataStore:              f.dataStore,
 		chainSelector:          chainSelector,
 		strSelector:            strSelector,
 		readerCfg:              stellarReaderConfig,
@@ -152,8 +155,21 @@ func NewFactory(
 	destConfig map[string]destinationConfig,
 	attemptCacheExpiration time.Duration,
 ) chainaccess.AccessorFactory {
+	return NewFactoryWithDataStore(lggr, readerConfig, destConfig, attemptCacheExpiration, nil)
+}
+
+// NewFactoryWithDataStore is NewFactory with a deployment datastore used to
+// trust token pools for archived-entry restoration on each destination chain.
+func NewFactoryWithDataStore(
+	lggr logger.Logger,
+	readerConfig map[string]sourcereader.ReaderConfig,
+	destConfig map[string]destinationConfig,
+	attemptCacheExpiration time.Duration,
+	ds datastore.DataStore,
+) chainaccess.AccessorFactory {
 	return &factory{
 		lggr:                   lggr,
+		dataStore:              ds,
 		readerConfig:           readerConfig,
 		destConfig:             destConfig,
 		attemptCacheExpiration: attemptCacheExpiration,
@@ -171,8 +187,9 @@ func NewReaderFactory(lggr logger.Logger, readerConfig map[string]sourcereader.R
 }
 
 type accessor struct {
-	lggr  logger.Logger
-	zlggr zerolog.Logger
+	lggr      logger.Logger
+	zlggr     zerolog.Logger
+	dataStore datastore.DataStore
 
 	chainSelector          protocol.ChainSelector
 	strSelector            string
@@ -303,7 +320,7 @@ func (a *accessor) SetKeystore(ctx context.Context, ks keystore.Keystore) error 
 	}
 
 	if a.hasDest {
-		dr, ct, err := buildDestinationComponents(a.destCfg, a.readerCfg, signer, a.attemptCacheExpiration, a.zlggr)
+		dr, ct, err := buildDestinationComponents(a.destCfg, a.readerCfg, signer, a.attemptCacheExpiration, a.zlggr, a.chainSelector, a.dataStore)
 		if err != nil {
 			a.destReaderErr = err
 			a.contractTransmitterErr = err
@@ -435,6 +452,8 @@ func buildDestinationComponents(
 	signer deployment.TxSigner,
 	attemptCacheExpiration time.Duration,
 	zlggr zerolog.Logger,
+	chainSelector protocol.ChainSelector,
+	ds datastore.DataStore,
 ) (chainaccess.DestinationReader, chainaccess.ContractTransmitter, error) {
 	if dest.offRampContractID == "" {
 		return nil, nil, fmt.Errorf("offramp contract id is required")
@@ -462,13 +481,19 @@ func buildDestinationComponents(
 		return nil, nil, fmt.Errorf("ccip state changed topic is required (set transmitter_configs[%q].ccip_state_changed_topic)", "selector")
 	}
 
+	transmitterOpts := []contracttransmitter.Option{
+		contracttransmitter.WithTrustedRestoreContracts(dest.trustedRestoreContracts),
+	}
+	if ds != nil {
+		transmitterOpts = append(transmitterOpts, contracttransmitter.WithDataStore(ds, uint64(chainSelector)))
+	}
 	ct, err := contracttransmitter.NewContractTransmitterWithClient(
 		deployer,
 		dest.offRampContractID,
 		stateChangedTopic,
 		dest.rmnRemoteContractID,
 		&zlggr,
-		contracttransmitter.WithTrustedRestoreContracts(dest.trustedRestoreContracts),
+		transmitterOpts...,
 	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create contract transmitter: %w", err)

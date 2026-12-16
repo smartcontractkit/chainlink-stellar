@@ -106,6 +106,7 @@ func NewContractTransmitterWithClient(
 		lggr:                  lggr,
 		offrampClient:         offrampClient,
 		trust: &restoreTrust{
+			invoker: invoker,
 			offramp: offrampClient,
 			base:    []string{ccipOfframpAddress, rmnRemoteAddress},
 			now:     time.Now,
