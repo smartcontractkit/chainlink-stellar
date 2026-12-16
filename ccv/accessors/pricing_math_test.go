@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/smartcontractkit/chainlink-ccv/protocol"
+	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -12,9 +13,9 @@ import (
 func TestU128Conversions(t *testing.T) {
 	roundTrip := func(t *testing.T, v *big.Int) {
 		t.Helper()
-		u, err := u128FromBigInt(v)
+		u, err := scval.U128FromBigInt(v)
 		require.NoError(t, err)
-		assert.Equal(t, v, u128ToBigInt(u), "value %s", v.String())
+		assert.Equal(t, v, scval.U128ToBigInt(u), "value %s", v.String())
 	}
 
 	t.Run("round trips", func(t *testing.T) {
@@ -33,26 +34,26 @@ func TestU128Conversions(t *testing.T) {
 	t.Run("limbs match the stellarutil layout", func(t *testing.T) {
 		// 1e29 = {Hi: 5421010862, Lo: 7886392056514347008} (full-deploy seed).
 		v := new(big.Int).Exp(big.NewInt(10), big.NewInt(29), nil)
-		u, err := u128FromBigInt(v)
+		u, err := scval.U128FromBigInt(v)
 		require.NoError(t, err)
 		assert.EqualValues(t, 5421010862, u.Hi)
 		assert.EqualValues(t, 7886392056514347008, u.Lo)
 	})
 
 	t.Run("negative rejected", func(t *testing.T) {
-		_, err := u128FromBigInt(big.NewInt(-1))
+		_, err := scval.U128FromBigInt(big.NewInt(-1))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "negative")
 	})
 
 	t.Run("overflow rejected", func(t *testing.T) {
-		_, err := u128FromBigInt(new(big.Int).Lsh(big.NewInt(1), 128))
+		_, err := scval.U128FromBigInt(new(big.Int).Lsh(big.NewInt(1), 128))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "128-bit limit")
 	})
 
 	t.Run("nil is zero", func(t *testing.T) {
-		u, err := u128FromBigInt(nil)
+		u, err := scval.U128FromBigInt(nil)
 		require.NoError(t, err)
 		assert.EqualValues(t, 0, u.Hi)
 		assert.EqualValues(t, 0, u.Lo)
