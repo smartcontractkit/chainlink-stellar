@@ -442,9 +442,6 @@ impl OffRampContract {
         static_config: &StaticConfig,
         _gas_limit_override: u32,
     ) -> Result<(), CCIPError> {
-        // A malformed receiver fails here, before any CCV is verified or token moves.
-        let is_token_only = Self::is_token_only_transfer(env, message)?;
-
         // --- CCV Verification ---
         // The quorum and the routing decision come from one `MessageDelivery` value, so they
         // cannot disagree.
@@ -457,7 +454,6 @@ impl OffRampContract {
             verifier_results,
             source_config,
             static_config,
-            is_token_only,
         )?;
 
         // --- Token Handling ---
@@ -671,6 +667,21 @@ impl OffRampContract {
         Ok(required)
     }
 
+    /// Resolve delivery once for both CCV selection and execution. A malformed receiver fails
+    /// before any CCV is verified or token moves.
+    fn resolve_message_delivery(
+        env: &Env,
+        message: &CcipMessageV1,
+        source_config: &SourceChainConfig,
+        static_config: &StaticConfig,
+    ) -> Result<MessageDelivery, CCIPError> {
+        if Self::is_token_only_transfer(env, message)? {
+            Ok(MessageDelivery::TokenOnly)
+        } else {
+            Self::get_ccvs_for_message_internal(env, message, source_config, static_config)
+        }
+    }
+
     /// Off-chain counterpart of EVM `OffRamp.getCCVsForMessage`: the executor uses it to learn
     /// which CCVs `execute` checks. It makes the same receiver and pool calls as `execute`, so it
     /// is not read-only and costs as much on-chain.
@@ -689,12 +700,7 @@ impl OffRampContract {
         let source_config =
             Self::get_source_chain_config_internal(&env, message.source_chain_selector)?;
 
-        let delivery = if Self::is_token_only_transfer(&env, &message)? {
-            MessageDelivery::TokenOnly
-        } else {
-            Self::get_ccvs_for_message_internal(&env, &message, &source_config, &static_config)?
-        };
-        match delivery {
+        match Self::resolve_message_delivery(&env, &message, &source_config, &static_config)? {
             MessageDelivery::TokenOnly => Ok((
                 Self::token_only_required_ccvs(&env, &message, &source_config, &static_config)?,
                 Vec::new(&env),
@@ -713,10 +719,11 @@ impl OffRampContract {
     /// calling the receiver's `get_ccvs_and_finality_config` (EVM `_getCCVsFromReceiver` plus the
     /// merge in `_getCCVsForMessage`).
     ///
-    /// A message with no data is token-only when the receiver has no Wasm code, or when the call
-    /// aborts. Soroban reports a missing function and a trap the same way, as `Abort`, so both
-    /// count. A message with data fails instead. A contract error from the receiver always fails
-    /// the message: with that error if it is a `CCIPError` code, else with `ReceiverError`.
+    /// A message with no data is token-only when the receiver has no Wasm code. Wasm receivers
+    /// must return a valid config: Soroban reports a missing function and a trap identically, so
+    /// treating an abort as token-only could bypass a real receiver's CCV and finality policy.
+    /// A contract error from the receiver always fails the message: with that error if it is a
+    /// `CCIPError` code, else with `ReceiverError`.
     ///
     /// Purity: Soroban has no `staticcall`, so this consult can write. It runs before token release
     /// and a trap rolls back, so only a config-returning receiver keeps writes on a rejected message.
@@ -745,20 +752,12 @@ impl OffRampContract {
         args.push_back(message.source_chain_selector.into_val(env));
         args.push_back(message.sender.clone().into_val(env));
 
-        // Every non-success arm below returns early, so these are assigned exactly once on the
-        // only fall-through path (the `Ok(Ok(Ok(config)))` arm) — no pre-init / dead store.
-        let required: Vec<Address>;
-        let optional: Vec<Address>;
-        let optional_threshold: u32;
-        let allowed_finality: u32;
-
         match env.try_invoke_contract::<Result<CcvsAndFinalityConfig, CCIPError>, InvokeError>(
             &receiver,
             &Symbol::new(env, "get_ccvs_and_finality_config"),
             args,
         ) {
             Ok(Ok(Ok(config))) => {
-                allowed_finality = config.allowed_finality_config;
                 let pool_required = Self::get_inbound_pool_required_ccvs(
                     env,
                     message.source_chain_selector,
@@ -767,33 +766,24 @@ impl OffRampContract {
                     static_config,
                     &source_config.default_ccvs,
                 )?;
-                let (req, opt, thr) =
+                let (required, optional, optional_threshold) =
                     Self::merge_receiver_ccvs(env, &config, &pool_required, source_config)?;
-                required = req;
-                optional = opt;
-                optional_threshold = thr;
+                Ok(MessageDelivery::Route {
+                    required,
+                    optional,
+                    optional_threshold,
+                    allowed_finality: config.allowed_finality_config,
+                })
             }
-            Ok(Ok(Err(e))) => return Err(e),
+            Ok(Ok(Err(e))) => Err(e),
             // A receiver contract error that is a `CCIPError` code keeps it; any other is `ReceiverError`.
-            Err(Ok(InvokeError::Contract(code))) => {
-                return Err(
-                    CCIPError::try_from(soroban_sdk::Error::from_contract_error(code))
-                        .unwrap_or(CCIPError::ReceiverError),
-                )
-            }
-            Ok(Err(_)) => return Err(CCIPError::MessageDecodingError),
-            Err(Ok(InvokeError::Abort)) if message.data.is_empty() => {
-                return Ok(MessageDelivery::TokenOnly)
-            }
-            _ => return Err(CCIPError::ReceiverError),
+            Err(Ok(InvokeError::Contract(code))) => Err(CCIPError::try_from(
+                soroban_sdk::Error::from_contract_error(code),
+            )
+            .unwrap_or(CCIPError::ReceiverError)),
+            Ok(Err(_)) => Err(CCIPError::MessageDecodingError),
+            _ => Err(CCIPError::ReceiverError),
         }
-
-        Ok(MessageDelivery::Route {
-            required,
-            optional,
-            optional_threshold,
-            allowed_finality,
-        })
     }
 
     /// Reject within-list duplicate CCVs (EVM `CCVConfigValidation._assertNoDuplicates`). Returns
@@ -1040,58 +1030,40 @@ impl OffRampContract {
         verifier_results: &Vec<Bytes>,
         source_config: &SourceChainConfig,
         static_config: &StaticConfig,
-        is_token_only: bool,
     ) -> Result<bool, CCIPError> {
-        let delivery = if is_token_only {
-            MessageDelivery::TokenOnly
-        } else {
-            Self::get_ccvs_for_message_internal(env, message, source_config, static_config)?
-        };
-
-        match delivery {
-            MessageDelivery::TokenOnly => {
-                let required =
-                    Self::token_only_required_ccvs(env, message, source_config, static_config)?;
-                let verify_indices =
-                    Self::build_verify_indices(env, &required, &Vec::new(env), 0, ccvs)?;
-                Self::verify_ccvs_at(
-                    env,
-                    source_chain_selector,
-                    message_id,
-                    ccvs,
-                    verifier_results,
-                    &verify_indices,
-                )?;
-                Ok(false)
-            }
-            MessageDelivery::Route {
-                required,
-                optional,
-                optional_threshold,
-                allowed_finality,
-            } => {
-                finality_codec::ensure_requested_finality_allowed(
-                    message.finality,
-                    allowed_finality,
-                )?;
-                let verify_indices = Self::build_verify_indices(
-                    env,
-                    &required,
-                    &optional,
+        let (required, optional, optional_threshold, route_receiver) =
+            match Self::resolve_message_delivery(env, message, source_config, static_config)? {
+                MessageDelivery::TokenOnly => (
+                    Self::token_only_required_ccvs(env, message, source_config, static_config)?,
+                    Vec::new(env),
+                    0,
+                    false,
+                ),
+                MessageDelivery::Route {
+                    required,
+                    optional,
                     optional_threshold,
-                    ccvs,
-                )?;
-                Self::verify_ccvs_at(
-                    env,
-                    source_chain_selector,
-                    message_id,
-                    ccvs,
-                    verifier_results,
-                    &verify_indices,
-                )?;
-                Ok(true)
-            }
-        }
+                    allowed_finality,
+                } => {
+                    finality_codec::ensure_requested_finality_allowed(
+                        message.finality,
+                        allowed_finality,
+                    )?;
+                    (required, optional, optional_threshold, true)
+                }
+            };
+
+        let verify_indices =
+            Self::build_verify_indices(env, &required, &optional, optional_threshold, ccvs)?;
+        Self::verify_ccvs_at(
+            env,
+            source_chain_selector,
+            message_id,
+            ccvs,
+            verifier_results,
+            &verify_indices,
+        )?;
+        Ok(route_receiver)
     }
 
     /// Route a verified message through the Router to the receiver contract (EVM `_callReceiver` analogue).
