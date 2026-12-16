@@ -28,31 +28,14 @@ func TestAddressBytesLength_unknownSelector(t *testing.T) {
 	require.Error(t, err)
 }
 
-// stubSolanaFamily pins the Solana family's 32-byte length without
-// implementing the whole ChainFamily surface; only GetAddressBytesLength is
-// called on it. Nothing else in this package resolves solana.
-type stubSolanaFamily struct {
-	ccvadapters.ChainFamily
-}
-
-func (stubSolanaFamily) GetAddressBytesLength() uint8 { return 32 }
-
-func TestAddressBytesLength_nonEVMFamilies(t *testing.T) {
+func TestAddressBytesLength_evmFallback(t *testing.T) {
 	t.Parallel()
-	ccvadapters.GetChainFamilyRegistry().RegisterChainFamily(chainsel.FamilySolana, stubSolanaFamily{})
-
-	l, err := AddressBytesLength(chainsel.SOLANA_DEVNET.Selector)
-	require.NoError(t, err)
-	assert.Equal(t, uint32(32), l, "solana resolves its native length through the family registry")
-
-	// EVM resolves without its adapter package linked in.
-	l, err = AddressBytesLength(chainsel.ETHEREUM_TESTNET_SEPOLIA.Selector)
+	// EVM resolves to 20 without its family adapter package linked in.
+	// The registry-routed non-EVM paths are covered below via registerStub
+	// (registered Solana / unregistered Sui / aptos length mismatch).
+	l, err := AddressBytesLength(chainsel.ETHEREUM_TESTNET_SEPOLIA.Selector)
 	require.NoError(t, err)
 	assert.Equal(t, uint32(20), l)
-
-	// An unregistered non-EVM family errors instead of silently using 20.
-	_, err = AddressBytesLength(chainsel.APTOS_TESTNET.Selector)
-	require.ErrorContains(t, err, "no chain-family adapter registered")
 }
 
 func TestAddressBytesHex_wrongLengthForStellar(t *testing.T) {
