@@ -58,7 +58,9 @@ func (a *StellarAuthorizedCallersAdapter) Initialize(e cldf.Environment, in api.
 		Type:    datastore.ContractType(in.ContractType),
 		Version: in.Version,
 	}, in.ChainSelector, func(ref datastore.AddressRef) (string, error) {
-		return scval.HexToContractStrkey(ref.Address)
+		// Refs are recorded in either encoding, by deploy path: hex from the
+		// CLD tooling, strkey from applyComponent's UpsertDeployedStrKey.
+		return ownership.NormalizeContractAddress(ref.Address)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to resolve %q v%s on chain %d: %w",
@@ -76,7 +78,9 @@ func (a *StellarAuthorizedCallersAdapter) Initialize(e cldf.Environment, in api.
 	}
 	gov := ""
 	if tlRef.Address != "" {
-		gov, err = scval.HexToContractStrkey(tlRef.Address)
+		// DeployStellarMCMS records the timelock ref as a C… strkey; other
+		// deploy paths record hex. Normalize accepts both.
+		gov, err = ownership.NormalizeContractAddress(tlRef.Address)
 		if err != nil {
 			return fmt.Errorf("timelock address for chain %d: %w", in.ChainSelector, err)
 		}
