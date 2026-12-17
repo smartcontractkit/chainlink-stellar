@@ -43,6 +43,10 @@ func TestStellarFeeQuoterReaderSmoke(t *testing.T) {
 [reader_configs.` + sel + `]
 network_passphrase = "` + passphrase + `"
 soroban_rpc_url = "` + rpcURL + `"
+
+# Placeholder fallback resource fee: the reader refuses inclusion-only prices.
+[pricer]
+resource_fee_stroops = 100000
 `
 	tomlPath := filepath.Join(t.TempDir(), "stellar.toml")
 	require.NoError(t, os.WriteFile(tomlPath, []byte(toml), 0o600))
