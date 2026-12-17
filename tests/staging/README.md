@@ -25,6 +25,13 @@ tests skip, so `go test ./...` stays green elsewhere.
    `STAGING_STELLAR_FEE_TOKEN`, `STAGING_STELLAR_CCVS`, `STAGING_EVM_RECEIVER`.
    Set `STAGING_EVM_RPC_URL` and `STAGING_EVM_OFFRAMP` to also wait for
    execution on Sepolia.
+   Set `STAGING_STELLAR_FEE_QUOTER` (C... of the lane's FeeQuoter) to run the
+   read-only pricer reader smoke test; it sends no transactions.
+   The smoke test is environment-agnostic: the defaults above target the
+   shared staging (SDF testnet); point `STAGING_STELLAR_RPC_URL`,
+   `STAGING_STELLAR_NETWORK_PASSPHRASE`, `STAGING_SOURCE_CHAIN_SELECTOR`,
+   `STAGING_STELLAR_FEE_QUOTER` and `STAGING_STELLAR_FEE_TOKEN` at the private
+   staging values to run the same test there. One sourced env file per run.
 3. `STAGING_EVM_GAS_LIMIT` (default 200000) is the `ccipReceive` gas on the
    destination. Use 0 only for EOA receivers. A contract receiver given 0 gas
    runs out of gas, and the message fails with `ReceiverError(0x)`. With
