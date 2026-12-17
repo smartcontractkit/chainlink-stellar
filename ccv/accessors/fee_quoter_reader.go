@@ -21,7 +21,7 @@ var _ chainaccess.FeeQuoterReader = (*feeQuoterReader)(nil)
 
 // feeQuoterReader reads a Stellar Fee Quoter. Soroban RPC has no multi-call
 // batching, so GetFQState runs the EVM reader's phases as sequential
-// simulations; a read spans at most one ledger boundary.
+// simulations; results are non-atomic and may span multiple ledger boundaries.
 type feeQuoterReader struct {
 	fq      *fqbindings.FeeQuoterClient
 	invoker bindings.Invoker
