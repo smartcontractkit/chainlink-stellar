@@ -6,21 +6,25 @@ on:
     # shared env at 08:17 — 3h apart; each cron fires only its own job.
     - cron: "17 5 * * *"
     - cron: "17 8 * * *"
+  # PRs run only the read-only reader smoke job; the nightly suites are
+  # guarded to schedule events below.
+  pull_request:
 
-# Serialize globally: runs share the receivers' balances, the lanes' message
-# counters, and the ONE Sepolia ETH treasury key (nonce safety). Never cancel
-# mid-run — a half-sent batch leaves unattributed on-chain state.
-concurrency:
-  group: staging-tests
-  cancel-in-progress: false
-
+# The nightly suites serialize globally: runs share the receivers' balances,
+# the lanes' message counters, and the ONE Sepolia ETH treasury key (nonce
+# safety). Never cancel mid-run — a half-sent batch leaves unattributed
+# on-chain state. The concurrency groups live on the jobs so the read-only
+# PR smoke never queues behind them.
 permissions: {}
 
 jobs:
   test-staging:
     name: Staging Tests (testnet, private env, ephemeral senders)
     # Private env: the 05:17 nightly only.
-    if: ${{ !contains(github.event.schedule, '17 8') }}
+    if: ${{ github.event_name == 'schedule' && !contains(github.event.schedule, '17 8') }}
+    concurrency:
+      group: staging-tests
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 40
     environment: staging
@@ -73,7 +77,10 @@ jobs:
     # needs + !cancelled(): serializes the jobs if both ever fire in one run
     # (shared Sepolia ETH treasury EOA).
     needs: test-staging
-    if: ${{ !cancelled() && !contains(github.event.schedule, '17 5') }}
+    if: ${{ !cancelled() && github.event_name == 'schedule' && !contains(github.event.schedule, '17 5') }}
+    concurrency:
+      group: staging-tests
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 40
     environment: staging
@@ -121,3 +128,40 @@ jobs:
 
       # Shared env: other teams' traffic can hit the same receiver and lane,
       # so exact-delta assertions may flake; a single red nightly is noise.
+
+  staging-reader-smoke:
+    name: Staging Reader Smoke (testnet, read-only)
+    # PR validation of the read-only pricer reader smoke: the FeeQuoter state,
+    # the native gas price and the parser, against both staging deployments.
+    # Signs nothing, spends nothing, mutates nothing — no secrets needed.
+    if: ${{ github.event_name == 'pull_request' }}
+    concurrency:
+      group: staging-reader-smoke-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+
+      - name: Setup Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Run the read-only FeeQuoter reader smoke (private, then shared env)
+        env:
+          STAGING_STELLAR_RPC_URL: https://soroban-testnet.stellar.org
+          STAGING_STELLAR_NETWORK_PASSPHRASE: "Test SDF Network ; September 2015"
+          STAGING_STELLAR_FEE_TOKEN: CDFAZQDPCAIC7ZAK22ZT66N3HM3AXNMUAKOTPASEEKM5O4VZKIEUJJDV
+          # FeeQuoters of the stellar chain (4894814558906953166) in the
+          # staging_testnet_stellar and shared staging_testnet datastores.
+          STAGING_STELLAR_FEE_QUOTER_PRIVATE: CC37AHECONJRUT3JQRLL4N56KZFWEPB7RE5UR6RVXKFRUNL3AV7E7SAL
+          STAGING_STELLAR_FEE_QUOTER_SHARED: CATYEHVMQKV6S6HGOZO7GEZNUJRD5ON3A5VGREXVR2X4XIZYCZIARUQR
+        run: |
+          cd tests
+          STAGING_STELLAR_FEE_QUOTER="$STAGING_STELLAR_FEE_QUOTER_PRIVATE" \
+            go test -v -count=1 -timeout 10m ./staging/... -run TestStellarFeeQuoterReaderSmoke
+          STAGING_STELLAR_FEE_QUOTER="$STAGING_STELLAR_FEE_QUOTER_SHARED" \
+            go test -v -count=1 -timeout 10m ./staging/... -run TestStellarFeeQuoterReaderSmoke
