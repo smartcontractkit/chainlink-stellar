@@ -1,6 +1,6 @@
 module github.com/smartcontractkit/chainlink-stellar/ccv
 
-go 1.27.3
+go 1.27.5
 
 require (
 	github.com/BurntSushi/toml v1.6.0
@@ -10,7 +10,7 @@ require (
 	github.com/rs/zerolog v1.35.1
 	github.com/smartcontractkit/chain-selectors v1.0.114
 	github.com/smartcontractkit/chainlink-ccv v0.24.2
-	github.com/smartcontractkit/chainlink-common v0.11.2-0.20261207175139-c5164e0f09e2
+	github.com/smartcontractkit/chainlink-common v0.11.2-0.20261217224233-7b3933c37528
 	github.com/smartcontractkit/chainlink-common/keystore v1.3.1-0.20260903141829-ef07b52a737d
 	github.com/smartcontractkit/chainlink-deployments-framework v0.123.4-0.20260924110352-f78730763e23
 	github.com/smartcontractkit/chainlink-stellar/bindings v0.0.0-20261117200342-4b174ca569ff

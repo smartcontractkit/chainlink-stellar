@@ -1,6 +1,6 @@
 module github.com/smartcontractkit/chainlink-stellar
 
-go 1.27.3
+go 1.27.5
 
 require (
 	github.com/lib/pq v1.12.3
@@ -174,7 +174,7 @@ require (
 	github.com/shopspring/decimal v1.4.0 // indirect
 	github.com/smartcontractkit/chain-selectors v1.0.114 // indirect
 	github.com/smartcontractkit/chainlink-ccip/chains/evm v0.0.0-20261214164050-6386b117a3d8 // indirect
-	github.com/smartcontractkit/chainlink-common v0.11.2-0.20261207175139-c5164e0f09e2 // indirect
+	github.com/smartcontractkit/chainlink-common v0.11.2-0.20261217224233-7b3933c37528 // indirect
 	github.com/smartcontractkit/chainlink-common/pkg/chipingress v0.0.11-0.20261119075727-f272852ab605 // indirect
 	github.com/smartcontractkit/chainlink-common/x/config v0.0.0-20260928140953-a9b0d3a04daa // indirect
 	github.com/smartcontractkit/chainlink-deployments-framework v0.123.4-0.20260924110352-f78730763e23 // indirect
