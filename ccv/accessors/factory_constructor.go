@@ -165,6 +165,47 @@ func buildStellarDestConfigs(
 	return out, nil
 }
 
+// buildPricerConfigs builds the per-chain pricer settings from the
+// GenericConfig overlay: FeeQuoterAddresses (strkey or 0x-hex, normalized),
+// NativeTokenDecimals (default 7) and ChainConfiguration's TransmitterKeyName —
+// read here directly, because buildStellarDestConfigs prunes entries that lack
+// executor data and would drop a pricer-only chain's key name.
+func buildPricerConfigs(
+	stellarFileCfg *common.Config,
+	genericConfig chainaccess.GenericConfig,
+) (map[string]pricerChainConfig, error) {
+	gas, err := stellarFileCfg.Pricer.Resolved()
+	if err != nil {
+		return nil, fmt.Errorf("resolve [pricer] config: %w", err)
+	}
+	out := make(map[string]pricerChainConfig)
+	for sel, addr := range genericConfig.FeeQuoterAddresses {
+		if addr == "" {
+			continue
+		}
+		feeQuoterID, err := common.NormalizeContractID(addr)
+		if err != nil {
+			return nil, fmt.Errorf("fee quoter address for chain %s: %w", sel, err)
+		}
+		nativeDecimals := uint8(7)
+		if d, ok := genericConfig.NativeTokenDecimals[sel]; ok {
+			if d > maxNativeTokenDecimals {
+				return nil, fmt.Errorf("native token decimals %d for chain %s exceeds %d", d, sel, maxNativeTokenDecimals)
+			}
+			nativeDecimals = d
+		}
+		keyName := common.StellarTransmitterKeyName
+		if chainCfg, ok := genericConfig.ChainConfiguration[sel]; ok && chainCfg.TransmitterKeyName != "" {
+			keyName = chainCfg.TransmitterKeyName
+		}
+		out[sel] = pricerChainConfig{feeQuoterID: feeQuoterID, nativeDecimals: nativeDecimals, keyName: keyName, gas: gas}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
 // CreateStellarAccessorFactory is registered with chainaccess.Register for the Stellar family.
 // Per-chain reader settings (RPC URL, network passphrase) come from the bind-mounted Stellar
 // TOML written by the devenv modifiers; on-ramp / RMN remote hex addresses come from the job
@@ -194,5 +235,10 @@ func CreateStellarAccessorFactory(lggr logger.Logger, genericConfig chainaccess.
 		return nil, err
 	}
 
-	return NewFactory(lggr, readerConfigs, destConfigs, genericConfig.MaxRetryDuration), nil
+	pricerConfigs, err := buildPricerConfigs(stellarFileCfg, genericConfig)
+	if err != nil {
+		return nil, err
+	}
+
+	return NewFactory(lggr, readerConfigs, destConfigs, pricerConfigs, genericConfig.MaxRetryDuration), nil
 }
