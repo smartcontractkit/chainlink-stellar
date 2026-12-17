@@ -73,6 +73,9 @@ func newGasReader(t *testing.T, client gasRPCClient, mutate func(*common.Resolve
 	t.Helper()
 	cfg, err := (&common.PricerConfig{}).Resolved()
 	require.NoError(t, err)
+	// Fallback expectations need a calibrated resource fee: resource 0 is
+	// refused (inclusion-only underpricing).
+	cfg.ResourceFeeStroops = 100_000
 	if mutate != nil {
 		mutate(&cfg)
 	}
@@ -92,34 +95,33 @@ func fallbackPrice(perMsg uint64, cfg common.ResolvedPricerConfig) *big.Int {
 
 func TestGetGasPriceFallback(t *testing.T) {
 	client := &fakeGasRPC{FakeRPC: eventsfetchertest.New(1, 1000), feeStats: defaultFeeStats(), txs: map[string]protocolrpc.GetTransactionResponse{}}
+	base := common.ResolvedPricerConfig{GasUnitsPerTx: 550_000, SafetyFactorPercent: 110}
 
-	t.Run("defaults: P90, no resource fee, x1.10, 550k units", func(t *testing.T) {
+	t.Run("calibrated fallback: P90 + 100k resource, x1.10, 550k units", func(t *testing.T) {
 		r := newGasReader(t, client, nil)
 		got, err := r.GetGasPrice(context.Background())
 		require.NoError(t, err)
-		// 200 × 110 × 10^29 / (550_000 × 100) = 4 × 10^25.
-		assert.Equal(t, new(big.Int).Mul(big.NewInt(4), big.NewInt(0).Exp(big.NewInt(10), big.NewInt(25), nil)), got.ExecutionFee.ToInt())
+		// (200 + 100_000) × 110 × 10^29 / (550_000 × 100).
+		assert.Equal(t, fallbackPrice(100_200, base), got.ExecutionFee.ToInt())
 		assert.Nil(t, got.DAFee)
 	})
 
 	t.Run("resource fee addend", func(t *testing.T) {
-		r := newGasReader(t, client, func(c *common.ResolvedPricerConfig) { c.ResourceFeeStroops = 100_000 })
+		r := newGasReader(t, client, func(c *common.ResolvedPricerConfig) { c.ResourceFeeStroops = 200_000 })
 		got, err := r.GetGasPrice(context.Background())
 		require.NoError(t, err)
-		// (200 + 100_000) × 110 × 10^29 / (550_000 × 100) = 2.004 × 10^28.
-		assert.Equal(t, new(big.Int).Mul(big.NewInt(2004), big.NewInt(0).Exp(big.NewInt(10), big.NewInt(25), nil)), got.ExecutionFee.ToInt())
+		assert.Equal(t, fallbackPrice(200_200, base), got.ExecutionFee.ToInt())
 	})
 
 	t.Run("percentile knob", func(t *testing.T) {
 		for _, tt := range []struct {
 			percentile string
-			p          uint64
-			want       int64 // × 10^25
-		}{{"P50", 100, 2}, {"P99", 300, 6}} {
+			perMsg     uint64
+		}{{"P50", 100_100}, {"P99", 100_300}} {
 			r := newGasReader(t, client, func(c *common.ResolvedPricerConfig) { c.InclusionFeePercentile = tt.percentile })
 			got, err := r.GetGasPrice(context.Background())
 			require.NoError(t, err)
-			assert.Equal(t, new(big.Int).Mul(big.NewInt(tt.want), big.NewInt(0).Exp(big.NewInt(10), big.NewInt(25), nil)), got.ExecutionFee.ToInt(), tt.percentile)
+			assert.Equal(t, fallbackPrice(tt.perMsg, base), got.ExecutionFee.ToInt(), tt.percentile)
 		}
 	})
 
@@ -127,20 +129,20 @@ func TestGetGasPriceFallback(t *testing.T) {
 		r := newGasReader(t, client, func(c *common.ResolvedPricerConfig) { c.GasUnitsPerTx = 7 })
 		got, err := r.GetGasPrice(context.Background())
 		require.NoError(t, err)
-		want := fallbackPrice(200, common.ResolvedPricerConfig{GasUnitsPerTx: 7, SafetyFactorPercent: 110})
+		want := fallbackPrice(100_200, common.ResolvedPricerConfig{GasUnitsPerTx: 7, SafetyFactorPercent: 110})
 		assert.Equal(t, want, got.ExecutionFee.ToInt())
-		assert.True(t, new(big.Int).Mod(want, big.NewInt(1)).Sign() >= 0) // want is integral
 	})
 
 	t.Run("native decimals other than 7", func(t *testing.T) {
 		cfg, err := (&common.PricerConfig{}).Resolved()
 		require.NoError(t, err)
+		cfg.ResourceFeeStroops = 100_000
 		r, err := newGasPriceReader(client, 8, cfg)
 		require.NoError(t, err)
 		got, err := r.GetGasPrice(context.Background())
 		require.NoError(t, err)
-		// scale 10^28: 200 × 110 × 10^28 / (550_000 × 100) = 4 × 10^24.
-		assert.Equal(t, new(big.Int).Mul(big.NewInt(4), big.NewInt(0).Exp(big.NewInt(10), big.NewInt(24), nil)), got.ExecutionFee.ToInt())
+		// scale 10^28: (200 + 100_000) × 110 × 10^28 / (550_000 × 100) = 2.004 × 10^27.
+		assert.Equal(t, new(big.Int).Mul(big.NewInt(2004), new(big.Int).Exp(big.NewInt(10), big.NewInt(24), nil)), got.ExecutionFee.ToInt())
 	})
 }
 
@@ -207,7 +209,7 @@ func TestGetGasPriceMeasuredFallsBack(t *testing.T) {
 			txErrs:   map[string]error{},
 		}
 	}
-	fallback := new(big.Int).Mul(big.NewInt(4), big.NewInt(0).Exp(big.NewInt(10), big.NewInt(25), nil))
+	fallback := fallbackPrice(100_200, common.ResolvedPricerConfig{GasUnitsPerTx: 550_000, SafetyFactorPercent: 110})
 
 	t.Run("too few executor txs", func(t *testing.T) {
 		client := newClient()
@@ -253,8 +255,47 @@ func TestGetGasPriceWithoutOffRampNeverFetchesEvents(t *testing.T) {
 	client := &fakeGasRPC{FakeRPC: eventsfetchertest.New(1, 1000), feeStats: defaultFeeStats(), txs: map[string]protocolrpc.GetTransactionResponse{}}
 	got, err := newGasReader(t, client, nil).GetGasPrice(context.Background())
 	require.NoError(t, err)
-	assert.Equal(t, new(big.Int).Mul(big.NewInt(4), big.NewInt(0).Exp(big.NewInt(10), big.NewInt(25), nil)), got.ExecutionFee.ToInt())
+	assert.Equal(t, fallbackPrice(100_200, common.ResolvedPricerConfig{GasUnitsPerTx: 550_000, SafetyFactorPercent: 110}), got.ExecutionFee.ToInt())
 	assert.Empty(t, client.Requests(), "no getEvents call without an OffRamp configured")
+}
+
+func TestGetGasPriceRefusesInclusionOnlyFallback(t *testing.T) {
+	offRamp := testStrkey(t, strkey.VersionByteContract, 9)
+	noResource := func(c *common.ResolvedPricerConfig) { c.ResourceFeeStroops = 0 }
+
+	t.Run("no offramp configured", func(t *testing.T) {
+		client := &fakeGasRPC{FakeRPC: eventsfetchertest.New(1, 1000), feeStats: defaultFeeStats(), txs: map[string]protocolrpc.GetTransactionResponse{}}
+		_, err := newGasReader(t, client, noResource).GetGasPrice(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "inclusion-only")
+	})
+
+	t.Run("measured source unavailable", func(t *testing.T) {
+		client := &fakeGasRPC{FakeRPC: eventsfetchertest.New(1, 1000), feeStats: defaultFeeStats(), txs: map[string]protocolrpc.GetTransactionResponse{}}
+		client.Override = func(_ int, _ protocolrpc.GetEventsRequest) (protocolrpc.GetEventsResponse, error, bool) {
+			return protocolrpc.GetEventsResponse{}, errors.New("boom"), true
+		}
+		_, err := newGasReader(t, client, func(c *common.ResolvedPricerConfig) {
+			noResource(c)
+			c.OffRampContractID = offRamp
+		}).GetGasPrice(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "inclusion-only")
+	})
+}
+
+func TestGetGasPriceCancelledContextPropagates(t *testing.T) {
+	offRamp := testStrkey(t, strkey.VersionByteContract, 9)
+	client := &fakeGasRPC{FakeRPC: eventsfetchertest.New(1, 1000), feeStats: defaultFeeStats(), txs: map[string]protocolrpc.GetTransactionResponse{}}
+	client.Add(eventsfetchertest.Event(950, 1, 0, 0, "tx1"))
+
+	r := newGasReader(t, client, func(c *common.ResolvedPricerConfig) { c.OffRampContractID = offRamp })
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := r.GetGasPrice(ctx)
+	require.Error(t, err)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestGetGasPriceErrors(t *testing.T) {
@@ -263,14 +304,6 @@ func TestGetGasPriceErrors(t *testing.T) {
 		_, err := newGasReader(t, client, nil).GetGasPrice(context.Background())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "read fee stats")
-	})
-
-	t.Run("non-positive computed price", func(t *testing.T) {
-		client := &fakeGasRPC{FakeRPC: eventsfetchertest.New(1, 1000), feeStats: defaultFeeStats(), txs: map[string]protocolrpc.GetTransactionResponse{}}
-		client.feeStats.SorobanInclusionFee = protocolrpc.FeeDistribution{} // all zero
-		_, err := newGasReader(t, client, nil).GetGasPrice(context.Background())
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "non-positive")
 	})
 }
 

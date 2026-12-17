@@ -93,14 +93,22 @@ func (r *gasPriceReader) GetGasPrice(ctx context.Context) (protocol.NativeGasPri
 }
 
 // perMessageCost resolves the stroops one executed message costs: the
-// measured source when it yields enough samples, else the fallback formula.
+// measured source when it yields enough samples, else the getFeeStats
+// percentile plus the calibrated resource-fee addend.
 func (r *gasPriceReader) perMessageCost(ctx context.Context, stats protocolrpc.GetFeeStatsResponse) (*big.Int, error) {
 	if r.cfg.OffRampContractID != "" {
 		measured, ok, err := r.measuredPerMessageCost(ctx, stats.LatestLedger)
-		// Measured-source RPC failures degrade to the fallback formula.
+		// A cancelled or expired context must never become a fallback price.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("measured cost source: %w", ctxErr)
+		}
 		if err == nil && ok {
 			return measured, nil
 		}
+		// Non-context measured-source RPC failures degrade to the fallback.
+	}
+	if r.cfg.ResourceFeeStroops == 0 {
+		return nil, errors.New("refusing to publish an inclusion-only price: [pricer] resource_fee_stroops is 0 and no measured exec costs are available")
 	}
 	inclusion, err := inclusionPercentile(stats.SorobanInclusionFee, r.cfg.InclusionFeePercentile)
 	if err != nil {
