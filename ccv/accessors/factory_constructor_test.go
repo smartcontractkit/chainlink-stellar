@@ -81,10 +81,11 @@ func TestBuildStellarDestConfigs(t *testing.T) {
 		fileCfg := &common.Config{
 			TransmitterConfigs: map[string]contracttransmitter.ContractTransmitterConfig{
 				sel: {
-					OffRampContractID:     "offramp-file",
-					RMNRemoteAddress:      "rmn-file",
-					CCIPStateChangedTopic: "topic",
-					MaxResourceFee:        750_000_000,
+					OffRampContractID:       "offramp-file",
+					RMNRemoteAddress:        "rmn-file",
+					CCIPStateChangedTopic:   "topic",
+					MaxResourceFee:          750_000_000,
+					TrustedRestoreContracts: []string{"CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"},
 				},
 			},
 		}
@@ -95,6 +96,7 @@ func TestBuildStellarDestConfigs(t *testing.T) {
 		assert.Equal(t, "rmn-file", out[sel].rmnRemoteContractID)
 		assert.Equal(t, common.StellarTransmitterKeyName, out[sel].keyName)
 		assert.Equal(t, int64(750_000_000), out[sel].maxResourceFee)
+		assert.Equal(t, []string{"CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"}, out[sel].trustedRestoreContracts)
 	})
 
 	t.Run("overlays hex addresses from ChainConfiguration", func(t *testing.T) {

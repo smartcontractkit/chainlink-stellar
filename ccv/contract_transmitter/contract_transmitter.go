@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/big"
 	"sync"
+	"time"
 
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"github.com/rs/zerolog"
@@ -35,7 +36,9 @@ const DefaultGasLimitOverride uint32 = 0
 
 var _ chainaccess.ContractTransmitter = (*ContractTransmitter)(nil)
 
-// DefaultMaxResourceFee caps one executor transaction's Soroban resource fee at 200 XLM.
+// DefaultMaxResourceFee caps one executor transaction's Soroban resource fee at
+// 200 XLM. A message whose execute would exceed the cap (including on retries
+// that scale the fee) is rejected with executor.ErrMessageRejectedByTransmitter.
 const DefaultMaxResourceFee int64 = 2_000_000_000
 
 // includedFailureLimit bounds included-and-failed attempts per message. One
@@ -57,6 +60,11 @@ type ContractTransmitterConfig struct {
 	// MaxResourceFee caps one transaction's Soroban resource fee, in stroops.
 	// Zero uses DefaultMaxResourceFee.
 	MaxResourceFee int64 `toml:"max_resource_fee"`
+	// TrustedRestoreContracts lists extra contracts (strkey C...) whose
+	// archived entries the transmitter restores at its own expense, on top of
+	// the CCIP contracts it derives from the OffRamp (e.g. token pools and
+	// tokens). Archived entries of any other contract get the message rejected.
+	TrustedRestoreContracts []string `toml:"trusted_restore_contracts"`
 }
 
 // ContractTransmitter transmits aggregated reports to the Stellar OffRamp
@@ -68,6 +76,7 @@ type ContractTransmitter struct {
 	ccipStateChangedTopic string
 	rmnRemoteAddress      string
 	offrampClient         *offrampbindings.OffRampClient
+	trust                 *restoreTrust
 
 	mu               sync.Mutex
 	includedFailures map[protocol.Bytes32]int
@@ -80,6 +89,7 @@ func NewContractTransmitterWithClient(
 	ccipStateChangedTopic string,
 	rmnRemoteAddress string,
 	lggr *zerolog.Logger,
+	opts ...Option,
 ) (*ContractTransmitter, error) {
 	if invoker == nil {
 		return nil, fmt.Errorf("invoker is required")
@@ -96,15 +106,27 @@ func NewContractTransmitterWithClient(
 
 	offrampClient := offrampbindings.NewOffRampClient(invoker, ccipOfframpAddress)
 
-	return &ContractTransmitter{
+	ct := &ContractTransmitter{
 		invoker:               invoker,
 		ccipOfframpAddress:    ccipOfframpAddress,
 		ccipStateChangedTopic: ccipStateChangedTopic,
 		rmnRemoteAddress:      rmnRemoteAddress,
 		lggr:                  lggr,
 		offrampClient:         offrampClient,
-		includedFailures:      make(map[protocol.Bytes32]int),
-	}, nil
+		trust: &restoreTrust{
+			invoker: invoker,
+			offramp: offrampClient,
+			base:    []string{ccipOfframpAddress, rmnRemoteAddress},
+			now:     time.Now,
+		},
+		includedFailures: make(map[protocol.Bytes32]int),
+	}
+	for _, opt := range opts {
+		if err := opt(ct); err != nil {
+			return nil, err
+		}
+	}
+	return ct, nil
 }
 
 // ConvertVerifierBlobToEIP2098 converts a single verifier result blob from the
@@ -205,8 +227,22 @@ func (ct *ContractTransmitter) ConvertAndWriteMessageToChain(ctx context.Context
 		convertedCCVData[i] = converted
 	}
 
-	err = ct.offrampClient.Execute(ctx, encodedMsg, ccvScVals, convertedCCVData, DefaultGasLimitOverride)
+	// Restoration is charged to the transmitter whichever contract owns the
+	// archived entries; only CCIP contracts' entries are restored (up front,
+	// in their own transaction). Failing to resolve them is transient.
+	trusted, err := ct.trust.contracts(ctx, uint64(report.Message.SourceChainSelector))
+	if err != nil {
+		ct.lggr.Error().Err(err).
+			Str("messageID", messageID.String()).
+			Msg("Unable to submit txn: resolving trusted restore contracts failed")
+		return fmt.Errorf("resolve trusted restore contracts: %w", err)
+	}
+	execCtx := deployment.ContextWithRestorePolicy(ctx, deployment.RestorePolicy{
+		TrustedContracts:        trusted,
+		MaxUntrustedResourceFee: MaxUntrustedRestoreFee,
+	})
 
+	err = ct.offrampClient.Execute(execCtx, encodedMsg, ccvScVals, convertedCCVData, DefaultGasLimitOverride)
 	if err != nil {
 		mayHavePaid := errors.Is(err, deployment.ErrTransactionFailed) ||
 			errors.Is(err, deployment.ErrTransactionResultUnreadable)
@@ -216,6 +252,17 @@ func (ct *ContractTransmitter) ConvertAndWriteMessageToChain(ctx context.Context
 			Str("messageID", messageID.String()).
 			Bool("terminal", terminal).
 			Msg("Unable to submit txn: offramp client execute failed")
+		// Both refusals happen before signing and are decided by what the
+		// receiver does, so retrying would only repeat them until the message
+		// expires: reject it and leave it for manual execution instead.
+		switch {
+		case errors.Is(err, bindings.ErrExternalArchivedBlocked):
+			return fmt.Errorf("message %s needs archived non-CCIP storage restored, which the transmitter will not pay for: %w: %w",
+				messageID.String(), err, executor.ErrMessageRejectedByTransmitter)
+		case errors.Is(err, deployment.ErrResourceFeeCapExceeded):
+			return fmt.Errorf("message %s execution exceeds the transmitter's resource fee cap: %w: %w",
+				messageID.String(), err, executor.ErrMessageRejectedByTransmitter)
+		}
 		if terminal {
 			ct.forgetIncludedFailure(messageID)
 			return errors.Join(executor.ErrMessageRejectedByTransmitter, err)

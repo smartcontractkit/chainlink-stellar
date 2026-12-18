@@ -10,6 +10,7 @@ import (
 	chainsel "github.com/smartcontractkit/chain-selectors"
 	"github.com/smartcontractkit/chainlink-ccv/pkg/chainaccess"
 	"github.com/smartcontractkit/chainlink-common/pkg/logger"
+	"github.com/smartcontractkit/chainlink-deployments-framework/datastore"
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
 	"github.com/smartcontractkit/chainlink-stellar/ccv/common"
 	sourcereader "github.com/smartcontractkit/chainlink-stellar/ccv/source_reader"
@@ -96,11 +97,12 @@ func buildStellarDestConfigs(
 	// Seed from Stellar TOML transmitter_configs / destination_reader_configs.
 	for sel, tc := range stellarFileCfg.TransmitterConfigs {
 		out[sel] = destinationConfig{
-			offRampContractID:   tc.OffRampContractID,
-			rmnRemoteContractID: tc.RMNRemoteAddress,
-			stateChangedTopic:   tc.CCIPStateChangedTopic,
-			keyName:             common.StellarTransmitterKeyName,
-			maxResourceFee:      tc.MaxResourceFee,
+			offRampContractID:       tc.OffRampContractID,
+			rmnRemoteContractID:     tc.RMNRemoteAddress,
+			stateChangedTopic:       tc.CCIPStateChangedTopic,
+			keyName:                 common.StellarTransmitterKeyName,
+			maxResourceFee:          tc.MaxResourceFee,
+			trustedRestoreContracts: tc.TrustedRestoreContracts,
 		}
 	}
 	for sel, drCfg := range stellarFileCfg.DestinationReaderConfigs {
@@ -177,6 +179,16 @@ func buildStellarDestConfigs(
 // ever duplicated network_passphrase and soroban_rpc_url, both of which the modifiers already
 // write into the mounted TOML.
 func CreateStellarAccessorFactory(lggr logger.Logger, genericConfig chainaccess.GenericConfig) (chainaccess.AccessorFactory, error) {
+	return CreateStellarAccessorFactoryWithDataStore(lggr, genericConfig, nil)
+}
+
+// CreateStellarAccessorFactoryWithDataStore is CreateStellarAccessorFactory
+// with a deployment datastore used to discover trusted token pools.
+func CreateStellarAccessorFactoryWithDataStore(
+	lggr logger.Logger,
+	genericConfig chainaccess.GenericConfig,
+	ds datastore.DataStore,
+) (chainaccess.AccessorFactory, error) {
 	configPath := stellarConfigPath()
 	stellarFileCfg, err := loadStellarFileConfig(configPath)
 	if err != nil {
@@ -194,5 +206,5 @@ func CreateStellarAccessorFactory(lggr logger.Logger, genericConfig chainaccess.
 		return nil, err
 	}
 
-	return NewFactory(lggr, readerConfigs, destConfigs, genericConfig.MaxRetryDuration), nil
+	return NewFactoryWithDataStore(lggr, readerConfigs, destConfigs, genericConfig.MaxRetryDuration, ds), nil
 }
