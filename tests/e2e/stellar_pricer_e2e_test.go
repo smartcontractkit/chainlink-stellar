@@ -9,9 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"fmt"
 	"github.com/rs/zerolog"
 	"github.com/stellar/go-stellar-sdk/strkey"
 	"github.com/stellar/go-stellar-sdk/xdr"
+
 	"github.com/stretchr/testify/require"
 
 	chainsel "github.com/smartcontractkit/chain-selectors"
@@ -28,6 +30,8 @@ import (
 
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
 	"github.com/smartcontractkit/chainlink-stellar/ccv/accessors"
+	"github.com/smartcontractkit/chainlink-stellar/ccv/common/events_fetcher"
+	ccvdst "github.com/smartcontractkit/chainlink-stellar/ccv/destination_reader"
 	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
 	ccvchain "github.com/smartcontractkit/chainlink-stellar/tests/ccv/chain"
 	helpers "github.com/smartcontractkit/chainlink-stellar/tests/testutils"
@@ -201,7 +205,7 @@ off_ramp_contract_id = "` + offRampStrkey + `"
 		require.NoError(t, err)
 		require.Len(t, gotToken, 1)
 		wantOnChain := new(big.Int).Div(
-			new(big.Int).Mul(newTokenPrice, pow10(18-int(token.Decimals))), pow10(18))
+			new(big.Int).Mul(newTokenPrice, pow10(18)), pow10(int(token.Decimals)))
 		require.Zero(t, scval.U128ToBigInt(gotToken[0].Value).Cmp(wantOnChain), "on-chain token price")
 		require.NotZero(t, gotToken[0].Timestamp, "timestamp advanced")
 
@@ -243,8 +247,12 @@ off_ramp_contract_id = "` + offRampStrkey + `"
 			execEvent, err := stellarChain.ConfirmExecOnDest(cctx, evmDetails.ChainSelector, cciptestinterfaces.MessageEventKey{SeqNum: seqNo}, e2eExecTimeout)
 			require.NoError(t, err)
 
-			// The calibration datum: the real stroops the executor paid.
-			tx, err := env.RPCClient.GetTransaction(cctx, protocolrpc.GetTransactionRequest{Hash: string(execEvent.TxID)})
+			// The calibration datum: the real stroops the executor paid. The
+			// stellar exec envelope carries no tx id, so read it off the
+			// OffRamp execution event (the same fetch the gas reader uses).
+			execTxHash, err := execTxHashFor(cctx, t, env, offRampStrkey, execEvent.Event.MessageID[:])
+			require.NoError(t, err)
+			tx, err := env.RPCClient.GetTransaction(cctx, protocolrpc.GetTransactionRequest{Hash: execTxHash})
 			require.NoError(t, err)
 			var txResult xdr.TransactionResult
 			require.NoError(t, xdr.SafeUnmarshalBase64(tx.TransactionDetails.ResultXDR, &txResult))
@@ -280,4 +288,33 @@ func newE2EPricerKeystore(t *testing.T, ctx context.Context) (keystore.Keystore,
 
 func pow10(n int) *big.Int {
 	return new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(n)), nil)
+}
+
+// execTxHashFor finds the execution event's transaction hash for one message.
+// The stellar exec envelope drops the tx id, so this re-reads the OffRamp
+// events and matches by message id.
+func execTxHashFor(ctx context.Context, t *testing.T, env *helpers.E2ETestEnv, offRampStrkey string, messageID []byte) (string, error) {
+	t.Helper()
+	latest, err := env.RPCClient.GetLatestLedger(ctx)
+	require.NoError(t, err)
+	from := uint32(1)
+	if latest.Sequence > 30 {
+		from = latest.Sequence - 29
+	}
+	filter, err := eventsfetcher.ContractTopicFilter(offRampStrkey, ccvdst.ExecutionStateChangedEventTopic)
+	require.NoError(t, err)
+	res, err := eventsfetcher.FetchRange(ctx, env.RPCClient, []protocolrpc.EventFilter{filter}, from, latest.Sequence, eventsfetcher.Options{})
+	require.NoError(t, err)
+	var want [32]byte
+	copy(want[:], messageID)
+	for _, e := range res.Events {
+		parsed, err := ccvdst.ParseExecutionStateChangedEvent(e)
+		if err != nil {
+			continue
+		}
+		if parsed.MessageId == want {
+			return parsed.TxHash, nil
+		}
+	}
+	return "", fmt.Errorf("no execution event for message %x in ledgers [%d, %d]", want, from, latest.Sequence)
 }
