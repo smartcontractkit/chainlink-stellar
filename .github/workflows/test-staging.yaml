@@ -62,7 +62,10 @@ jobs:
           STAGING_EVM_OFFRAMP: "0x48c903a26A0b5bDA0F5C8d700810377694FED265"
           STAGING_EVM_TOKEN: "0x52627841876bbf1839dfeC397901bc85b0da8030"
           STAGING_EVM_TOKEN_POOL: "0x76e359670262a1E21B917017Ab87D9372476d2b0"
-        run: cd tests && go test -v -count=1 -timeout 30m ./staging/... -run 'TestStagingStellarToEVM|TestStagingEVMToStellar'
+          # This env's FeeQuoter (staging_testnet_stellar datastore, stellar
+          # chain 4894814558906953166), for the read-only reader smoke.
+          STAGING_STELLAR_FEE_QUOTER: CC37AHECONJRUT3JQRLL4N56KZFWEPB7RE5UR6RVXKFRUNL3AV7E7SAL
+        run: cd tests && go test -v -count=1 -timeout 30m ./staging/... -run 'TestStagingStellarToEVM|TestStagingEVMToStellar|TestStellarFeeQuoterReaderSmoke'
 
       # No teardown or artifacts; ephemeral EVM senders sweep their leftover
       # ETH back to the treasury via t.Cleanup (helpers_test.go sweepEphemeralETH).
@@ -117,7 +120,10 @@ jobs:
           STAGING_EVM_OFFRAMP: "0x386577d8350D5814198974d16c3C756a638fBd62"
           STAGING_EVM_TOKEN: "0x4D06eE412e18390B7bc5667570b614D37449d708"
           STAGING_EVM_TOKEN_POOL: "0x0f3Aa69E3514c1fBeb0Ac3856b65C867968e358D"
-        run: cd tests && go test -v -count=1 -timeout 30m ./staging/... -run 'TestStagingStellarToEVM|TestStagingEVMToStellar'
+          # This env's FeeQuoter (shared staging_testnet datastore, stellar
+          # chain 4894814558906953166), for the read-only reader smoke.
+          STAGING_STELLAR_FEE_QUOTER: CATYEHVMQKV6S6HGOZO7GEZNUJRD5ON3A5VGREXVR2X4XIZYCZIARUQR
+        run: cd tests && go test -v -count=1 -timeout 30m ./staging/... -run 'TestStagingStellarToEVM|TestStagingEVMToStellar|TestStellarFeeQuoterReaderSmoke'
 
       # Shared env: other teams' traffic can hit the same receiver and lane,
       # so exact-delta assertions may flake; a single red nightly is noise.
