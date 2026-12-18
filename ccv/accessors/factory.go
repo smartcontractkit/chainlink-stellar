@@ -176,7 +176,6 @@ func (f *factory) GetAccessor(ctx context.Context, chainSelector protocol.ChainS
 			// Log-only until SetKeystore attaches the TXM (EVM parity).
 			fqWriter, err := newFeeQuoterWriter(f.lggr, stellarPricerConfig.feeQuoterID, readInvoker, tokenCache, rpcClient, stellarPricerConfig.nativeDecimals, stellarPricerConfig.gas.InclusionFeePercentile)
 			if err != nil {
-				return nil, fmt.Errorf("chain %d: %w", chainSelector, err)
 			}
 			a.feeQuoterReader = fqReader
 			a.gasPriceReader = gasReader
