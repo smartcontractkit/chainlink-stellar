@@ -257,12 +257,11 @@ type accessor struct {
 	// pricerConfigErr is set when the pricer is configured but the family TOML
 	// lacks the RPC endpoint or passphrase.
 	pricerConfigErr error
-	// feeQuoterWriterErr / serviceAddressesErr record pricer wiring failures
-	// at SetKeystore: the writer stays log-only and Degraded reports them.
-	feeQuoterWriterErr  error
-	serviceAddressesErr error
-	pricerRPCClient     *rpcclient.Client
-	pricerTxm           *txm.StellarTxm
+	// feeQuoterWriterErr records pricer wiring failures at SetKeystore: the
+	// writer stays log-only and Degraded reports it.
+	feeQuoterWriterErr error
+	pricerRPCClient    *rpcclient.Client
+	pricerTxm          *txm.StellarTxm
 }
 
 var (
@@ -323,10 +322,10 @@ func (a *accessor) SetKeystore(ctx context.Context, ks keystore.Keystore) error 
 				a.contractTransmitterErr = e
 			}
 			if a.hasPricer {
-				// The TXM would sign for the wrong network; keep the writer
-				// log-only and report it degraded.
+				// The TXM would sign for the wrong network: stop it so the
+				// writer goes log-only, and report it degraded.
+				a.stopPricerTxm()
 				a.feeQuoterWriterErr = e
-				a.serviceAddressesErr = e
 			}
 			return nil
 		}
@@ -485,12 +484,19 @@ func (a *accessor) GasPriceReader() (chainaccess.GasPriceReader, error) {
 	return a.gasPriceReader, nil
 }
 
-// Degraded implements the optional health interface: the pricer writer stuck
-// log-only or the reader's service addresses unknown surface on /health.
+// Degraded implements the optional health interface: a configured pricer
+// whose writer cannot send surfaces on /health — bad config, failed wiring,
+// or never-keyed alike.
 func (a *accessor) Degraded() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return errors.Join(a.serviceAddressesErr, a.feeQuoterWriterErr)
+	if a.pricerConfigErr != nil {
+		return a.pricerConfigErr
+	}
+	if a.hasPricer && a.feeQuoterWriter != nil && a.feeQuoterWriterErr == nil && a.pricerTxm == nil {
+		return errors.New("pricer writer is not keyed: price updates are only logged")
+	}
+	return a.feeQuoterWriterErr
 }
 
 var _ interface{ Degraded() error } = (*accessor)(nil)
@@ -499,11 +505,26 @@ var _ interface{ Degraded() error } = (*accessor)(nil)
 func (a *accessor) Close() error {
 	a.mu.Lock()
 	t := a.pricerTxm
+	a.pricerTxm = nil
 	a.mu.Unlock()
 	if t != nil {
 		return t.Close()
 	}
 	return nil
+}
+
+// stopPricerTxm stops a previously wired TXM and detaches it from the writer,
+// so a failed re-verification leaves the writer log-only without leaking
+// workers. Called with a.mu held.
+func (a *accessor) stopPricerTxm() {
+	if a.pricerTxm == nil {
+		return
+	}
+	t := a.pricerTxm
+	a.pricerTxm = nil
+	a.feeQuoterWriter.attachTxm(nil, "")
+	// StopOnce: a second stop reports "already stopped"; that is success.
+	_ = t.Close()
 }
 
 // wirePricer keys the pricer components: it loads the pricer key, cross-checks
@@ -514,11 +535,22 @@ func (a *accessor) wirePricer(ctx context.Context, ks keystore.Keystore) {
 	if a.pricerTxm != nil && a.feeQuoterWriterErr == nil {
 		return // already wired; SetKeystore re-invocations do not rebuild
 	}
+	// A failed earlier wiring must not leave the old manager running: its
+	// workers would leak and its in-flight statuses become unreachable.
+	a.stopPricerTxm()
+
+	// The executor's Deployer and this TXM would submit from one account
+	// with independent sequence bookkeeping: require distinct keys.
+	if a.hasDest && a.pricerCfg.keyName == a.destCfg.keyName {
+		a.feeQuoterWriterErr = fmt.Errorf(
+			"pricer and executor share signing key %q on chain %d: set a distinct transmitter_key_name for the pricer",
+			a.pricerCfg.keyName, a.chainSelector)
+		return
+	}
+
 	signer, err := LoadStellarKeystoreSigner(ctx, ks, a.pricerCfg.keyName)
 	if err != nil {
-		e := fmt.Errorf("load pricer keystore signer: %w", err)
-		a.feeQuoterWriterErr = e
-		a.serviceAddressesErr = e
+		a.feeQuoterWriterErr = fmt.Errorf("load pricer keystore signer: %w", err)
 		return
 	}
 
@@ -530,18 +562,15 @@ func (a *accessor) wirePricer(ctx context.Context, ks keystore.Keystore) {
 		}
 	}
 	if chainID == "" {
-		e := fmt.Errorf("chain %d is not a known stellar chain", a.chainSelector)
-		a.feeQuoterWriterErr = e
-		a.serviceAddressesErr = e
+		a.feeQuoterWriterErr = fmt.Errorf("chain %d is not a known stellar chain", a.chainSelector)
 		return
 	}
 	// The TXM signs with the chain ID's canonical passphrase; a TOML mismatch
 	// means every signature is rejected on chain — fail at wiring time.
 	derived, err := chainsel.StellarPassphraseFromChainId(chainID)
 	if err != nil || derived != a.readerCfg.NetworkPassphrase {
-		e := fmt.Errorf("network passphrase mismatch for chain %d: TOML %q, chain ID %q", a.chainSelector, a.readerCfg.NetworkPassphrase, derived)
-		a.feeQuoterWriterErr = e
-		a.serviceAddressesErr = e
+		a.feeQuoterWriterErr = fmt.Errorf("network passphrase mismatch for chain %d: TOML %q, chain ID %q",
+			a.chainSelector, a.readerCfg.NetworkPassphrase, derived)
 		return
 	}
 
@@ -549,24 +578,19 @@ func (a *accessor) wirePricer(ctx context.Context, ks keystore.Keystore) {
 	getClient := func(context.Context) (txm.RPCClient, error) { return a.pricerRPCClient, nil }
 	t, err := txm.New(a.lggr, bridge, config.TxManagerConfig{}, getClient, chainID)
 	if err != nil {
-		e := fmt.Errorf("build pricer txm: %w", err)
-		a.feeQuoterWriterErr = e
-		a.serviceAddressesErr = e
+		a.feeQuoterWriterErr = fmt.Errorf("build pricer txm: %w", err)
 		return
 	}
 	// Start only spawns goroutines (noeagerio); the fee tracker tolerates a
 	// temporarily unreachable endpoint.
 	if err := t.Start(ctx); err != nil {
-		e := fmt.Errorf("start pricer txm: %w", err)
-		a.feeQuoterWriterErr = e
-		a.serviceAddressesErr = e
+		a.feeQuoterWriterErr = fmt.Errorf("start pricer txm: %w", err)
 		return
 	}
 	a.pricerTxm = t
 	a.feeQuoterWriter.attachTxm(t, signer.Address())
 	a.feeQuoterReader.SetServiceAddresses([]string{signer.Address()})
 	a.feeQuoterWriterErr = nil
-	a.serviceAddressesErr = nil
 	a.zlggr.Info().
 		Str("chain_selector", a.strSelector).
 		Str("key_name", a.pricerCfg.keyName).

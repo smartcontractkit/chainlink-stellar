@@ -2,11 +2,13 @@ package accessors
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
 
+	"github.com/rs/zerolog"
 	chainsel "github.com/smartcontractkit/chain-selectors"
 	"github.com/smartcontractkit/chainlink-ccv/pkg/chainaccess"
 	"github.com/smartcontractkit/chainlink-ccv/protocol"
@@ -16,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
+	"github.com/smartcontractkit/chainlink-stellar/ccv/common"
 	sourcereader "github.com/smartcontractkit/chainlink-stellar/ccv/source_reader"
 )
 
@@ -74,7 +77,7 @@ func TestSetKeystore_PricerWiring(t *testing.T) {
 		createKey(t, ks, "pricer/stellar_key", keystore.Ed25519)
 
 		require.NoError(t, a.SetKeystore(ctx, ks))
-		defer require.NoError(t, a.Close())
+		t.Cleanup(func() { require.NoError(t, a.Close()) })
 
 		txmInst, from := a.feeQuoterWriter.txmState()
 		require.NotNil(t, txmInst, "writer must be TXM-backed after SetKeystore")
@@ -122,21 +125,92 @@ func TestSetKeystore_PricerWiring(t *testing.T) {
 
 		createKey(t, ks, "pricer/stellar_key", keystore.Ed25519)
 		require.NoError(t, a.SetKeystore(ctx, ks))
-		defer require.NoError(t, a.Close())
+		t.Cleanup(func() { require.NoError(t, a.Close()) })
 
 		txmInst, _ := a.feeQuoterWriter.txmState()
 		require.NotNil(t, txmInst, "second SetKeystore must retry the wiring")
 		require.NoError(t, a.Degraded())
 	})
 
+	t.Run("identity failure after wiring: stop, degrade, recover", func(t *testing.T) {
+		a, ks := newPricerKeyedAccessor(t, "pricer/stellar_key", "")
+		createKey(t, ks, "pricer/stellar_key", keystore.Ed25519)
+		require.NoError(t, a.SetKeystore(ctx, ks))
+		old := a.pricerTxm
+		require.NotNil(t, old)
+
+		a.mu.Lock()
+		a.networkVerify = func(context.Context, sourcereader.ReaderConfig, protocol.ChainSelector, zerolog.Logger) error {
+			return errors.New("wrong network")
+		}
+		a.mu.Unlock()
+		require.NoError(t, a.SetKeystore(ctx, ks))
+
+		txmInst, _ := a.feeQuoterWriter.txmState()
+		require.Nil(t, txmInst, "the failed re-verification must leave the writer log-only")
+		require.Error(t, a.Degraded())
+		require.Error(t, old.Close(), "the old TXM was already stopped by the failure path")
+
+		a.mu.Lock()
+		a.networkVerify = nil
+		a.mu.Unlock()
+		require.NoError(t, a.SetKeystore(ctx, ks))
+		t.Cleanup(func() { require.NoError(t, a.Close()) })
+		txmInst, _ = a.feeQuoterWriter.txmState()
+		require.NotNil(t, txmInst, "a later SetKeystore must re-wire")
+		require.NoError(t, a.Degraded())
+	})
+
+	t.Run("shared signing key with the executor is rejected", func(t *testing.T) {
+		// Both configs fall back to the same default TransmitterKeyName: the
+		// combined deployment must be refused until distinct keys are configured.
+		selStr := strconv.FormatUint(chainsel.STELLAR_LOCALNET.Selector, 10)
+		gas, err := (&common.PricerConfig{}).Resolved()
+		require.NoError(t, err)
+		f := &factory{
+			lggr:         logger.Test(t),
+			readerConfig: map[string]sourcereader.ReaderConfig{selStr: {SorobanRPCURL: "http://localhost:8000", NetworkPassphrase: "p"}},
+			destConfig:   map[string]destinationConfig{selStr: {keyName: common.StellarTransmitterKeyName}},
+			pricerConfig: map[string]pricerChainConfig{selStr: {feeQuoterID: validContractHex, keyName: common.StellarTransmitterKeyName, gas: gas}},
+		}
+		acc, err := f.GetAccessor(ctx, protocol.ChainSelector(chainsel.STELLAR_LOCALNET.Selector))
+		require.NoError(t, err)
+		a := acc.(*accessor)
+
+		ks := newTestKeystore(t)
+		createKey(t, ks, common.StellarTransmitterKeyName, keystore.Ed25519)
+		require.NoError(t, a.SetKeystore(ctx, ks))
+
+		txmInst, _ := a.feeQuoterWriter.txmState()
+		require.Nil(t, txmInst, "the shared key must keep the writer log-only")
+		err = a.Degraded()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "distinct transmitter_key_name")
+	})
+
 	t.Run("Close stops the TXM", func(t *testing.T) {
 		a, ks := newPricerKeyedAccessor(t, "pricer/stellar_key", "")
 		createKey(t, ks, "pricer/stellar_key", keystore.Ed25519)
 		require.NoError(t, a.SetKeystore(ctx, ks))
+		txClosed := a.pricerTxm
+		require.NotNil(t, txClosed)
 
 		require.NoError(t, a.Close())
-		// StopOnce: already stopped, reported as an error not a no-op.
-		require.Error(t, a.Close())
+		// The manager's own StopOnce reports already-stopped; the accessor
+		// itself is nil-safe once the manager is detached.
+		require.Error(t, txClosed.Close())
+		require.NoError(t, a.Close())
+	})
+
+	t.Run("nil keystore: unwired writer reports degraded", func(t *testing.T) {
+		a, _ := newPricerKeyedAccessor(t, "pricer/stellar_key", "")
+		require.NoError(t, a.SetKeystore(ctx, nil))
+
+		txmInst, _ := a.feeQuoterWriter.txmState()
+		require.Nil(t, txmInst)
+		err := a.Degraded()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not keyed")
 	})
 
 	t.Run("no pricer config: nothing wires, degraded nil", func(t *testing.T) {
