@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/smartcontractkit/chainlink-common/keystore"
 	"github.com/stellar/go-stellar-sdk/strkey"
@@ -58,6 +59,20 @@ func TestKeystoreBridge(t *testing.T) {
 		_, err := fb.Sign(context.Background(), addr, data)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "boom")
+	})
+
+	t.Run("keystore that ignores ctx is bounded by the sign timeout", func(t *testing.T) {
+		hanging := &bridgeKeystore{sign: func(context.Context, keystore.SignRequest) (keystore.SignResponse, error) {
+			<-make(chan struct{}) // never returns
+		}}
+		hb := newKeystoreBridge(hanging, "pricer/stellar_key", addr)
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		_, err := hb.Sign(ctx, addr, data)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Less(t, time.Since(start), 2*time.Second, "Sign must not block on the hung keystore")
 	})
 
 	t.Run("decrypt is not supported", func(t *testing.T) {

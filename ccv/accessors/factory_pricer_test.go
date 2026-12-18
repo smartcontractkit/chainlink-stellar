@@ -175,6 +175,7 @@ func TestGetAccessorPricerMissingRPC(t *testing.T) {
 		call func() error
 	}{
 		{"FeeQuoterReader", func() error { _, err := acc.FeeQuoterReader(); return err }},
+		{"FeeQuoterWriter", func() error { _, err := acc.FeeQuoterWriter(); return err }},
 		{"GasPriceReader", func() error { _, err := acc.GasPriceReader(); return err }},
 	} {
 		t.Run(getter.name, func(t *testing.T) {

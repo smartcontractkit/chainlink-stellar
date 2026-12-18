@@ -12,8 +12,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/smartcontractkit/chainlink-ccv/protocol"
-	commontypes "github.com/smartcontractkit/chainlink-common/pkg/types"
 	"github.com/smartcontractkit/chainlink-common/pkg/logger"
+	commontypes "github.com/smartcontractkit/chainlink-common/pkg/types"
 
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
 	"github.com/smartcontractkit/chainlink-stellar/ccv/common"
@@ -220,6 +220,14 @@ func TestFeeQuoterWriterKeyed(t *testing.T) {
 		// (15000 + P90 200) stroops × 10^29.
 		want := new(big.Int).Mul(big.NewInt(15200), new(big.Int).Exp(big.NewInt(10), big.NewInt(29), nil))
 		assert.Equal(t, want, got)
+	})
+
+	t.Run("estimate rejects a restoration-required simulation", func(t *testing.T) {
+		txmFake.simulate = protocolrpc.SimulateTransactionResponse{MinResourceFee: 15000, RestorePreamble: &protocolrpc.RestorePreamble{}}
+		_, err := w.EstimateUpdateCost(context.Background(), nil,
+			[]protocol.GasTokenPriceUpdate{gasUpdate(1001, big.NewInt(1e16), nil)})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "archived footprint entries must be restored")
 	})
 
 	t.Run("enqueue error propagates", func(t *testing.T) {

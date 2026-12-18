@@ -440,6 +440,9 @@ func (a *accessor) FeeQuoterReader() (chainaccess.FeeQuoterReader, error) {
 func (a *accessor) FeeQuoterWriter() (chainaccess.FeeQuoterWriter, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.pricerConfigErr != nil {
+		return nil, a.pricerConfigErr
+	}
 	if a.feeQuoterWriter == nil {
 		return nil, errors.New("fee quoter writer not available: no fee quoter configured for this chain")
 	}

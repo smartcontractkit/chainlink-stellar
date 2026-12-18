@@ -135,6 +135,11 @@ func (w *feeQuoterWriter) EstimateUpdateCost(ctx context.Context, tokenPrices []
 	if err != nil {
 		return nil, fmt.Errorf("simulate update_prices: %w", err)
 	}
+	// A RestorePreamble prices the restore transaction, not the update: its
+	// MinResourceFee would be an incomplete estimate (InvokerAdapter parity).
+	if resp.RestorePreamble != nil {
+		return nil, errors.New("simulate update_prices: archived footprint entries must be restored before an estimate is available")
+	}
 	stats, err := w.client.GetFeeStats(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("read fee stats: %w", err)
