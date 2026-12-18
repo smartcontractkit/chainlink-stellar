@@ -63,7 +63,8 @@ func TestKeystoreBridge(t *testing.T) {
 
 	t.Run("keystore that ignores ctx is bounded by the sign timeout", func(t *testing.T) {
 		hanging := &bridgeKeystore{sign: func(context.Context, keystore.SignRequest) (keystore.SignResponse, error) {
-			<-make(chan struct{}) // never returns
+			<-make(chan struct{}) // blocks forever
+			return keystore.SignResponse{}, nil // unreachable
 		}}
 		hb := newKeystoreBridge(hanging, "pricer/stellar_key", addr)
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
