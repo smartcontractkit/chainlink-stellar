@@ -8,13 +8,14 @@ import (
 	"time"
 
 	evmcommon "github.com/ethereum/go-ethereum/common"
+	"github.com/mr-tron/base58"
 	"github.com/stellar/go-stellar-sdk/strkey"
 
 	"github.com/smartcontractkit/chainlink-ccv/build/devenv/cciptestinterfaces"
 	"github.com/smartcontractkit/chainlink-ccv/protocol"
 	routerbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/router"
-	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
 	common "github.com/smartcontractkit/chainlink-stellar/ccv/common"
+	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
 )
 
 // StellarSendOptions is the cciptestinterfaces.ChainSendOption implementation for Stellar.
@@ -62,12 +63,16 @@ func (c *Chain) BuildV3ExtraArgs(
 		return nil, fmt.Errorf("get token receiver from destination chain: %w", err)
 	}
 	// Dest impls return nil today (the EVM one does); the tcapi params ARE
-	// the receiver address, so resolve them directly for an EVM dest.
+	// the receiver address, so resolve EVM hex and Solana base58 forms
+	// directly — the base58 branch mirrors the Solana dest impl's
+	// PublicKeyFromBase58 string handling.
 	if len(tokenReceiver) == 0 && tokenReceiverParams != nil {
 		switch v := tokenReceiverParams.(type) {
 		case string:
 			if evmcommon.IsHexAddress(v) {
 				tokenReceiver = cciptestinterfaces.MessageV3TokenReceiver(evmcommon.HexToAddress(v).Bytes())
+			} else if raw, err := base58.Decode(v); err == nil && len(raw) == 32 {
+				tokenReceiver = cciptestinterfaces.MessageV3TokenReceiver(raw)
 			}
 		case []byte:
 			tokenReceiver = cciptestinterfaces.MessageV3TokenReceiver(v)

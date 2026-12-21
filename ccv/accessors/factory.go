@@ -11,6 +11,8 @@ import (
 
 	"github.com/rs/zerolog"
 	"github.com/stellar/go-stellar-sdk/clients/rpcclient"
+	"github.com/stellar/go-stellar-sdk/strkey"
+	"github.com/stellar/go-stellar-sdk/txnbuild"
 
 	chainsel "github.com/smartcontractkit/chain-selectors"
 	"github.com/smartcontractkit/chainlink-ccv/bootstrap"
@@ -19,6 +21,7 @@ import (
 	"github.com/smartcontractkit/chainlink-common/keystore"
 	"github.com/smartcontractkit/chainlink-common/pkg/logger"
 
+	"github.com/smartcontractkit/chainlink-stellar/bindings"
 	"github.com/smartcontractkit/chainlink-stellar/ccv/common"
 	contracttransmitter "github.com/smartcontractkit/chainlink-stellar/ccv/contract_transmitter"
 	destinationreader "github.com/smartcontractkit/chainlink-stellar/ccv/destination_reader"
@@ -44,6 +47,16 @@ type destinationConfig struct {
 	maxResourceFee int64
 }
 
+// pricerChainConfig holds the per-chain pricer settings: the Fee Quoter
+// contract, the native token's decimals, the signing key name and the
+// resolved gas-price knobs ([pricer] table).
+type pricerChainConfig struct {
+	feeQuoterID    string
+	nativeDecimals uint8
+	keyName        string
+	gas            common.ResolvedPricerConfig
+}
+
 type factory struct {
 	lggr logger.Logger
 
@@ -57,6 +70,10 @@ type factory struct {
 	// nil for committee-verifier-only deployments where no executor config was
 	// provided in the GenericConfig overlay.
 	destConfig map[string]destinationConfig
+
+	// pricerConfig is keyed by chain selector and holds the settings for the
+	// pricer components. Nil when no Fee Quoter addresses were configured.
+	pricerConfig map[string]pricerChainConfig
 
 	// attemptCacheExpiration mirrors executor.Configuration.MaxRetryDuration and
 	// is forwarded to destinationreader.New so the execution-attempt poller's
@@ -78,7 +95,7 @@ type factory struct {
 // be constructed at this time. Missing capabilities are reported as errors only
 // when the corresponding getter is called.
 func (f *factory) GetAccessor(ctx context.Context, chainSelector protocol.ChainSelector) (chainaccess.Accessor, error) {
-	if f.readerConfig == nil && f.destConfig == nil {
+	if f.readerConfig == nil && f.destConfig == nil && f.pricerConfig == nil {
 		return nil, fmt.Errorf("stellar ccip config is not set - can't get accessor for chain %d", chainSelector)
 	}
 
@@ -93,7 +110,8 @@ func (f *factory) GetAccessor(ctx context.Context, chainSelector protocol.ChainS
 	strSelector := strconv.FormatUint(uint64(chainSelector), 10)
 	stellarReaderConfig, hasReader := f.readerConfig[strSelector]
 	stellarDestConfig, hasDest := f.destConfig[strSelector]
-	if !hasReader && !hasDest {
+	stellarPricerConfig, hasPricer := f.pricerConfig[strSelector]
+	if !hasReader && !hasDest && !hasPricer {
 		return nil, fmt.Errorf("stellar config not found for chain %d", chainSelector)
 	}
 
@@ -112,6 +130,8 @@ func (f *factory) GetAccessor(ctx context.Context, chainSelector protocol.ChainS
 		hasReader:              hasReader,
 		destCfg:                stellarDestConfig,
 		hasDest:                hasDest,
+		pricerCfg:              stellarPricerConfig,
+		hasPricer:              hasPricer,
 		attemptCacheExpiration: f.attemptCacheExpiration,
 		networkVerify:          f.networkVerify,
 	}
@@ -136,6 +156,26 @@ func (f *factory) GetAccessor(ctx context.Context, chainSelector protocol.ChainS
 		a.contractTransmitterErr = errDestConfigMissing
 	}
 
+	// The pricer components are read-only until a keystore arrives, so they
+	// are built here; they need the family TOML's RPC endpoint and passphrase.
+	if hasPricer {
+		if stellarReaderConfig.SorobanRPCURL == "" || stellarReaderConfig.NetworkPassphrase == "" {
+			a.pricerConfigErr = fmt.Errorf("soroban rpc url and network passphrase are required for the pricer on chain %d (set reader_configs[%q])", chainSelector, strSelector)
+		} else {
+			rpcClient := rpcclient.NewClient(stellarReaderConfig.SorobanRPCURL, rpclimit.NewClient(60*time.Second))
+			fqReader, err := newFeeQuoterReader(newReadOnlyInvoker(rpcClient, stellarReaderConfig.NetworkPassphrase), stellarPricerConfig.feeQuoterID, NewTokenMetadataCache())
+			if err != nil {
+				return nil, fmt.Errorf("chain %d: %w", chainSelector, err)
+			}
+			gasReader, err := newGasPriceReader(rpcClient, stellarPricerConfig.nativeDecimals, stellarPricerConfig.gas)
+			if err != nil {
+				return nil, fmt.Errorf("chain %d: %w", chainSelector, err)
+			}
+			a.feeQuoterReader = fqReader
+			a.gasPriceReader = gasReader
+		}
+	}
+
 	return a, nil
 }
 
@@ -147,12 +187,14 @@ func NewFactory(
 	lggr logger.Logger,
 	readerConfig map[string]sourcereader.ReaderConfig,
 	destConfig map[string]destinationConfig,
+	pricerConfig map[string]pricerChainConfig,
 	attemptCacheExpiration time.Duration,
 ) chainaccess.AccessorFactory {
 	return &factory{
 		lggr:                   lggr,
 		readerConfig:           readerConfig,
 		destConfig:             destConfig,
+		pricerConfig:           pricerConfig,
 		attemptCacheExpiration: attemptCacheExpiration,
 		networkVerify:          defaultNetworkVerify,
 	}
@@ -164,7 +206,7 @@ func NewFactory(
 // compatibility with existing tests that called NewFactory(lggr, configMap)
 // before the executor path was added.
 func NewReaderFactory(lggr logger.Logger, readerConfig map[string]sourcereader.ReaderConfig) chainaccess.AccessorFactory {
-	return NewFactory(lggr, readerConfig, nil, 0)
+	return NewFactory(lggr, readerConfig, nil, nil, 0)
 }
 
 type accessor struct {
@@ -177,6 +219,8 @@ type accessor struct {
 	hasReader              bool
 	destCfg                destinationConfig
 	hasDest                bool
+	pricerCfg              pricerChainConfig
+	hasPricer              bool
 	attemptCacheExpiration time.Duration
 
 	// networkVerify is copied from the factory in GetAccessor; nil skips the
@@ -195,6 +239,12 @@ type accessor struct {
 	destReaderErr          error
 	contractTransmitter    chainaccess.ContractTransmitter
 	contractTransmitterErr error
+
+	feeQuoterReader *feeQuoterReader
+	gasPriceReader  *gasPriceReader
+	// pricerConfigErr is set when the pricer is configured but the family TOML
+	// lacks the RPC endpoint or passphrase.
+	pricerConfigErr error
 }
 
 var (
@@ -356,13 +406,6 @@ func (a *accessor) ContractTransmitter() (chainaccess.ContractTransmitter, error
 	return a.contractTransmitter, nil
 }
 
-// CCIPAPIParser implements chainaccess.Accessor. Stellar does not consume
-// the CCIP API, so this always returns a not-available error (the interface's
-// sanctioned no-support form; see ccv changelog 2026-11-23_ccip_api_parser).
-func (a *accessor) CCIPAPIParser() (chainaccess.CCIPAPIParser, error) {
-	return nil, errors.New("ccip api parser not available: stellar")
-}
-
 // CCTPCodec implements chainaccess.Accessor. CCTP is not supported on Stellar,
 // so this always returns a not-available error; only the token verifier's
 // CCTP path calls it, which is never configured for Stellar chains.
@@ -370,11 +413,18 @@ func (a *accessor) CCTPCodec() (chainaccess.CCTPCodec, error) {
 	return nil, errors.New("cctp codec not available: CCTP is not supported on stellar")
 }
 
-// FeeQuoterReader implements chainaccess.Accessor. No Stellar FeeQuoter
-// implementation exists yet, so this always returns a not-available error
-// (the pricer path that calls it is never configured for Stellar chains).
+// FeeQuoterReader implements chainaccess.Accessor: available on chains with a
+// configured Fee Quoter address.
 func (a *accessor) FeeQuoterReader() (chainaccess.FeeQuoterReader, error) {
-	return nil, errors.New("fee quoter reader not available: stellar fee quoter not implemented")
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.pricerConfigErr != nil {
+		return nil, a.pricerConfigErr
+	}
+	if a.feeQuoterReader == nil {
+		return nil, errors.New("fee quoter reader not available: no fee quoter configured for this chain")
+	}
+	return a.feeQuoterReader, nil
 }
 
 // FeeQuoterWriter implements chainaccess.Accessor. No Stellar FeeQuoter
@@ -383,16 +433,50 @@ func (a *accessor) FeeQuoterWriter() (chainaccess.FeeQuoterWriter, error) {
 	return nil, errors.New("fee quoter writer not available: stellar fee quoter not implemented")
 }
 
-// GasPriceReader implements chainaccess.Accessor. No Stellar native gas price
-// reader exists yet, so this always returns a not-available error.
+// GasPriceReader implements chainaccess.Accessor: available on chains with a
+// configured Fee Quoter address.
 func (a *accessor) GasPriceReader() (chainaccess.GasPriceReader, error) {
-	return nil, errors.New("gas price reader not available: stellar gas price reader not implemented")
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.pricerConfigErr != nil {
+		return nil, a.pricerConfigErr
+	}
+	if a.gasPriceReader == nil {
+		return nil, errors.New("gas price reader not available: no fee quoter configured for this chain")
+	}
+	return a.gasPriceReader, nil
 }
 
 // Close implements chainaccess.Accessor. The Stellar accessor is stateless
 // (no background services), so this is a no-op that returns nil.
 func (a *accessor) Close() error {
 	return nil
+}
+
+// staticSimSigner is the read-only TxSigner of the pricer's simulation
+// invoker: SimulateContract uses only Address() and never signs.
+type staticSimSigner struct{ addr string }
+
+func (s staticSimSigner) Address() string { return s.addr }
+
+func (s staticSimSigner) SignTransaction(context.Context, string, *txnbuild.Transaction) (*txnbuild.Transaction, error) {
+	return nil, errors.New("staticSimSigner is read-only: signing is not supported")
+}
+
+// zeroAccountStrkey is a well-formed G… of an account that does not exist;
+// simulations tolerate the missing source account (sequence 0).
+var zeroAccountStrkey = sync.OnceValue(func() string {
+	s, err := strkey.Encode(strkey.VersionByteAccountID, make([]byte, 32))
+	if err != nil {
+		panic(err) // unreachable: the account version byte is always encodable
+	}
+	return s
+})
+
+// newReadOnlyInvoker builds the simulation-only deployer shared by the pricer
+// read components. Auto-restore is off: it would sign restore transactions.
+func newReadOnlyInvoker(rpcClient *rpcclient.Client, networkPassphrase string) bindings.Invoker {
+	return deployment.NewDeployerWithSigner(rpcClient, networkPassphrase, staticSimSigner{zeroAccountStrkey()}, deployment.WithAutoRestore(false))
 }
 
 // buildSourceReaderWithSigner constructs a SourceReader using a keystore-backed

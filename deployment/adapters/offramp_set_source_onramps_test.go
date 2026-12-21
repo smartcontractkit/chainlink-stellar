@@ -1,10 +1,12 @@
 package adapters
 
 import (
+	"bytes"
 	"context"
 	"strings"
 	"testing"
 
+	"github.com/mr-tron/base58"
 	mcmstypes "github.com/smartcontractkit/mcms/types"
 	"github.com/stellar/go-stellar-sdk/xdr"
 	"github.com/stretchr/testify/require"
@@ -152,9 +154,20 @@ func TestParseOffRampSourceOnRampAddresses(t *testing.T) {
 		require.Len(t, out, 1)
 	})
 
+	t.Run("base58 pubkey (Solana) decodes", func(t *testing.T) {
+		t.Parallel()
+		pubkey := base58.Encode(bytes.Repeat([]byte{0xAB}, 32))
+		out, err := parseOffRampSourceOnRampAddresses([]string{pubkey})
+		require.NoError(t, err)
+		require.Len(t, out, 1)
+		require.Len(t, out[0], 32)
+	})
+
 	t.Run("invalid", func(t *testing.T) {
 		t.Parallel()
-		for _, addr := range []string{"0x", "nope", "ababab", "0x" + strings.Repeat("ab", 256)} {
+		// Non-0x strings decode as base58 (Solana sources), so the non-0x
+		// cases must fall outside the base58 alphabet too ("n0pe" has 0).
+		for _, addr := range []string{"0x", "n0pe", "0xzz", "0x" + strings.Repeat("ab", 256)} {
 			_, err := parseOffRampSourceOnRampAddresses([]string{addr})
 			require.Error(t, err, addr)
 		}
@@ -333,4 +346,20 @@ func onRampBytes(n int, v byte) []byte {
 		out[i] = v
 	}
 	return out
+}
+
+func TestDecodeOffRampOnRampAddress(t *testing.T) {
+	t.Parallel()
+	// 0x-hex keeps its existing path.
+	raw, err := decodeOffRampOnRampAddress("0x" + strings.Repeat("ab", 32))
+	require.NoError(t, err)
+	require.Len(t, raw, 32)
+
+	// A base58 pubkey (Solana) decodes to its raw 32 bytes.
+	solana, err := decodeOffRampOnRampAddress("8sDRAkBJQhF6e5bKuFi3iweCcSoqoGwSFWd2p6yQw2by")
+	require.NoError(t, err)
+	require.Len(t, solana, 32)
+
+	_, err = decodeOffRampOnRampAddress("not-an-address")
+	require.ErrorContains(t, err, "want 0x-hex or base58")
 }

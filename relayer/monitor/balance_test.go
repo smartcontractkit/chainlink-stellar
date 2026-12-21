@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	protocolrpc "github.com/stellar/go-stellar-sdk/protocols/rpc"
 	"github.com/stellar/go-stellar-sdk/xdr"
 	"github.com/stretchr/testify/assert"
@@ -192,4 +193,59 @@ func TestBalanceMonitor_StaysHealthyOnRPCErrors(t *testing.T) {
 	for name, err := range m.HealthReport() {
 		require.NoError(t, err, "service %s must stay healthy through RPC errors", name)
 	}
+}
+
+// TestBalanceMonitor_EmitsNodeBalancePrometheusGauge starts the full monitor with a
+// funded account and asserts the balance is exposed as the node_balance Prometheus gauge.
+func TestBalanceMonitor_EmitsNodeBalancePrometheusGauge(t *testing.T) {
+	entry := accountEntryXDR(t, 578_800_000) // 57.88 XLM
+	rpc := mocks.NewMockBalanceMonitorRPCClient(t)
+	rpc.EXPECT().GetLedgerEntries(mock.Anything, mock.Anything).Return(entriesResponse(entry), nil)
+
+	ks := mocks.NewMockKeystore(t)
+	ks.EXPECT().Accounts(mock.Anything).Return([]string{testAddress}, nil)
+
+	const chainID = "stellar-node-balance-test"
+	m, err := NewBalanceMonitor(BalanceMonitorOpts{
+		ChainInfo: balance.ChainInfo{
+			ChainFamilyName: "stellar",
+			ChainID:         chainID,
+			NetworkName:     "testnet",
+			NetworkNameFull: "stellar-testnet",
+		},
+		Config:    balance.GenericBalanceConfig{BalancePollPeriod: *clconfig.MustNewDuration(10 * time.Millisecond)},
+		Logger:    logger.Test(t),
+		Keystore:  ks,
+		GetClient: func(context.Context) (BalanceMonitorRPCClient, error) { return rpc, nil },
+		Timeout:   time.Second,
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, m.Start(t.Context()))
+	defer func() { require.NoError(t, m.Close()) }()
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		mfs, err := prometheus.DefaultGatherer.Gather()
+		require.NoError(c, err)
+		var found bool
+		for _, mf := range mfs {
+			if mf.GetName() != "node_balance" {
+				continue
+			}
+			for _, metric := range mf.GetMetric() {
+				labels := map[string]string{}
+				for _, lp := range metric.GetLabel() {
+					labels[lp.GetName()] = lp.GetValue()
+				}
+				if labels["chainID"] != chainID {
+					continue
+				}
+				found = true
+				assert.Equal(c, testAddress, labels["account"])
+				assert.Equal(c, "stellar", labels["chainFamily"])
+				assert.InDelta(c, 57.88, metric.GetGauge().GetValue(), 1e-9)
+			}
+		}
+		assert.True(c, found, "node_balance gauge for %s not found on default registry", chainID)
+	}, 5*time.Second, 10*time.Millisecond)
 }

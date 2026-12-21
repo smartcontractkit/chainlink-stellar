@@ -18,6 +18,7 @@ import (
 	"github.com/stellar/go-stellar-sdk/xdr"
 	"github.com/stretchr/testify/require"
 
+	chainsel "github.com/smartcontractkit/chain-selectors"
 	"github.com/smartcontractkit/chainlink-ccip/deployment/finality"
 	ccvadapters "github.com/smartcontractkit/chainlink-ccip/deployment/v2_0_0/adapters"
 	"github.com/smartcontractkit/chainlink-deployments-framework/datastore"
@@ -784,4 +785,38 @@ func TestStellarConfigureChainForLanesGuards(t *testing.T) {
 		require.False(t, lanesHasOp(ids, "committee-verifier:get-signature-config"), "empty signature config must not read the CV quorum")
 		require.False(t, lanesHasOp(ids, "committee-verifier:apply-signature-configs"), "empty signature config must not write the CV quorum")
 	})
+}
+
+// cvGasStub pins one family's CV remote default without implementing the
+// whole ChainFamily surface; only GetDefaultCommitteeVerifierRemoteChainConfig
+// is called on it.
+type cvGasStub struct {
+	ccvadapters.ChainFamily
+	gas uint32
+}
+
+func (s cvGasStub) GetDefaultCommitteeVerifierRemoteChainConfig() ccvadapters.CommitteeVerifierRemoteChainDefaults {
+	return ccvadapters.CommitteeVerifierRemoteChainDefaults{GasForVerification: s.gas}
+}
+
+func TestCvGasForVerificationForRemote(t *testing.T) {
+	t.Parallel()
+	evm, err := CvGasForVerificationForRemote(chainsel.ETHEREUM_TESTNET_SEPOLIA.Selector)
+	require.NoError(t, err)
+	require.Equal(t, uint32(75_000), evm)
+
+	stellarGas, err := CvGasForVerificationForRemote(chainsel.STELLAR_TESTNET.Selector)
+	require.NoError(t, err)
+	require.Equal(t, uint32(60_000), stellarGas)
+
+	// Other families resolve their own scale through their registered
+	// adapter (e.g. Solana 300_000 CU), never a stellar-scale value.
+	ccvadapters.GetChainFamilyRegistry().RegisterChainFamily(chainsel.FamilySolana, cvGasStub{gas: 300_000})
+	svm, err := CvGasForVerificationForRemote(chainsel.SOLANA_DEVNET.Selector)
+	require.NoError(t, err)
+	require.Equal(t, uint32(300_000), svm)
+
+	_, err = CvGasForVerificationForRemote(chainsel.SUI_TESTNET.Selector)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "no chain-family adapter registered")
 }

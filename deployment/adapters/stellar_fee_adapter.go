@@ -123,7 +123,11 @@ func tokenFeeConfigToArgs(cfg fqbindings.TokenTransferFeeConfig) fees.TokenTrans
 }
 
 func (a *StellarFeeAdapter) GetDefaultTokenTransferFeeConfig(_, dst uint64) fees.TokenTransferFeeArgs {
-	destGas := uint32(50_000)
+	// Non-EVM dests take the chain-agnostic 90k — the SVM dest-gas
+	// calibration shared with the pool-level default
+	// (fees/tokens GetDefaultChainAgnosticTokenTransferFeeConfig, matching
+	// live sepolia→solana).
+	destGas := uint32(90_000)
 	// An EVM OffRamp gives the pool's releaseOrMint exactly this much gas; a
 	// BnM pool on Sepolia failed NotEnoughGasForCall below 200000.
 	if family, err := chainsel.GetSelectorFamily(dst); err == nil && family == chainsel.FamilyEVM {

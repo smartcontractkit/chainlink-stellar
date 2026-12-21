@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/mr-tron/base58"
 	mcmstypes "github.com/smartcontractkit/mcms/types"
 	"github.com/stellar/go-stellar-sdk/xdr"
 
@@ -20,8 +21,8 @@ import (
 
 	offrampbindings "github.com/smartcontractkit/chainlink-stellar/bindings/contracts/offramp"
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
-	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
 	stellardeployment "github.com/smartcontractkit/chainlink-stellar/deployment"
+	stellarccip "github.com/smartcontractkit/chainlink-stellar/deployment/ccip"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/mcmsutil"
 	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
 	offrampops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/offramp"
@@ -278,7 +279,7 @@ func parseOffRampSourceOnRampAddresses(addrs []string) ([][]byte, error) {
 	out := make([][]byte, 0, len(addrs))
 	seen := make(map[string]struct{}, len(addrs))
 	for i, addr := range addrs {
-		raw, err := decodeOffRampOnRampHex(addr)
+		raw, err := decodeOffRampOnRampAddress(addr)
 		if err != nil {
 			return nil, fmt.Errorf("onRamps[%d]: %w", i, err)
 		}
@@ -295,13 +296,23 @@ func parseOffRampSourceOnRampAddresses(addrs []string) ([][]byte, error) {
 	return out, nil
 }
 
-// decodeOffRampOnRampHex decodes a 0x-prefixed hex string into the raw onramp
-// bytes. The only bound is the wire format's: MessageV1 length-prefixes the
-// onramp address with a uint8, so it cannot exceed 255 bytes.
-func decodeOffRampOnRampHex(addr string) ([]byte, error) {
-	raw, err := hexutil.Decode(strings.TrimSpace(addr))
-	if err != nil {
-		return nil, fmt.Errorf("invalid hex address %q: %w", addr, err)
+// decodeOffRampOnRampAddress decodes an onramp address string — 0x-hex or a
+// base58 pubkey (Solana) — into the raw onramp wire bytes. The only bound is
+// the wire format's: MessageV1 length-prefixes the onramp address with a
+// uint8, so it cannot exceed 255 bytes.
+func decodeOffRampOnRampAddress(addr string) ([]byte, error) {
+	addr = strings.TrimSpace(addr)
+	var raw []byte
+	if strings.HasPrefix(addr, "0x") {
+		var err error
+		if raw, err = hexutil.Decode(addr); err != nil {
+			return nil, fmt.Errorf("invalid hex address %q: %w", addr, err)
+		}
+	} else {
+		var err error
+		if raw, err = base58.Decode(addr); err != nil {
+			return nil, fmt.Errorf("invalid onramp address %q, want 0x-hex or base58: %w", addr, err)
+		}
 	}
 	if len(raw) == 0 || len(raw) > math.MaxUint8 {
 		return nil, fmt.Errorf("address %q must be 1-%d bytes, got %d", addr, math.MaxUint8, len(raw))

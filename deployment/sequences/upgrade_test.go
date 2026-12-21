@@ -2,6 +2,8 @@ package sequences
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	chainsel "github.com/smartcontractkit/chain-selectors"
@@ -108,13 +110,49 @@ func (s *stubUploader) UploadContractWASM(_ context.Context, wasmPath string) (x
 	return s.hash, nil
 }
 
+// appendUleb appends v in unsigned LEB128 encoding.
+func appendUleb(b []byte, v uint32) []byte {
+	for {
+		c := byte(v & 0x7f)
+		v >>= 7
+		if v != 0 {
+			c |= 0x80
+		}
+		b = append(b, c)
+		if v == 0 {
+			return b
+		}
+	}
+}
+
+// writeWasmFixture writes a wasm binary whose export section lists fnNames as
+// function exports, and returns its path.
+func writeWasmFixture(t *testing.T, fnNames ...string) string {
+	t.Helper()
+	var body []byte
+	body = appendUleb(body, uint32(len(fnNames)))
+	for i, name := range fnNames {
+		body = appendUleb(body, uint32(len(name)))
+		body = append(body, name...)
+		body = append(body, 0x00) // kind: func
+		body = appendUleb(body, uint32(i))
+	}
+	b := append([]byte("\x00asm\x01\x00\x00\x00"), 0x07) // export section
+	b = appendUleb(b, uint32(len(body)))
+	b = append(b, body...)
+	path := filepath.Join(t.TempDir(), "fixture.wasm")
+	require.NoError(t, os.WriteFile(path, b, 0o644))
+	return path
+}
+
 // TestUpgradeContractRef_governanceBranchEmitsMCMSPayload is the new value-add
 // over the transfer_ownership tests: when the owner is the governance/timelock
 // address, the upgrade is emitted as an MCMS proposal transaction whose payload
 // decodes to ("upgrade", [hash]) — proving the Wasm hash threads through the
 // encode step, with no on-chain execution.
 func TestUpgradeContractRef_governanceBranchEmitsMCMSPayload(t *testing.T) {
-	t.Parallel()
+	// Not parallel: t.Setenv.
+	t.Setenv("STELLAR_ONRAMP_WASM", writeWasmFixture(t, "upgrade"))
 	deployerAddr := keypair.MustRandom().Address()
 	governanceAddr := keypair.MustRandom().Address()
 
@@ -153,7 +191,8 @@ func TestUpgradeContractRef_governanceBranchEmitsMCMSPayload(t *testing.T) {
 // TestUpgradeContractRef_deployerBranchExecutesDirectly verifies the EOA-owner
 // path runs ExecuteUpgrade on chain and reports a direct-execution WriteOutput.
 func TestUpgradeContractRef_deployerBranchExecutesDirectly(t *testing.T) {
-	t.Parallel()
+	// Not parallel: t.Setenv.
+	t.Setenv("STELLAR_ONRAMP_WASM", writeWasmFixture(t, "upgrade"))
 	deployerAddr := keypair.MustRandom().Address()
 	governanceAddr := keypair.MustRandom().Address()
 
@@ -187,7 +226,8 @@ func TestUpgradeContractRef_deployerBranchExecutesDirectly(t *testing.T) {
 // TestUpgradeContractRef_rejectsUnknownOwner verifies a contract whose owner is
 // neither the deployer nor governance errors with an explicit routing message.
 func TestUpgradeContractRef_rejectsUnknownOwner(t *testing.T) {
-	t.Parallel()
+	// Not parallel: t.Setenv.
+	t.Setenv("STELLAR_ONRAMP_WASM", writeWasmFixture(t, "upgrade"))
 	deployerAddr := keypair.MustRandom().Address()
 	governanceAddr := keypair.MustRandom().Address()
 	thirdParty := keypair.MustRandom().Address()
@@ -220,6 +260,24 @@ func TestUpgradeContractRef_rejectsUnmappedType(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "no upgrade WASM mapping")
 	require.Empty(t, uploader.wasmPath, "uploader must not be called for an unmapped type")
+}
+
+// TestUpgradeContractRef_rejectsWasmWithoutUpgradeExport verifies the
+// self-upgradability guard: a wasm with no `upgrade` function export is a
+// one-way door once installed, so the sequence refuses to upload it.
+func TestUpgradeContractRef_rejectsWasmWithoutUpgradeExport(t *testing.T) {
+	// Not parallel: t.Setenv.
+	t.Setenv("STELLAR_ONRAMP_WASM", writeWasmFixture(t, "owner"))
+	inv := operationstest.NewRecordingInvoker()
+	deps := stellardeps.StellarDeps{Deploy: &operationstest.FakeDeployer{}, Invoker: inv}
+	uploader := &stubUploader{}
+
+	cid := stellarutil.MustGenerateMockContractID("deployer", "upgrade-no-export")
+	_, err := upgradeContractRef(context.Background(), operationstest.NewBundle(t), deps, uploader,
+		"GDEPLOYER", "GGOVERNANCE", 999, datastore.AddressRef{Address: cid, Type: onramp.ContractType})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), `no "upgrade" function export`)
+	require.Empty(t, uploader.wasmPath, "uploader must not be called for a wasm failing the export check")
 }
 
 // ptrScVal returns a pointer to v (helper for the stub invoker's simulate result).

@@ -16,6 +16,7 @@ import (
 	chainsel "github.com/smartcontractkit/chain-selectors"
 	nodev1 "github.com/smartcontractkit/chainlink-protos/job-distributor/v1/node"
 
+	"github.com/smartcontractkit/chainlink-ccip/deployment/authorizedcallers"
 	"github.com/smartcontractkit/chainlink-ccip/deployment/deploy"
 	"github.com/smartcontractkit/chainlink-ccip/deployment/fastcurse"
 	"github.com/smartcontractkit/chainlink-ccip/deployment/fees"
@@ -27,7 +28,10 @@ import (
 	ccvdeploymentadapters "github.com/smartcontractkit/chainlink-ccv/deployment/adapters"
 	ccvshared "github.com/smartcontractkit/chainlink-ccv/deployment/shared"
 
+	cldf "github.com/smartcontractkit/chainlink-deployments-framework/deployment"
+
 	stellarops "github.com/smartcontractkit/chainlink-stellar/deployment/operations"
+	fqops "github.com/smartcontractkit/chainlink-stellar/deployment/operations/fee_quoter"
 )
 
 // init performs CCIP-platform and CCV-deployment registration for FamilyStellar. It does not
@@ -40,6 +44,11 @@ func init() {
 	changesets.GetRegistry().RegisterMCMSReader(chainsel.FamilyStellar, &StellarMCMSReader{})
 	deploy.GetTransferOwnershipRegistry().RegisterAdapter(chainsel.FamilyStellar, deploy.MCMSVersion, &StellarTransferOwnershipAdapter{})
 	deploy.GetTransferOwnershipRegistry().RegisterAdapter(chainsel.FamilyStellar, v2, &StellarTransferOwnershipAdapter{})
+	authorizedcallers.GetAuthorizedCallersRegistry().RegisterAdapter(
+		chainsel.FamilyStellar,
+		cldf.ContractType(fqops.ContractType),
+		semver.MustParse(fqops.Deploy.Version()),
+		&StellarAuthorizedCallersAdapter{})
 	// Without this the ccip token changesets skip ref normalization for stellar
 	// (TryNormalizeAddressRef) or fail outright (RoundTripAddress in
 	// RemoveRemotePools), and alternate encodings of one address silently become

@@ -488,6 +488,31 @@ func U128FromScVal(val xdr.ScVal) (U128, error) {
 	return U128(u128), nil
 }
 
+// U128ToBigInt widens a Soroban u128 (hi/lo limbs) to a big.Int.
+func U128ToBigInt(v U128) *big.Int {
+	return new(big.Int).Or(
+		new(big.Int).Lsh(new(big.Int).SetUint64(uint64(v.Hi)), 64),
+		new(big.Int).SetUint64(uint64(v.Lo)),
+	)
+}
+
+// U128FromBigInt converts a non-negative big.Int below 2^128 into a Soroban
+// u128, rejecting negative values and overflows. A nil v is zero.
+func U128FromBigInt(v *big.Int) (U128, error) {
+	if v == nil {
+		return U128{}, nil
+	}
+	if v.Sign() < 0 {
+		return U128{}, fmt.Errorf("negative amount %s", v.String())
+	}
+	if v.BitLen() > 128 {
+		return U128{}, fmt.Errorf("amount %s exceeds the 128-bit limit", v.String())
+	}
+	lo := new(big.Int).And(v, new(big.Int).SetUint64(math.MaxUint64))
+	hi := new(big.Int).Rsh(v, 64)
+	return U128(xdr.UInt128Parts{Hi: xdr.Uint64(hi.Uint64()), Lo: xdr.Uint64(lo.Uint64())}), nil
+}
+
 var (
 	maxI256   = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 255), big.NewInt(1))
 	minI256   = new(big.Int).Neg(new(big.Int).Lsh(big.NewInt(1), 255))

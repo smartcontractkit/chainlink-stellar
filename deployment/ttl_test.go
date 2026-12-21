@@ -282,6 +282,93 @@ func TestExtendTTLTo_FeeOverflowsUint32Cap(t *testing.T) {
 	require.Zero(t, sent, "nothing is submitted when the buffered fee cannot fit a regular transaction")
 }
 
+// The fee model prices an extension at stroopsPerLedger times the
+// ledger-distance of the step (extendTo minus the entries' current remaining
+// TTL), mirroring stellar-core's linear extend pricing; the mock ledger only
+// advances live-until on send, so the test tracks remaining TTL itself.
+func TestExtendTTLToChunked_SplitsOverCapSteps(t *testing.T) {
+	d, mock, ledger, keys := extendFixture(t)
+	const latestLedger = uint32(1_000)
+	const target = uint32(1_000_000)
+	const stroopsPerLedger = int64(5_000) // full jump: 5e9 + 25% bump > uint32 cap
+	atTargetLedger(t, mock, latestLedger)
+
+	// Fixture entries sit below the latest ledger, so the run starts from
+	// remaining TTL 0 (clamped).
+	remaining := int64(0)
+	var extendTos []uint32
+	mock.SimulateTransactionFn = func(_ context.Context, req protocolrpc.SimulateTransactionRequest) (protocolrpc.SimulateTransactionResponse, error) {
+		op := decodeEnvelope(t, req.Transaction).V1.Tx.Operations[0].Body.MustExtendFootprintTtlOp()
+		delta := int64(op.ExtendTo) - remaining
+		if delta < 0 {
+			delta = 0
+		}
+		return extendSim(t, keys, delta*stroopsPerLedger), nil
+	}
+	mock.SendTransactionFn = func(_ context.Context, req protocolrpc.SendTransactionRequest) (protocolrpc.SendTransactionResponse, error) {
+		op := decodeEnvelope(t, req.Transaction).V1.Tx.Operations[0].Body.MustExtendFootprintTtlOp()
+		extendTos = append(extendTos, uint32(op.ExtendTo))
+		live := latestLedger + uint32(op.ExtendTo)
+		for _, k := range keys {
+			ledger.set(k, nil, &live)
+		}
+		remaining = int64(op.ExtendTo)
+		return protocolrpc.SendTransactionResponse{Status: "PENDING", Hash: "abc"}, nil
+	}
+	mock.GetTransactionFn = func(_ context.Context, _ protocolrpc.GetTransactionRequest) (protocolrpc.GetTransactionResponse, error) {
+		return successGetTxResponse(t), nil
+	}
+
+	got, err := d.ExtendTTLToChunked(context.Background(), keys, target)
+	require.NoError(t, err)
+	// The cap-overflowing full jump is halved once into a fitting 500k step,
+	// then the remaining distance lands in a second transaction.
+	require.Equal(t, []uint32{500_000, 1_000_000}, extendTos)
+	require.Equal(t, []uint32{latestLedger + target, latestLedger + target}, got, "live-until read back in key order once every entry meets the target")
+}
+
+func TestExtendTTLToChunked_AlreadyAtTargetSendsNothing(t *testing.T) {
+	d, mock, _, keys := extendFixture(t)
+	atTargetLedger(t, mock, 500) // fixture entries at 900/800 have ≥300 left
+
+	var calls int
+	mock.SimulateTransactionFn = func(context.Context, protocolrpc.SimulateTransactionRequest) (protocolrpc.SimulateTransactionResponse, error) {
+		calls++
+		return extendSim(t, keys, 50_000), nil
+	}
+	mock.SendTransactionFn = func(context.Context, protocolrpc.SendTransactionRequest) (protocolrpc.SendTransactionResponse, error) {
+		calls++
+		return protocolrpc.SendTransactionResponse{Status: "PENDING", Hash: "abc"}, nil
+	}
+
+	got, err := d.ExtendTTLToChunked(context.Background(), keys, 300)
+	require.NoError(t, err)
+	require.Equal(t, []uint32{900, 800}, got)
+	require.Zero(t, calls, "no transaction is built or sent when every entry already meets the target")
+}
+
+func TestExtendTTLToChunked_MinChunkStillOverflows(t *testing.T) {
+	d, mock, _, keys := extendFixture(t)
+	atTargetLedger(t, mock, 1_000)
+
+	// 1M stroops per ledger: even the 4096-ledger minimum chunk (4.096e9 +
+	// bump) overflows the cap.
+	var sent int
+	mock.SimulateTransactionFn = func(_ context.Context, req protocolrpc.SimulateTransactionRequest) (protocolrpc.SimulateTransactionResponse, error) {
+		op := decodeEnvelope(t, req.Transaction).V1.Tx.Operations[0].Body.MustExtendFootprintTtlOp()
+		return extendSim(t, keys, int64(op.ExtendTo)*1_000_000), nil
+	}
+	mock.SendTransactionFn = func(context.Context, protocolrpc.SendTransactionRequest) (protocolrpc.SendTransactionResponse, error) {
+		sent++
+		return protocolrpc.SendTransactionResponse{Status: "PENDING", Hash: "abc"}, nil
+	}
+
+	_, err := d.ExtendTTLToChunked(context.Background(), keys, 1_000_000)
+	require.ErrorIs(t, err, ErrExtendOverCap)
+	require.ErrorContains(t, err, "even in 4096-ledger chunks")
+	require.Zero(t, sent, "a step that overflows the cap is never submitted")
+}
+
 func TestSimulateExtendTTL(t *testing.T) {
 	d, mock, _, keys := extendFixture(t)
 	const latestLedger = uint32(100)
