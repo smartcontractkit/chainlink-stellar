@@ -267,6 +267,8 @@ flowchart LR
 ```mermaid
 flowchart LR
 
+	anchor-go
+	click anchor-go href "https://github.com/smartcontractkit/anchor-go"
 	ccip-contract-examples/chains/evm --> chainlink-ccip
 	click ccip-contract-examples/chains/evm href "https://github.com/smartcontractkit/ccip-contract-examples"
 	ccip-owner-contracts
@@ -285,6 +287,15 @@ flowchart LR
 	click chainlink-canton/contracts/v2 href "https://github.com/smartcontractkit/chainlink-canton"
 	chainlink-ccip
 	click chainlink-ccip href "https://github.com/smartcontractkit/chainlink-ccip"
+	chainlink-ccip-solana --> chainlink-ccip-solana/contracts/gobindings/v2
+	click chainlink-ccip-solana href "https://github.com/smartcontractkit/chainlink-ccip-solana"
+	chainlink-ccip-solana/contracts/gobindings/v2 --> anchor-go
+	click chainlink-ccip-solana/contracts/gobindings/v2 href "https://github.com/smartcontractkit/chainlink-ccip-solana"
+	chainlink-ccip-solana/deployment --> chainlink-ccip-solana
+	click chainlink-ccip-solana/deployment href "https://github.com/smartcontractkit/chainlink-ccip-solana"
+	chainlink-ccip-solana/devenv --> chainlink-ccip-solana/deployment
+	chainlink-ccip-solana/devenv --> chainlink-ccv/build/devenv
+	click chainlink-ccip-solana/devenv href "https://github.com/smartcontractkit/chainlink-ccip-solana"
 	chainlink-ccip/ccv/chains/evm
 	click chainlink-ccip/ccv/chains/evm href "https://github.com/smartcontractkit/chainlink-ccip"
 	chainlink-ccip/chains/evm --> ccip-contract-examples/chains/evm
@@ -333,10 +344,7 @@ flowchart LR
 	chainlink-common/pkg/chipingress
 	click chainlink-common/pkg/chipingress href "https://github.com/smartcontractkit/chainlink-common"
 	chainlink-common/pkg/monitoring --> chainlink-common
-	chainlink-common/pkg/monitoring --> chainlink-common/pkg/values
 	click chainlink-common/pkg/monitoring href "https://github.com/smartcontractkit/chainlink-common"
-	chainlink-common/pkg/values
-	click chainlink-common/pkg/values href "https://github.com/smartcontractkit/chainlink-common"
 	chainlink-common/x/config --> chainlink-common
 	click chainlink-common/x/config href "https://github.com/smartcontractkit/chainlink-common"
 	chainlink-data-streams
@@ -404,7 +412,11 @@ flowchart LR
 	click chainlink-protos/svr href "https://github.com/smartcontractkit/chainlink-protos"
 	chainlink-protos/workflows/go
 	click chainlink-protos/workflows/go href "https://github.com/smartcontractkit/chainlink-protos"
-	chainlink-solana
+	chainlink-solana --> chainlink-ccip
+	chainlink-solana --> chainlink-ccip/chains/solana
+	chainlink-solana --> chainlink-common/keystore
+	chainlink-solana --> chainlink-common/pkg/monitoring
+	chainlink-solana --> chainlink-framework/multinode
 	click chainlink-solana href "https://github.com/smartcontractkit/chainlink-solana"
 	chainlink-stellar --> chainlink-stellar/ccv
 	click chainlink-stellar href "https://github.com/smartcontractkit/chainlink-stellar"
@@ -420,7 +432,7 @@ flowchart LR
 	chainlink-stellar/relayer --> chainlink-framework/multinode
 	chainlink-stellar/relayer --> chainlink-stellar/bindings
 	click chainlink-stellar/relayer href "https://github.com/smartcontractkit/chainlink-stellar"
-	chainlink-stellar/tests --> chainlink-ccv/build/devenv
+	chainlink-stellar/tests --> chainlink-ccip-solana/devenv
 	chainlink-stellar/tests --> chainlink-stellar/ccv
 	click chainlink-stellar/tests href "https://github.com/smartcontractkit/chainlink-stellar"
 	chainlink-sui --> chainlink-aptos
@@ -461,7 +473,6 @@ flowchart LR
 	chainlink/deployment --> chainlink/v2
 	click chainlink/deployment href "https://github.com/smartcontractkit/chainlink"
 	chainlink/v2 --> chainlink-automation
-	chainlink/v2 --> chainlink-ccip/chains/solana
 	chainlink/v2 --> chainlink-evm
 	chainlink/v2 --> chainlink-feeds
 	chainlink/v2 --> chainlink-protos/orchestrator
@@ -495,7 +506,6 @@ flowchart LR
 	mcms --> chainlink-canton
 	mcms --> chainlink-canton/authentication
 	mcms --> chainlink-canton/contracts/v2
-	mcms --> chainlink-ccip/chains/solana
 	mcms --> chainlink-ccip/deployment
 	mcms --> chainlink-ccv
 	mcms --> chainlink-ccv/deployment
@@ -540,6 +550,14 @@ flowchart LR
 	end
 	click chainlink-ccip-repo href "https://github.com/smartcontractkit/chainlink-ccip"
 
+	subgraph chainlink-ccip-solana-repo[chainlink-ccip-solana]
+		 chainlink-ccip-solana
+		 chainlink-ccip-solana/contracts/gobindings/v2
+		 chainlink-ccip-solana/deployment
+		 chainlink-ccip-solana/devenv
+	end
+	click chainlink-ccip-solana-repo href "https://github.com/smartcontractkit/chainlink-ccip-solana"
+
 	subgraph chainlink-ccv-repo[chainlink-ccv]
 		 chainlink-ccv
 		 chainlink-ccv/build/devenv
@@ -553,7 +571,6 @@ flowchart LR
 		 chainlink-common/keystore
 		 chainlink-common/pkg/chipingress
 		 chainlink-common/pkg/monitoring
-		 chainlink-common/pkg/values
 		 chainlink-common/x/config
 	end
 	click chainlink-common-repo href "https://github.com/smartcontractkit/chainlink-common"
@@ -643,5 +660,5 @@ flowchart LR
 	click tdh2-repo href "https://github.com/smartcontractkit/tdh2"
 
 	classDef outline stroke-dasharray:6,fill:none;
-	class chainlink-repo,chainlink-canton-repo,chainlink-ccip-repo,chainlink-ccv-repo,chainlink-common-repo,chainlink-evm-repo,chainlink-framework-repo,chainlink-protos-repo,chainlink-stellar-repo,chainlink-sui-repo,chainlink-testing-framework-repo,chainlink-ton-repo,cre-sdk-go-repo,tdh2-repo outline
+	class chainlink-repo,chainlink-canton-repo,chainlink-ccip-repo,chainlink-ccip-solana-repo,chainlink-ccv-repo,chainlink-common-repo,chainlink-evm-repo,chainlink-framework-repo,chainlink-protos-repo,chainlink-stellar-repo,chainlink-sui-repo,chainlink-testing-framework-repo,chainlink-ton-repo,cre-sdk-go-repo,tdh2-repo outline
 ```

@@ -39,6 +39,10 @@ func AddressBytesLength(selector uint64) (uint32, error) {
 	if family == chainsel.FamilyStellar {
 		return StellarAddressByteLen, nil
 	}
+	// Non-EVM families resolve their native length through the shared
+	// chain-family registry (Solana 32, ...); EVM falls back to 20 where its
+	// adapter package is not linked in. Mirrors remoteFamilyAddressBytesLength
+	// in deployment/adapters, which cannot be used here (import cycle).
 	if fam, ok := ccvadapters.GetChainFamilyRegistry().GetChainFamily(family); ok {
 		return uint32(fam.GetAddressBytesLength()), nil
 	}
