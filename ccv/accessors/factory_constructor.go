@@ -10,7 +10,6 @@ import (
 	chainsel "github.com/smartcontractkit/chain-selectors"
 	"github.com/smartcontractkit/chainlink-ccv/pkg/chainaccess"
 	"github.com/smartcontractkit/chainlink-common/pkg/logger"
-	"github.com/smartcontractkit/chainlink-deployments-framework/datastore"
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
 	"github.com/smartcontractkit/chainlink-stellar/ccv/common"
 	sourcereader "github.com/smartcontractkit/chainlink-stellar/ccv/source_reader"
@@ -220,16 +219,6 @@ func buildPricerConfigs(
 // ever duplicated network_passphrase and soroban_rpc_url, both of which the modifiers already
 // write into the mounted TOML.
 func CreateStellarAccessorFactory(lggr logger.Logger, genericConfig chainaccess.GenericConfig) (chainaccess.AccessorFactory, error) {
-	return CreateStellarAccessorFactoryWithDataStore(lggr, genericConfig, nil)
-}
-
-// CreateStellarAccessorFactoryWithDataStore is CreateStellarAccessorFactory
-// with a deployment datastore used to discover trusted token pools.
-func CreateStellarAccessorFactoryWithDataStore(
-	lggr logger.Logger,
-	genericConfig chainaccess.GenericConfig,
-	ds datastore.DataStore,
-) (chainaccess.AccessorFactory, error) {
 	configPath := stellarConfigPath()
 	stellarFileCfg, err := loadStellarFileConfig(configPath)
 	if err != nil {
