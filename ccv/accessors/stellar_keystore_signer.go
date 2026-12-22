@@ -125,6 +125,13 @@ func (s *keystoreTxSigner) SignTransaction(ctx context.Context, networkPassphras
 // goroutine is abandoned and exits once the keystore eventually returns; the
 // buffered channel guarantees it never blocks on send.
 func (s *keystoreTxSigner) sign(ctx context.Context, data []byte) (keystore.SignResponse, error) {
+	return signWithTimeout(ctx, s.ks, s.keyName, data)
+}
+
+// signWithTimeout invokes the keystore once and returns as soon as it responds
+// or ctx is done. Not every keystore implementation honours ctx, so the call
+// runs in its own goroutine and ctx is enforced here.
+func signWithTimeout(ctx context.Context, ks keystore.Keystore, keyName string, data []byte) (keystore.SignResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return keystore.SignResponse{}, err
 	}
@@ -134,7 +141,7 @@ func (s *keystoreTxSigner) sign(ctx context.Context, data []byte) (keystore.Sign
 	}
 	done := make(chan result, 1)
 	go func() {
-		resp, err := s.ks.Sign(ctx, keystore.SignRequest{KeyName: s.keyName, Data: data})
+		resp, err := ks.Sign(ctx, keystore.SignRequest{KeyName: keyName, Data: data})
 		done <- result{resp: resp, err: err}
 	}()
 	select {

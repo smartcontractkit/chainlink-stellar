@@ -163,7 +163,9 @@ func (f *factory) GetAccessor(ctx context.Context, chainSelector protocol.ChainS
 			a.pricerConfigErr = fmt.Errorf("soroban rpc url and network passphrase are required for the pricer on chain %d (set reader_configs[%q])", chainSelector, strSelector)
 		} else {
 			rpcClient := rpcclient.NewClient(stellarReaderConfig.SorobanRPCURL, rpclimit.NewClient(60*time.Second))
-			fqReader, err := newFeeQuoterReader(newReadOnlyInvoker(rpcClient, stellarReaderConfig.NetworkPassphrase), stellarPricerConfig.feeQuoterID, NewTokenMetadataCache())
+			readInvoker := newReadOnlyInvoker(rpcClient, stellarReaderConfig.NetworkPassphrase)
+			tokenCache := NewTokenMetadataCache()
+			fqReader, err := newFeeQuoterReader(readInvoker, stellarPricerConfig.feeQuoterID, tokenCache)
 			if err != nil {
 				return nil, fmt.Errorf("chain %d: %w", chainSelector, err)
 			}
@@ -171,8 +173,13 @@ func (f *factory) GetAccessor(ctx context.Context, chainSelector protocol.ChainS
 			if err != nil {
 				return nil, fmt.Errorf("chain %d: %w", chainSelector, err)
 			}
+			// Log-only until SetKeystore attaches the TXM (EVM parity).
+			fqWriter, err := newFeeQuoterWriter(f.lggr, stellarPricerConfig.feeQuoterID, readInvoker, tokenCache, rpcClient, stellarPricerConfig.nativeDecimals, stellarPricerConfig.gas.InclusionFeePercentile)
+			if err != nil {
+			}
 			a.feeQuoterReader = fqReader
 			a.gasPriceReader = gasReader
+			a.feeQuoterWriter = fqWriter
 		}
 	}
 
@@ -242,6 +249,7 @@ type accessor struct {
 
 	feeQuoterReader *feeQuoterReader
 	gasPriceReader  *gasPriceReader
+	feeQuoterWriter *feeQuoterWriter
 	// pricerConfigErr is set when the pricer is configured but the family TOML
 	// lacks the RPC endpoint or passphrase.
 	pricerConfigErr error
@@ -427,10 +435,18 @@ func (a *accessor) FeeQuoterReader() (chainaccess.FeeQuoterReader, error) {
 	return a.feeQuoterReader, nil
 }
 
-// FeeQuoterWriter implements chainaccess.Accessor. No Stellar FeeQuoter
-// implementation exists yet, so this always returns a not-available error.
+// FeeQuoterWriter implements chainaccess.Accessor: available on chains with a
+// configured Fee Quoter address; log-only until SetKeystore attaches the TXM.
 func (a *accessor) FeeQuoterWriter() (chainaccess.FeeQuoterWriter, error) {
-	return nil, errors.New("fee quoter writer not available: stellar fee quoter not implemented")
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.pricerConfigErr != nil {
+		return nil, a.pricerConfigErr
+	}
+	if a.feeQuoterWriter == nil {
+		return nil, errors.New("fee quoter writer not available: no fee quoter configured for this chain")
+	}
+	return a.feeQuoterWriter, nil
 }
 
 // GasPriceReader implements chainaccess.Accessor: available on chains with a
