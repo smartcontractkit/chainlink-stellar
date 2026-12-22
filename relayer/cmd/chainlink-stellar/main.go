@@ -22,7 +22,7 @@ func main() {
 	s := loop.MustNewStartedServer(loggerName)
 	defer s.Stop()
 
-	p := &pluginRelayer{Plugin: loop.Plugin{Logger: s.Logger}}
+	p := &pluginRelayer{Plugin: loop.Plugin{Logger: s.Logger}, beholderClient: s.BeholderClient()}
 	defer s.Logger.ErrorIfFn(p.Close, "Failed to close")
 
 	s.MustRegister(p)
@@ -48,6 +48,7 @@ func main() {
 
 type pluginRelayer struct {
 	loop.Plugin
+	beholderClient *beholder.Client
 }
 
 // NewRelayer is the LOOP factory method invoked by the Chainlink node
@@ -72,7 +73,7 @@ func (p *pluginRelayer) NewRelayer(
 	}
 	emitter := loop.NewPluginRelayerConfigEmitter(
 		p.Logger,
-		beholder.GetClient().Config.AuthPublicKeyHex,
+		p.beholderClient.Config.AuthPublicKeyHex,
 		cfg.ChainID,
 		rawNodes,
 	)

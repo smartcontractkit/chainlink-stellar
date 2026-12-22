@@ -22,6 +22,7 @@ import (
 	caperrors "github.com/smartcontractkit/chainlink-common/pkg/capabilities/errors"
 	stellarcap "github.com/smartcontractkit/chainlink-common/pkg/capabilities/v2/chain-capabilities/stellar"
 	stellarserver "github.com/smartcontractkit/chainlink-common/pkg/capabilities/v2/chain-capabilities/stellar/server"
+	capmon "github.com/smartcontractkit/chainlink-common/pkg/capabilities/v2/monitoring"
 	"github.com/smartcontractkit/chainlink-common/pkg/logger"
 	"github.com/smartcontractkit/chainlink-common/pkg/types/core"
 )
@@ -257,6 +258,12 @@ func (c *FakeStellarChain) Name() string {
 }
 func (c *FakeStellarChain) Description() string {
 	return "Fake Stellar chain capability for workflow simulation"
+}
+
+// MonitoringContext gives the generated capability server the logger for its
+// lifecycle log lines. The fake has no capability-scoped metric labels.
+func (c *FakeStellarChain) MonitoringContext() capmon.MonitoringContext {
+	return capmon.MonitoringContext{Logger: c.lggr}
 }
 func (c *FakeStellarChain) Ready() error { return nil }
 func (c *FakeStellarChain) Initialise(context.Context, core.StandardCapabilitiesDependencies) error {
