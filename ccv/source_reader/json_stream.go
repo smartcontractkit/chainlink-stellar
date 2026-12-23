@@ -286,7 +286,7 @@ func (s *jsonStream) readNumber() (json.Number, error) {
 	}
 
 complete:
-	if len(raw) == 0 {
+	if len(raw) == 0 || (raw[0] != '-' && (raw[0] < '0' || raw[0] > '9')) {
 		return "", fmt.Errorf("invalid JSON at byte %d: expected number", s.offset+1)
 	}
 	var number json.Number
