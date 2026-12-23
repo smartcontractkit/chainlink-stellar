@@ -17,6 +17,7 @@ import (
 	cldflogger "github.com/smartcontractkit/chainlink-deployments-framework/pkg/logger"
 	"github.com/smartcontractkit/chainlink-stellar/bindings"
 	"github.com/smartcontractkit/chainlink-stellar/bindings/scval"
+	"github.com/stellar/go-stellar-sdk/amount"
 	"github.com/stellar/go-stellar-sdk/clients/rpcclient"
 	"github.com/stellar/go-stellar-sdk/keypair"
 	"github.com/stellar/go-stellar-sdk/network"
@@ -1885,22 +1886,10 @@ func (d *Deployer) SendNativePayment(ctx context.Context, destinationStrkey stri
 	if _, err := xdr.AddressToAccountId(destinationStrkey); err != nil {
 		return fmt.Errorf("invalid destination account: %w", err)
 	}
-	d.submitMu.Lock()
-	defer d.submitMu.Unlock()
-
-	src, err := d.getSourceAccount(ctx)
-	if err != nil {
-		return fmt.Errorf("load source account: %w", err)
-	}
 	payment := &txnbuild.Payment{
 		Destination: destinationStrkey,
-		Amount:      fmt.Sprintf("%d", stroops),
+		Amount:      amount.StringFromInt64(stroops),
 		Asset:       txnbuild.NativeAsset{},
 	}
-	if _, txHash, err := d.buildAndSubmitTransaction(ctx, src, payment); err != nil {
-		return err
-	} else {
-		d.logSubmittedTx(txHash, "op", "native payment", "destination", destinationStrkey)
-	}
-	return nil
+	return d.SubmitClassicOperation(ctx, payment)
 }
