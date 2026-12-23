@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -1056,6 +1057,11 @@ func isNonRetryableTransactionQueryError(err error) bool {
 		return false
 	}
 
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		return true
+	}
+
 	var rpcErr *jrpc2.Error
 	if errors.As(err, &rpcErr) {
 		switch rpcErr.Code {
@@ -1073,6 +1079,9 @@ func isNonRetryableTransactionQueryError(err error) bool {
 		"maximum response size",
 		"response size limit",
 		"response body too large",
+		// rpclimit uses http.MaxBytesError for responses, but the SDK can
+		// flatten its misleading "request body" text into a JSON-RPC error.
+		"request body too large",
 		"response too large",
 		"payload too large",
 		"request entity too large",
