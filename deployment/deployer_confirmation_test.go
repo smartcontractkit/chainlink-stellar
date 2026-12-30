@@ -3,6 +3,8 @@ package deployment
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -73,6 +75,8 @@ func TestIsNonRetryableTransactionQueryError(t *testing.T) {
 		{name: "XDR length limit", err: &jrpc2.Error{Code: jrpc2.InternalError, Message: "xdr_to_json() failed: couldn't read TransactionMeta: length limit exceeded"}, want: true},
 		{name: "XDR depth limit", err: &jrpc2.Error{Code: jrpc2.InternalError, Message: "xdr_to_json() failed: depth limit exceeded"}, want: true},
 		{name: "response size budget", err: errors.New("response exceeds configured size budget"), want: true},
+		{name: "typed RPC response limit", err: fmt.Errorf("get transaction: %w", &http.MaxBytesError{Limit: 32 << 20}), want: true},
+		{name: "RPC response limit flattened into internal error", err: &jrpc2.Error{Code: jrpc2.InternalError, Message: "http: request body too large"}, want: true},
 		{name: "HTTP 413", err: errors.New("unexpected HTTP status 413 Request Entity Too Large"), want: true},
 		{name: "invalid params", err: &jrpc2.Error{Code: jrpc2.InvalidParams, Message: "invalid hash"}, want: true},
 	}
@@ -84,39 +88,59 @@ func TestIsNonRetryableTransactionQueryError(t *testing.T) {
 }
 
 func TestBuildAndSubmitTransaction_OversizedConfirmationResponseDoesNotRetry(t *testing.T) {
-	var sends atomic.Int32
-	var polls atomic.Int32
-	mock := &mockRPC{
-		SimulateTransactionFn: func(_ context.Context, _ protocolrpc.SimulateTransactionRequest) (protocolrpc.SimulateTransactionResponse, error) {
-			return protocolrpc.SimulateTransactionResponse{
-				TransactionDataXDR: testSorobanDataB64(t),
-				MinResourceFee:     100000,
-			}, nil
-		},
-		SendTransactionFn: func(_ context.Context, _ protocolrpc.SendTransactionRequest) (protocolrpc.SendTransactionResponse, error) {
-			sends.Add(1)
-			return protocolrpc.SendTransactionResponse{Status: "PENDING", Hash: "hash-1"}, nil
-		},
-		GetTransactionFn: func(_ context.Context, req protocolrpc.GetTransactionRequest) (protocolrpc.GetTransactionResponse, error) {
-			polls.Add(1)
-			assert.Equal(t, protocolrpc.FormatBase64, req.Format)
-			return protocolrpc.GetTransactionResponse{}, &jrpc2.Error{
+	tests := []struct {
+		name    string
+		pollErr error
+	}{
+		{
+			name: "XDR conversion limit",
+			pollErr: &jrpc2.Error{
 				Code:    jrpc2.InternalError,
 				Message: "xdr_to_json() failed: couldn't read TransactionMeta: length limit exceeded",
-			}
+			},
+		},
+		{
+			name: "RPC response body limit",
+			pollErr: &jrpc2.Error{
+				Code:    jrpc2.InternalError,
+				Message: "http: request body too large",
+			},
 		},
 	}
-	d := newTestDeployer(t, mock)
-	src, err := d.getSourceAccount(context.Background())
-	require.NoError(t, err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var sends atomic.Int32
+			var polls atomic.Int32
+			mock := &mockRPC{
+				SimulateTransactionFn: func(_ context.Context, _ protocolrpc.SimulateTransactionRequest) (protocolrpc.SimulateTransactionResponse, error) {
+					return protocolrpc.SimulateTransactionResponse{
+						TransactionDataXDR: testSorobanDataB64(t),
+						MinResourceFee:     100000,
+					}, nil
+				},
+				SendTransactionFn: func(_ context.Context, _ protocolrpc.SendTransactionRequest) (protocolrpc.SendTransactionResponse, error) {
+					sends.Add(1)
+					return protocolrpc.SendTransactionResponse{Status: "PENDING", Hash: "hash-1"}, nil
+				},
+				GetTransactionFn: func(_ context.Context, req protocolrpc.GetTransactionRequest) (protocolrpc.GetTransactionResponse, error) {
+					polls.Add(1)
+					assert.Equal(t, protocolrpc.FormatBase64, req.Format)
+					return protocolrpc.GetTransactionResponse{}, tt.pollErr
+				},
+			}
+			d := newTestDeployer(t, mock)
+			src, err := d.getSourceAccount(context.Background())
+			require.NoError(t, err)
 
-	_, _, err = d.buildAndSubmitTransaction(context.Background(), src, testInvokeOp(d.signer.Address()))
-	var confirmationErr *transactionConfirmationError
-	require.ErrorAs(t, err, &confirmationErr)
-	assert.ErrorContains(t, err, "hash-1")
-	assert.ErrorIs(t, err, ErrTransactionResultUnreadable)
-	assert.EqualValues(t, 1, sends.Load(), "an accepted transaction with an unreadable response must not be resubmitted")
-	assert.EqualValues(t, 1, polls.Load())
+			_, _, err = d.buildAndSubmitTransaction(context.Background(), src, testInvokeOp(d.signer.Address()))
+			var confirmationErr *transactionConfirmationError
+			require.ErrorAs(t, err, &confirmationErr)
+			assert.ErrorContains(t, err, "hash-1")
+			assert.ErrorIs(t, err, ErrTransactionResultUnreadable)
+			assert.EqualValues(t, 1, sends.Load(), "an accepted transaction with an unreadable response must not be resubmitted")
+			assert.EqualValues(t, 1, polls.Load())
+		})
+	}
 }
 
 func TestBuildAndSubmitTransaction_TransientConfirmationErrorRecovers(t *testing.T) {
