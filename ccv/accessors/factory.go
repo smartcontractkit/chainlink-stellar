@@ -45,6 +45,9 @@ type destinationConfig struct {
 	keyName string
 	// maxResourceFee is the per-transaction Soroban resource fee cap in stroops.
 	maxResourceFee int64
+	// trustedRestoreContracts are extra contracts whose archived entries the
+	// transmitter restores at its own expense.
+	trustedRestoreContracts []string
 }
 
 // pricerChainConfig holds the per-chain pricer settings: the Fee Quoter
@@ -564,6 +567,7 @@ func buildDestinationComponents(
 		stateChangedTopic,
 		dest.rmnRemoteContractID,
 		&zlggr,
+		contracttransmitter.WithTrustedRestoreContracts(dest.trustedRestoreContracts),
 	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create contract transmitter: %w", err)
