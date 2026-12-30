@@ -47,7 +47,9 @@ var (
 	}, []string{"chainID", "reason"})
 
 	promStellarTxmTimeUntilTxConfirmed = promauto.NewHistogramVec(prometheus.HistogramOpts{
-		Name: "txm_time_until_tx_confirmed",
+		// Prefixed like every other metric here: the unprefixed name collides
+		// with chainlink-evm/pkg/txm's histogram in any binary linking both.
+		Name: "stellar_txm_tx_time_until_confirmed",
 		Help: "The amount of time elapsed from a transaction being broadcast to being included in a ledger.",
 	}, []string{"chainID"})
 
@@ -148,9 +150,9 @@ func NewStellarTxmMetrics(lggr logger.Logger, chainID string) TxmMetrics {
 		initErr = errors.Join(initErr, fmt.Errorf("stellar_txm_tx_submit_rejected: %w", err))
 	}
 
-	timeUntilTxConfirmed, err := meter.Float64Histogram("txm_time_until_tx_confirmed")
+	timeUntilTxConfirmed, err := meter.Float64Histogram("stellar_txm_tx_time_until_confirmed")
 	if err != nil {
-		initErr = errors.Join(initErr, fmt.Errorf("txm_time_until_tx_confirmed: %w", err))
+		initErr = errors.Join(initErr, fmt.Errorf("stellar_txm_tx_time_until_confirmed: %w", err))
 	}
 
 	restore, err := meter.Int64Counter("stellar_txm_restore")
