@@ -28,6 +28,8 @@ import (
 	sourcereader "github.com/smartcontractkit/chainlink-stellar/ccv/source_reader"
 	"github.com/smartcontractkit/chainlink-stellar/deployment"
 	"github.com/smartcontractkit/chainlink-stellar/deployment/rpclimit"
+	"github.com/smartcontractkit/chainlink-stellar/relayer/config"
+	txm "github.com/smartcontractkit/chainlink-stellar/relayer/txm"
 )
 
 // destinationConfig holds the resolved per-chain settings the accessor needs to
@@ -176,10 +178,12 @@ func (f *factory) GetAccessor(ctx context.Context, chainSelector protocol.ChainS
 			// Log-only until SetKeystore attaches the TXM (EVM parity).
 			fqWriter, err := newFeeQuoterWriter(f.lggr, stellarPricerConfig.feeQuoterID, readInvoker, tokenCache, rpcClient, stellarPricerConfig.nativeDecimals, stellarPricerConfig.gas.InclusionFeePercentile)
 			if err != nil {
+				return nil, fmt.Errorf("chain %d: %w", chainSelector, err)
 			}
 			a.feeQuoterReader = fqReader
 			a.gasPriceReader = gasReader
 			a.feeQuoterWriter = fqWriter
+			a.pricerRPCClient = rpcClient
 		}
 	}
 
@@ -253,6 +257,11 @@ type accessor struct {
 	// pricerConfigErr is set when the pricer is configured but the family TOML
 	// lacks the RPC endpoint or passphrase.
 	pricerConfigErr error
+	// feeQuoterWriterErr records pricer wiring failures at SetKeystore: the
+	// writer stays log-only and Degraded reports it.
+	feeQuoterWriterErr error
+	pricerRPCClient    *rpcclient.Client
+	pricerTxm          *txm.StellarTxm
 }
 
 var (
@@ -312,8 +321,20 @@ func (a *accessor) SetKeystore(ctx context.Context, ks keystore.Keystore) error 
 				a.destReaderErr = e
 				a.contractTransmitterErr = e
 			}
+			if a.hasPricer {
+				// The TXM would sign for the wrong network: stop it so the
+				// writer goes log-only, and report it degraded.
+				a.stopPricerTxm()
+				a.feeQuoterWriterErr = e
+			}
 			return nil
 		}
+	}
+
+	// The pricer wires independently of the executor key below, before any
+	// early return, so pricer-only chains still key up (EVM parity).
+	if a.hasPricer && a.feeQuoterWriter != nil {
+		a.wirePricer(ctx, ks)
 	}
 
 	keyName := a.destCfg.keyName
@@ -463,10 +484,118 @@ func (a *accessor) GasPriceReader() (chainaccess.GasPriceReader, error) {
 	return a.gasPriceReader, nil
 }
 
-// Close implements chainaccess.Accessor. The Stellar accessor is stateless
-// (no background services), so this is a no-op that returns nil.
+// Degraded implements the optional health interface: a configured pricer
+// whose writer cannot send surfaces on /health — bad config, failed wiring,
+// or never-keyed alike.
+func (a *accessor) Degraded() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.pricerConfigErr != nil {
+		return a.pricerConfigErr
+	}
+	if a.hasPricer && a.feeQuoterWriter != nil && a.feeQuoterWriterErr == nil && a.pricerTxm == nil {
+		return errors.New("pricer writer is not keyed: price updates are only logged")
+	}
+	return a.feeQuoterWriterErr
+}
+
+var _ interface{ Degraded() error } = (*accessor)(nil)
+
+// Close implements chainaccess.Accessor: it stops the pricer TXM, if wired.
 func (a *accessor) Close() error {
+	a.mu.Lock()
+	t := a.pricerTxm
+	a.pricerTxm = nil
+	a.mu.Unlock()
+	if t != nil {
+		return t.Close()
+	}
 	return nil
+}
+
+// stopPricerTxm stops a previously wired TXM and detaches it from the writer,
+// so a failed re-verification leaves the writer log-only without leaking
+// workers. Called with a.mu held.
+func (a *accessor) stopPricerTxm() {
+	if a.pricerTxm == nil {
+		return
+	}
+	t := a.pricerTxm
+	a.pricerTxm = nil
+	a.feeQuoterWriter.attachTxm(nil, "")
+	// StopOnce: a second stop reports "already stopped"; that is success.
+	_ = t.Close()
+}
+
+// wirePricer keys the pricer components: it loads the pricer key, cross-checks
+// the network passphrase, starts the TXM and swaps the log-only writer for the
+// TXM-backed one. Failures degrade the writer, never the whole accessor.
+// Called with a.mu held.
+func (a *accessor) wirePricer(ctx context.Context, ks keystore.Keystore) {
+	if a.pricerTxm != nil && a.feeQuoterWriterErr == nil {
+		return // already wired; SetKeystore re-invocations do not rebuild
+	}
+	// A failed earlier wiring must not leave the old manager running: its
+	// workers would leak and its in-flight statuses become unreachable.
+	a.stopPricerTxm()
+
+	// The executor's Deployer and this TXM would submit from one account
+	// with independent sequence bookkeeping: require distinct keys.
+	if a.hasDest && a.pricerCfg.keyName == a.destCfg.keyName {
+		a.feeQuoterWriterErr = fmt.Errorf(
+			"pricer and executor share signing key %q on chain %d: set a distinct transmitter_key_name for the pricer",
+			a.pricerCfg.keyName, a.chainSelector)
+		return
+	}
+
+	signer, err := LoadStellarKeystoreSigner(ctx, ks, a.pricerCfg.keyName)
+	if err != nil {
+		a.feeQuoterWriterErr = fmt.Errorf("load pricer keystore signer: %w", err)
+		return
+	}
+
+	chainID := ""
+	for _, c := range chainsel.StellarALL {
+		if c.Selector == uint64(a.chainSelector) {
+			chainID = c.ChainID
+			break
+		}
+	}
+	if chainID == "" {
+		a.feeQuoterWriterErr = fmt.Errorf("chain %d is not a known stellar chain", a.chainSelector)
+		return
+	}
+	// The TXM signs with the chain ID's canonical passphrase; a TOML mismatch
+	// means every signature is rejected on chain — fail at wiring time.
+	derived, err := chainsel.StellarPassphraseFromChainId(chainID)
+	if err != nil || derived != a.readerCfg.NetworkPassphrase {
+		a.feeQuoterWriterErr = fmt.Errorf("network passphrase mismatch for chain %d: TOML %q, chain ID %q",
+			a.chainSelector, a.readerCfg.NetworkPassphrase, derived)
+		return
+	}
+
+	bridge := newKeystoreBridge(ks, a.pricerCfg.keyName, signer.Address())
+	getClient := func(context.Context) (txm.RPCClient, error) { return a.pricerRPCClient, nil }
+	t, err := txm.New(a.lggr, bridge, config.TxManagerConfig{}, getClient, chainID)
+	if err != nil {
+		a.feeQuoterWriterErr = fmt.Errorf("build pricer txm: %w", err)
+		return
+	}
+	// Start only spawns goroutines (noeagerio); the fee tracker tolerates a
+	// temporarily unreachable endpoint.
+	if err := t.Start(ctx); err != nil {
+		a.feeQuoterWriterErr = fmt.Errorf("start pricer txm: %w", err)
+		return
+	}
+	a.pricerTxm = t
+	a.feeQuoterWriter.attachTxm(t, signer.Address())
+	a.feeQuoterReader.SetServiceAddresses([]string{signer.Address()})
+	a.feeQuoterWriterErr = nil
+	a.zlggr.Info().
+		Str("chain_selector", a.strSelector).
+		Str("key_name", a.pricerCfg.keyName).
+		Str("address", signer.Address()).
+		Msg("stellar accessor: pricer writer keyed")
 }
 
 // staticSimSigner is the read-only TxSigner of the pricer's simulation
