@@ -59,9 +59,11 @@ struct FeeBreakdown {
     /// True iff the executor field is the no-execution sentinel (zero executor
     /// fees, no distribution, receipt still emitted with the sentinel issuer).
     is_no_exec: bool,
-    /// Total destination execution gas (Σ CCV `dest_gas_limit` + base + user
-    /// `gas_limit`). A message property — computed always, priced only when
-    /// auto-executing (H-5 / INV-FEE-10).
+    /// Total destination execution gas: Σ CCV `dest_gas_limit` + pool + base +
+    /// user `gas_limit` + per-byte payload gas, i.e. the `total_gas` returned by
+    /// `FeeQuoter.quote_gas_for_exec` (EVM `updatedGasLimitSum`,
+    /// OnRamp.sol:1075-1078). A message property — computed always, priced only
+    /// when auto-executing (H-5 / INV-FEE-10).
     execution_gas_limit: u32,
     /// Executor receipt's `dest_bytes_overhead` (INV-FEE-14, EVM
     /// `_getExecutionFee` OnRamp.sol:1129-1148): BASE + dataLength +
@@ -349,7 +351,7 @@ impl OnRampContract {
                 .ok_or(CCIPError::InvalidFeeCalculation)?;
         }
 
-        // H-5 / INV-FEE-10: execution_gas_limit = Σ CCV dest_gas_limit +
+        // H-5 / INV-FEE-10: gas_limit_sum = Σ CCV dest_gas_limit +
         // pool dest_gas_limit + base execution gas + user gas_limit (EVM
         // `OnRamp._getReceipts` L1009/1055/1065: CCV gas → pool gas → executor
         // gas, in that order). The pool's `dest_gas_overhead` is the gas the
@@ -357,21 +359,23 @@ impl OnRampContract {
         // under-prices the execution-gas cost (priced below via
         // `quote_gas_for_exec`) and under-advertises the on-wire gas limit,
         // stranding auto-executed token transfers with an out-of-gas
-        // destination call. This is a *message property* (it goes into
-        // MessageV1), so it is always computed; `pool_dest_gas_limit` is 0
+        // destination call. This sum excludes the per-byte payload gas, which
+        // `quote_gas_for_exec` adds below; the resulting total is a *message
+        // property* (`execution_gas_limit` in MessageV1), so it is always
+        // computed; `pool_dest_gas_limit` is 0
         // when there is no token transfer. It is *priced* only when
         // auto-executing (executor ≠ no-exec sentinel); see below.
-        let mut execution_gas_limit: u32 = 0;
+        let mut gas_limit_sum: u32 = 0;
         for i in 0..ccv_fee_responses.len() {
             if let Some(r) = ccv_fee_responses.get(i) {
-                execution_gas_limit = execution_gas_limit.saturating_add(r.dest_gas_limit);
+                gas_limit_sum = gas_limit_sum.saturating_add(r.dest_gas_limit);
             }
         }
-        execution_gas_limit = execution_gas_limit.saturating_add(pool_dest_gas_limit);
+        gas_limit_sum = gas_limit_sum.saturating_add(pool_dest_gas_limit);
         let executor_dest_gas = dest_config
             .base_execution_gas_cost
             .saturating_add(extra_args.gas_limit);
-        execution_gas_limit = execution_gas_limit.saturating_add(executor_dest_gas);
+        gas_limit_sum = gas_limit_sum.saturating_add(executor_dest_gas);
 
         // Executor slice. The "use default" sentinel is resolved to the lane's
         // concrete `default_executor` by the caller before reaching here, so
@@ -392,8 +396,8 @@ impl OnRampContract {
         // once, into the executor receipt. `calldata_size` is the EVM
         // `bytesOverheadSum` = ΣCCV `dest_bytes_overhead` + pool
         // `dest_bytes_overhead` + payload bytes (`OnRamp._getReceipts` sums every
-        // receipt's `destBytesOverhead`). `execution_gas_limit` (the EVM
-        // `gasLimitSum`) is unchanged and goes on-wire into `MessageV1`.
+        // receipt's `destBytesOverhead`). The quoted `total_gas` (`gas_limit_sum` +
+        // per-byte payload gas) is what goes on-wire into `MessageV1`.
         // H-5 / INV-FEE-10 + M-10 / INV-FEE-13: price the execution gas once via
         // `quote_gas_for_exec`, unconditionally — EVM `_getReceipts` calls
         // `quoteGasForExec` for every message (OnRamp.sol L1075-1077) and only
@@ -464,10 +468,13 @@ impl OnRampContract {
 
         let gas_quote = fee_quoter.quote_gas_for_exec(
             &dest_chain_selector,
-            &execution_gas_limit,
+            &gas_limit_sum,
             &calldata_size,
             &message.fee_token,
         );
+        // The executor sizes the destination transaction from the on-wire limit, so
+        // it must be the priced total including payload gas, not `gas_limit_sum`.
+        let execution_gas_limit = gas_quote.total_gas;
         let premium_multiplier = gas_quote.premium_multiplier;
 
         // M-11 / INV-FEE-11/12: the network fee is selected from the OnRamp's OWN split
@@ -1106,9 +1113,10 @@ impl OnRampContract {
 
         // EVM parity (OnRamp.sol): `ccipReceiveGasLimit` is the user callback gas, and
         // `executionGasLimit` is the total destination-chain execution gas (Σ each
-        // receipt's `destGasLimit` + base + user `gasLimit`). Computed once in the shared
+        // receipt's `destGasLimit` + per-byte payload gas), exactly as returned by
+        // `quote_gas_for_exec`. Computed once in the shared
         // `compute_outbound_fee_breakdown` (H-5 / INV-FEE-10) and reused here so the
-        // priced gas and the on-wire `execution_gas_limit` can never diverge.
+        // on-wire `execution_gas_limit` equals the priced gas.
         let execution_gas_limit = breakdown.execution_gas_limit;
 
         // Build canonical MessageV1 for message ID computation and event encoding
