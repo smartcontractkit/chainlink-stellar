@@ -1096,6 +1096,16 @@ fn setup_fee_quoter(
     )
 }
 
+/// `dest_gas_per_payload_byte` configured on every lane's FeeQuoter here.
+const DEST_GAS_PER_PAYLOAD_BYTE: u32 = 16;
+
+/// Per-byte payload gas `quote_gas_for_exec` adds for a send: Σ receipt
+/// `dest_bytes_overhead` (EVM `bytesOverheadSum`) × the per-byte rate.
+fn payload_gas(receipts: &Vec<Receipt>) -> u32 {
+    let bytes: u32 = receipts.iter().map(|r| r.dest_bytes_overhead).sum();
+    bytes * DEST_GAS_PER_PAYLOAD_BYTE
+}
+
 /// Fee-quoter setup that lets the caller bind `link_token` (so the fee token CAN
 /// be LINK) and set `link_premium_percent`. Used by the INV-FEE-13 LINK-fee-token
 /// lane to exercise the premium/discount on CCV/pool/executor-flat fees.
@@ -1131,7 +1141,7 @@ fn setup_fee_quoter_with_link_premium(
         max_data_bytes: 50000,
         max_per_msg_gas_limit: 4_000_000,
         dest_gas_overhead: 350_000,
-        dest_gas_per_payload_byte: 16,
+        dest_gas_per_payload_byte: DEST_GAS_PER_PAYLOAD_BYTE,
         default_token_fee_usd: 50,
         default_token_dest_gas: 50_000,
         default_tx_gas_limit: 200_000,
@@ -2144,7 +2154,7 @@ fn test_pool_dest_gas_overhead_is_priced_into_executor_fee() {
 
     // Drop the pool overhead to 0 (reconfigures the same (dest, token) entry),
     // then send an identical message. Only `execution_gas_limit`'s pool term
-    // changes (275_000 → 200_000), so only the priced exec-gas cost changes.
+    // changes (75_000 → 0), so only the priced exec-gas cost changes.
     lane.set_pool_dest_gas_overhead(0);
     let receipts_low = lane.send();
     let executor_fee_low = TokenTransferLane::executor_receipt(&receipts_low).fee_token_amount;
@@ -2243,7 +2253,7 @@ fn test_executor_args_len_priced_into_calldata_size() {
 #[test]
 fn test_message_base_priced_into_calldata_size() {
     // Non-zero base_execution_gas_cost (parity-safe) + executor flat fee 0 +
-    // gas_limit 0 ⇒ execution_gas_limit == base_gas, and the executor receipt
+    // gas_limit 0 ⇒ the non-calldata gas sum == base_gas, and the executor receipt
     // fee is the priced exec-gas cost alone (flat 0, exec cost NOT
     // premium-discounted). Executor allows WAIT_FOR_FINALITY only.
     let base_gas: u32 = 50_000;
@@ -2265,7 +2275,7 @@ fn test_message_base_priced_into_calldata_size() {
     };
 
     // Fee-quoter oracle: exec cost (USD cents) + fee-token price for the SAME
-    // gas budget the OnRamp will pass (`execution_gas_limit = base_gas`), at
+    // gas budget the OnRamp will pass (`gas_limit_sum = base_gas`), at
     // calldata_size = 0 (BASE not priced) vs. 203 (BASE priced in: 163 +
     // 2×`address_bytes_length` for the receiver/offRamp dest-address term).
     // Both use one `quote_gas_for_exec` call so the price is identical to the
@@ -3186,11 +3196,13 @@ fn test_ccip_send_emits_token_pool_receipt_before_executor_and_network_fee() {
     // message carrying data this resolves to the FeeQuoter's
     // `default_tx_gas_limit` (200_000) instead of 0, mirroring EVM
     // `OnRamp._getReceipts` L1009/1055/1065 (CCV gas → pool gas → executor gas
-    // → user gas). Without this, an auto-executed message advertises and is
+    // → user gas), plus the per-byte payload gas added by
+    // `quote_gas_for_exec`. Without this, an auto-executed message advertises and is
     // priced for less gas than the receiver call requires, stranding it.
     assert_eq!(
-        decoded.execution_gas_limit, 475_000,
-        "execution_gas_limit must include pool dest_gas_overhead (75_000) + base_execution_gas_cost (200_000) + default_tx_gas_limit (200_000)"
+        decoded.execution_gas_limit,
+        475_000 + payload_gas(&receipts),
+        "execution_gas_limit must include pool dest_gas_overhead (75_000) + base_execution_gas_cost (200_000) + default_tx_gas_limit (200_000) + payload gas"
     );
 
     let token_transfer = CcipTokenTransferV1::from_bytes(&env, &decoded.token_transfer)
@@ -5166,7 +5178,8 @@ fn test_no_execution_sentinel_zero_executor_fee_and_no_transfer() {
 /// (no auto-execution), BUT `execution_gas_limit` is a *message property*,
 /// not a priced cost — it is still computed as Σ CCV gas (0) + pool
 /// `dest_gas_overhead` (75_000) + `base_execution_gas_cost` (200_000) + user
-/// `gas_limit` (0) = 275_000, exactly as for an auto-executed transfer. This
+/// `gas_limit` (0) = 275_000, plus the per-byte payload gas, exactly as for an
+/// auto-executed transfer. This
 /// pins EVM parity: `OnRamp._getReceipts` builds `gasLimitSum` (CCV + pool +
 /// executor gas) and writes it to `message.header.executionGasLimit`
 /// regardless of whether the executor is the no-exec sentinel, while the
@@ -5214,10 +5227,11 @@ fn test_no_execution_sentinel_token_transfer_keeps_pool_gas_in_message() {
     // pool gas included — even though nothing is priced for it.
     let decoded = CcipMessageV1::from_bytes(env, &encoded).expect("decode encoded message");
     assert_eq!(
-        decoded.execution_gas_limit, 275_000,
+        decoded.execution_gas_limit,
+        275_000 + payload_gas(&receipts),
         "execution_gas_limit is a message property: it must include the pool \
-         dest_gas_overhead (75_000) + base_execution_gas_cost (200_000) even \
-         with the no-execution sentinel"
+         dest_gas_overhead (75_000) + base_execution_gas_cost (200_000) + \
+         payload gas even with the no-execution sentinel"
     );
 
     // No H-3 transfer to the sentinel. (Contract call — run last, after event
@@ -5233,7 +5247,8 @@ fn test_no_execution_sentinel_token_transfer_keeps_pool_gas_in_message() {
 /// H-5 / INV-SRC-5 complement to `test_ccip_send_emits_token_pool_receipt...`:
 /// a data-only send has no pool receipt, so `pool_dest_gas_limit` is 0 and the
 /// on-wire `execution_gas_limit` must be just CCV gas (0, mock verifier) +
-/// `base_execution_gas_cost` (200_000) + user `gas_limit` (0) = 200_000. This
+/// `base_execution_gas_cost` (200_000) + user `gas_limit` (0) + payload gas
+/// ((163 base + 2×20 dest addresses + 14 data) × 16 = 3_472) = 203_472. This
 /// pins that the pool-overhead term added to `execution_gas_limit` is scoped to
 /// token transfers only and does not inflate data-only messages.
 #[test]
@@ -5246,8 +5261,40 @@ fn test_data_only_execution_gas_limit_excludes_pool_overhead() {
     let decoded = CcipMessageV1::from_bytes(env, &encoded).expect("decode encoded message");
 
     assert_eq!(
-        decoded.execution_gas_limit, 200_000,
-        "data-only execution_gas_limit must be base_execution_gas_cost only (no pool overhead)"
+        decoded.execution_gas_limit, 203_472,
+        "data-only execution_gas_limit must be base_execution_gas_cost + payload gas (no pool overhead)"
+    );
+}
+
+/// NONEVM-7558 / OZ L09: the on-wire `execution_gas_limit` must be the total
+/// returned by `quote_gas_for_exec`, payload gas included (EVM OnRamp.sol:1075-1078
+/// `updatedGasLimitSum`). The executor sizes the destination transaction from this
+/// field, so omitting the payload gas strands large messages out of gas.
+#[test]
+fn test_execution_gas_limit_includes_payload_gas_for_large_payload() {
+    const DATA_LEN: u32 = 12_252;
+    let lane = setup_data_only_lane(25, 0);
+    let env = &lane.env;
+
+    let data = Bytes::from_array(env, &[0xABu8; DATA_LEN as usize]);
+    let extra_args = GenericExtraArgsV3::new(env, lane.default_executor.clone());
+    lane.send_data_only_custom(data, extra_args);
+    // Extract before any further contract call, which would clear the event view.
+    let encoded = encoded_message_from_last_onramp_event(env, &lane.onramp_id);
+    let decoded = CcipMessageV1::from_bytes(env, &encoded).expect("decode encoded message");
+
+    // 200_000 base + (163 base + 2×20 dest addresses + 12_252 data) × 16.
+    assert_eq!(decoded.execution_gas_limit, 399_280);
+
+    let quote = lane.fee_quoter_client.quote_gas_for_exec(
+        &lane.evm_chain_selector,
+        &200_000,
+        &(MESSAGE_V1_STELLAR_SOURCE_BASE_SIZE + 2 * EVM_DEST_ADDRESS_BYTES + DATA_LEN),
+        &lane.fee_token,
+    );
+    assert_eq!(
+        decoded.execution_gas_limit, quote.total_gas,
+        "advertised gas must equal the gas the sender was charged for"
     );
 }
 

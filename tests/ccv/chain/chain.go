@@ -247,9 +247,14 @@ func (c *Chain) GetChainLaneProfile(_ *deployment.Environment, selector uint64) 
 	// cannot fix it — it scales both sides of the check ~1:1 because the
 	// buffer is proportional to it — only the fixed terms move the inequality.
 	// 400_000 covers intrinsic + processing at the max payload with ~2x margin
-	// on the processing estimate; wire total at max ≈ 400K+75K+733K = 1.21M,
-	// well under MaxPerMsgGasLimit. Devenv fees are fake, so the over-declare
+	// on the processing estimate. Devenv fees are fake, so the over-declare
 	// costs nothing.
+	//
+	// The estimate above predates NONEVM-7558: the OnRamp now also writes the
+	// per-byte payload gas (DestGasPerPayloadByteBase × billed bytes, ~200K at
+	// the max payload) into execution_gas_limit, so the wire total at max is
+	// ≈ 400K+75K+733K+200K = 1.41M, still well under MaxPerMsgGasLimit. The
+	// override is kept until a max_data_size e2e run shows a lower base suffices.
 	//
 	// NOTE: this profile is only ONE of the writers that feed the on-wire gas
 	// fields. The changeset's OnRamp dest-config write is what this profile
