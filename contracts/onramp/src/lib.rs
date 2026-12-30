@@ -19,7 +19,7 @@ use soroban_sdk::{
 
 use common_authorization::{Ownable, Upgradeable};
 use common_error::CCIPError;
-use common_guard::{initializable::Initializable, ReentrancyGuard};
+use common_guard::initializable::Initializable;
 use common_helpers::{
     curse_checkable::CurseCheckable, fee_math, finality_codec, try_call::try_call,
     validation::Validatable,
@@ -888,9 +888,6 @@ impl OnRampContract {
         <Self as CurseCheckable>::require_chain_not_cursed(&env, dest_chain_selector)?;
         message.validate()?;
 
-        // Enter reentrancy guard (uses temporary storage)
-        ReentrancyGuard::enter(&env)?;
-
         // Get configs
         let mut dest_config = Self::get_dest_chain_config_internal(&env, dest_chain_selector)?;
         let dynamic_config = Self::get_dynamic_config_internal(&env)?;
@@ -1326,9 +1323,6 @@ impl OnRampContract {
             }
             .publish(&env);
         }
-
-        // Exit reentrancy guard
-        ReentrancyGuard::exit(&env);
 
         // TODO: keep track of message IDs in storage for idempotency?
 

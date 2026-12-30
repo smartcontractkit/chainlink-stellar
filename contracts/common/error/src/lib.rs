@@ -51,6 +51,8 @@ pub enum CCIPError {
     InvalidSignaturePubkey = 18,
     SourceSignersNotConfigured = 19,
     InvalidVerifierResults = 20,
+    // Reserved: no longer returned (the Soroban host rejects contract re-entry). Kept so the
+    // published error ABI is unchanged; do not reuse 21.
     ReentrantCall = 21,
 
     // ============================================================
