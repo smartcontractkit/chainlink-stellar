@@ -2344,6 +2344,66 @@ fn test_execute_data_only_receiver_failure_records_retryable_failure() {
     assert_eq!(receiver_client.receive_count(), 1);
 }
 
+/// The OffRamp has no reentrancy guard of its own: the Soroban host rejects any call into a
+/// contract already on the call stack. A receiver that calls back into `execute` therefore
+/// fails its own delivery. The nested message is a different, otherwise executable message, so
+/// replay protection cannot be what stops it; executing it directly afterwards proves that.
+#[test]
+fn test_execute_reentrant_receiver_is_rejected_by_host() {
+    let (env, client, receiver_client, _pool_client, vvr_id, receiver_contract) = setup_l10_lane();
+    let ccvs = vec![&env, vvr_id];
+    let verifier_results = vec![&env, Bytes::new(&env)];
+    let payload = Bytes::from_array(&env, b"payload");
+
+    let mut nested = l10_message(
+        &env,
+        &client.address,
+        &receiver_contract,
+        Bytes::new(&env),
+        payload.clone(),
+    );
+    nested.sequence_number = 2;
+    let nested_encoded = nested.to_bytes(&env).unwrap();
+    let nested_id = CcipMessageV1::compute_message_id_from_bytes(&env, &nested_encoded);
+
+    let reentrant_receiver = env.register(
+        ReentrantReceiver,
+        (&client.address, &nested_encoded, &ccvs, &verifier_results),
+    );
+    let outer = l10_message(
+        &env,
+        &client.address,
+        &reentrant_receiver,
+        Bytes::new(&env),
+        payload,
+    );
+    let outer_encoded = outer.to_bytes(&env).unwrap();
+    let outer_id = CcipMessageV1::compute_message_id_from_bytes(&env, &outer_encoded);
+
+    client.execute(&outer_encoded, &ccvs, &verifier_results, &0u32);
+    assert_eq!(
+        last_execution_error_code(&env, &client.address),
+        CCIPError::ReceiverError as u32
+    );
+    assert_eq!(
+        client.get_execution_state(&outer_id),
+        MessageExecutionState::Failure
+    );
+    assert_eq!(
+        client.get_execution_state(&nested_id),
+        MessageExecutionState::Untouched
+    );
+    assert_eq!(receiver_client.receive_count(), 0);
+
+    // Control: the same nested message succeeds when it is not a re-entrant call.
+    client.execute(&nested_encoded, &ccvs, &verifier_results, &0u32);
+    assert_eq!(
+        client.get_execution_state(&nested_id),
+        MessageExecutionState::Success
+    );
+    assert_eq!(receiver_client.receive_count(), 1);
+}
+
 /// L-10 pool path (user-confirmed deliberate divergence): the offramp calls
 /// `release_or_mint` WITHOUT a try-catch, so a trapping pool reverts the whole execute tx
 /// (message stays `Untouched`, retryable by resubmission). EVM instead records a FAILURE
@@ -3861,6 +3921,46 @@ pub struct TestV1Receiver;
 #[contractimpl]
 impl TestV1Receiver {
     pub fn ccip_receive(_env: Env, _message: AnyToStellarMessage) -> Result<(), CCIPError> {
+        Ok(())
+    }
+}
+
+/// Receiver whose `ccip_receive` calls back into `OffRamp::execute` with a preset message.
+#[contract]
+pub struct ReentrantReceiver;
+
+#[contractimpl]
+impl ReentrantReceiver {
+    pub fn __constructor(
+        env: Env,
+        offramp: Address,
+        encoded_message: Bytes,
+        ccvs: Vec<Address>,
+        verifier_results: Vec<Bytes>,
+    ) {
+        env.storage().instance().set(
+            &symbol_short!("nested"),
+            &(offramp, encoded_message, ccvs, verifier_results),
+        );
+    }
+
+    pub fn ccip_receive(env: Env, _message: AnyToStellarMessage) -> Result<(), CCIPError> {
+        let (offramp, encoded_message, ccvs, verifier_results): (
+            Address,
+            Bytes,
+            Vec<Address>,
+            Vec<Bytes>,
+        ) = env
+            .storage()
+            .instance()
+            .get(&symbol_short!("nested"))
+            .unwrap();
+        OffRampContractClient::new(&env, &offramp).execute(
+            &encoded_message,
+            &ccvs,
+            &verifier_results,
+            &0u32,
+        );
         Ok(())
     }
 }

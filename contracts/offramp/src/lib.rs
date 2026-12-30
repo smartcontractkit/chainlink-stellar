@@ -21,7 +21,7 @@ use stellar_strkey::Strkey;
 
 use common_authorization::{Ownable, Upgradeable};
 use common_error::CCIPError;
-use common_guard::{initializable::Initializable, ReentrancyGuard};
+use common_guard::initializable::Initializable;
 use common_helpers::{
     curse_checkable::CurseCheckable, try_call::try_call, validation::Validatable,
 };
@@ -175,8 +175,6 @@ impl OffRampContract {
     ) -> Result<(), CCIPError> {
         <Self as Initializable>::require_initialized(&env)?;
 
-        ReentrancyGuard::enter(&env)?;
-
         let static_config = Self::get_static_config_internal(&env)?;
 
         // Decode the canonical message
@@ -290,8 +288,6 @@ impl OffRampContract {
             return_data,
         }
         .publish(&env);
-
-        ReentrancyGuard::exit(&env);
 
         // Instance only: extending the code entry here would bill its rent, which scales with
         // module size, to whichever executor crosses the threshold.

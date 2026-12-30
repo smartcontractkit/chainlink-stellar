@@ -9,7 +9,7 @@ use soroban_sdk::{
 
 use common_authorization::{AuthorizedCallers, Ownable, Upgradeable};
 use common_error::CCIPError;
-use common_guard::{initializable::Initializable, ReentrancyGuard};
+use common_guard::initializable::Initializable;
 use common_message::StellarToAnyMessage;
 use events::{
     DestChainAddedEvent, DestChainConfigUpdatedEvent, FeeTokenAddedEvent, FeeTokenRemovedEvent,
@@ -349,7 +349,6 @@ impl FeeQuoterContract {
     // ========================================
 
     /// Update token and gas prices. Only callable by authorized price updaters.
-    /// Protected by reentrancy guard.
     ///
     /// # Arguments
     /// * `updater` — Address claiming this update (must be in the authorized-callers set and must
@@ -366,9 +365,6 @@ impl FeeQuoterContract {
     ) -> Result<(), CCIPError> {
         <Self as Initializable>::require_initialized(&env)?;
         <Self as AuthorizedCallers>::require_authorized_caller(&env, &updater)?;
-
-        // Reentrancy protection for price updates
-        ReentrancyGuard::enter(&env)?;
 
         let timestamp = env.ledger().timestamp();
 
@@ -442,9 +438,6 @@ impl FeeQuoterContract {
         }
 
         env.storage().persistent().set(&GAS_PRC, &gas_prices);
-
-        // Exit reentrancy guard
-        ReentrancyGuard::exit(&env);
 
         Ok(())
     }
